@@ -60,7 +60,9 @@ import com.littlekenzy.lumencam.domain.model.SessionConfig
 import com.littlekenzy.lumencam.domain.model.StabilizationMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -114,6 +116,10 @@ class CameraXController(
     private var manual = ManualSettings.AUTO
     private var flash = FlashMode.OFF
     private var lastExposureUpdate = 0L
+    private var aeAfLocked = false
+    private var evRelockTemporarilyUnlocked = false
+    private var lastMeterPoint: Pair<Float, Float>? = null
+    private var aeLockJob: Job? = null
     @Volatile private var displayRotation = android.view.Surface.ROTATION_0
 
     override fun setDisplayRotation(surfaceRotation: Int) {
@@ -169,6 +175,10 @@ class CameraXController(
             observeState(cam, config, usedExt)
 
             cam.cameraControl.setZoomRatio(config.lens.zoomRatio)
+            aeLockJob?.cancel()
+            aeAfLocked = false
+            evRelockTemporarilyUnlocked = false
+            lastMeterPoint = null
             flash = config.flash
             applyFlash()
             applyManual(manual)
@@ -347,6 +357,10 @@ class CameraXController(
     }
 
     override suspend fun stop() = withContext(Dispatchers.Main.immediate) {
+        aeLockJob?.cancel()
+        aeAfLocked = false
+        evRelockTemporarilyUnlocked = false
+        lastMeterPoint = null
         stateObserver?.let { camera?.cameraInfo?.cameraState?.removeObserver(it) }
         stateObserver = null
         owner.pause()
@@ -400,16 +414,74 @@ class CameraXController(
         cam.cameraControl.setZoomRatio(clamped)
     }
 
-    override fun focusAndMeter(bufferX: Float, bufferY: Float) {
+    override fun focusAndMeter(bufferX: Float, bufferY: Float, lock: Boolean) {
         val cam = camera ?: return
         val pv = preview ?: return
+        aeLockJob?.cancel()
+        evRelockTemporarilyUnlocked = false
+        lastMeterPoint = bufferX to bufferY
+        // Always release AE lock briefly so the HAL meters down onto the newly tapped lamp first.
+        aeAfLocked = false
+        applyManual(manual)
         runCatching {
             val point = SurfaceOrientedMeteringPointFactory(1f, 1f, pv).createPoint(bufferX, bufferY)
-            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
-                .setAutoCancelDuration(4, TimeUnit.SECONDS)
-                .build()
-            if (cam.cameraInfo.isFocusMeteringSupported(action)) cam.cameraControl.startFocusAndMetering(action)
+            val builder = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+            if (lock) {
+                builder.disableAutoCancel()
+            } else {
+                builder.setAutoCancelDuration(6, TimeUnit.SECONDS)
+            }
+            val action = builder.build()
+            if (cam.cameraInfo.isFocusMeteringSupported(action)) {
+                cam.cameraControl.startFocusAndMetering(action)
+            }
         }.onFailure { Log.w(TAG, "focus failed", it) }
+
+        if (lock) {
+            // Allow ~380 ms for AE to converge on the tapped light source before freezing CONTROL_AE_LOCK.
+            aeLockJob = scope.launch {
+                delay(380)
+                aeAfLocked = true
+                applyManual(manual)
+            }
+        }
+    }
+
+    override fun setAeAfLock(locked: Boolean) {
+        val cam = camera ?: return
+        aeLockJob?.cancel()
+        evRelockTemporarilyUnlocked = false
+        if (locked) {
+            // Re-anchor the current metering point without auto-cancel, then immediately freeze AE/AWB lock
+            // at the exposure that has already converged on screen.
+            val pv = preview
+            val pt = lastMeterPoint ?: (0.5f to 0.5f)
+            if (pv != null) {
+                runCatching {
+                    val point = SurfaceOrientedMeteringPointFactory(1f, 1f, pv).createPoint(pt.first, pt.second)
+                    val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                        .disableAutoCancel()
+                        .build()
+                    if (cam.cameraInfo.isFocusMeteringSupported(action)) {
+                        cam.cameraControl.startFocusAndMetering(action)
+                    }
+                }
+            }
+            aeAfLocked = true
+            applyManual(manual)
+        } else {
+            cancelFocusAndMeter()
+        }
+    }
+
+    override fun cancelFocusAndMeter() {
+        val cam = camera ?: return
+        aeLockJob?.cancel()
+        aeAfLocked = false
+        evRelockTemporarilyUnlocked = false
+        lastMeterPoint = null
+        applyManual(manual)
+        runCatching { cam.cameraControl.cancelFocusAndMetering() }
     }
 
     override fun setFlashMode(mode: FlashMode) {
@@ -429,8 +501,22 @@ class CameraXController(
     }
 
     override fun setManualSettings(settings: ManualSettings) {
+        val evChanged = settings.evIndex != manual.evIndex
         manual = settings
-        applyManual(settings)
+        if (aeAfLocked && evChanged) {
+            // Camera2 HALs ignore EV compensation changes while CONTROL_AE_LOCK is true:
+            // briefly unlock so the new brightness applies cleanly, then re-lock automatically.
+            aeLockJob?.cancel()
+            evRelockTemporarilyUnlocked = true
+            applyManual(settings)
+            aeLockJob = scope.launch {
+                delay(420)
+                evRelockTemporarilyUnlocked = false
+                if (aeAfLocked) applyManual(manual)
+            }
+        } else {
+            applyManual(settings)
+        }
     }
 
     /** Manual sensor control through Camera2Interop; only keys the hardware supports are set. */
@@ -446,13 +532,20 @@ class CameraXController(
         val c2 = Camera2CameraControl.from(cam.cameraControl)
         val b = CaptureRequestOptions.Builder()
         var any = false
-        if (caps.supportsManualExposure && (s.iso != null || s.exposureTimeNs != null)) {
+        val manualExposure = caps.supportsManualExposure && (s.iso != null || s.exposureTimeNs != null)
+        if (manualExposure) {
             val iso = caps.isoRange!!.clamp(s.iso ?: 400)
             val exp = caps.exposureTimeRangeNs!!.clamp(s.exposureTimeNs ?: 16_666_666L)
             b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
             b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
             b.setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(exp, 33_333_333L))
+            any = true
+        } else if (aeAfLocked && !evRelockTemporarilyUnlocked) {
+            b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+            if (s.whiteBalanceKelvin == null) {
+                b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, true)
+            }
             any = true
         }
         val focus = s.focusDiopters

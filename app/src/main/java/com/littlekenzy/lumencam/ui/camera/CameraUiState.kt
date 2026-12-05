@@ -46,6 +46,7 @@ data class CameraUiState(
     val message: String? = null,
     val focusPoint: Pair<Float, Float>? = null,
     val focusTick: Int = 0,
+    val aeAfLocked: Boolean = false,
     val panel: CameraPanel = CameraPanel.NONE,
     val peaking: Boolean = false,
     val zebra: Boolean = false,

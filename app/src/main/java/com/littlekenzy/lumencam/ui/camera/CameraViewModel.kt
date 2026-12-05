@@ -251,7 +251,7 @@ class CameraViewModel @Inject constructor(
                 renderer.setStabilizer(null)
                 controller?.stop()
                 lastBound = null
-                _state.update { it.copy(liveArmed = false, eisActive = false) }
+                _state.update { it.copy(liveArmed = false, eisActive = false, aeAfLocked = false, focusPoint = null) }
             }
         }
     }
@@ -357,7 +357,7 @@ class CameraViewModel @Inject constructor(
         c.setManualSettings(st.manual)
         c.start(config, renderer)
         lastBound = config
-        _state.update { it.copy(backend = backend) }
+        _state.update { it.copy(backend = backend, aeAfLocked = false, focusPoint = null) }
         if (c.state.value is CameraSessionState.Ready) {
             c.setZoomRatio(_state.value.zoom)
             c.setFlashMode(_state.value.flash)
@@ -393,7 +393,17 @@ class CameraViewModel @Inject constructor(
         val st = _state.value
         if (st.isRecording && lens.cameraId != st.lens?.cameraId) return
         val caps = st.profile?.capabilities?.get(lens.cameraId)
-        _state.update { it.copy(lens = lens, caps = caps, zoom = lens.zoomRatio, modes = availableModes(flags, caps)) }
+        val switchedCamera = lens.cameraId != st.lens?.cameraId
+        _state.update {
+            it.copy(
+                lens = lens,
+                caps = caps,
+                zoom = lens.zoomRatio,
+                modes = availableModes(flags, caps),
+                aeAfLocked = if (switchedCamera) false else it.aeAfLocked,
+                focusPoint = if (switchedCamera) null else it.focusPoint,
+            )
+        }
         if (lens.cameraId == st.lens?.cameraId) {
             controller?.setZoomRatio(lens.zoomRatio)
             updateStabilization()
@@ -437,16 +447,51 @@ class CameraViewModel @Inject constructor(
 
     fun onTapToFocus(viewX: Float, viewY: Float) {
         val (bx, by) = renderer.viewToBuffer(viewX, viewY)
-        controller?.focusAndMeter(bx, by)
+        controller?.focusAndMeter(bx, by, lock = false)
         _state.update {
             it.copy(
                 focusPoint = viewX to viewY,
                 focusTick = it.focusTick + 1,
+                aeAfLocked = false,
                 manual = it.manual.copy(evIndex = 0),
                 look = if (it.mode == CaptureMode.PORTRAIT) it.look.copy(portrait = it.look.portrait.copy(focusX = viewX, focusY = viewY)) else it.look,
             )
         }
         controller?.setManualSettings(_state.value.manual)
+    }
+
+    /** Long-press on the viewfinder: meters onto the tapped spot and locks AE/AF there. */
+    fun onLongPressLock(viewX: Float, viewY: Float) {
+        val (bx, by) = renderer.viewToBuffer(viewX, viewY)
+        controller?.focusAndMeter(bx, by, lock = true)
+        _state.update {
+            it.copy(
+                focusPoint = viewX to viewY,
+                focusTick = it.focusTick + 1,
+                aeAfLocked = true,
+                manual = it.manual.copy(evIndex = 0),
+                look = if (it.mode == CaptureMode.PORTRAIT) it.look.copy(portrait = it.look.portrait.copy(focusX = viewX, focusY = viewY)) else it.look,
+            )
+        }
+        controller?.setManualSettings(_state.value.manual)
+        _events.tryEmit(CameraEvent.LightHaptic(strong = true))
+    }
+
+    /** Toggles AE/AF Lock on the current metering point (button on FocusRing or AE/AF LOCK banner). */
+    fun onToggleAeAfLock() {
+        val st = _state.value
+        val nextLocked = !st.aeAfLocked
+        controller?.setAeAfLock(nextLocked)
+        _state.update {
+            it.copy(
+                aeAfLocked = nextLocked,
+                focusPoint = if (nextLocked) (it.focusPoint ?: (0.5f to 0.5f)) else null,
+                focusTick = it.focusTick + 1,
+                manual = if (nextLocked) it.manual else it.manual.copy(evIndex = 0),
+            )
+        }
+        if (!nextLocked) controller?.setManualSettings(_state.value.manual)
+        _events.tryEmit(CameraEvent.LightHaptic(strong = nextLocked))
     }
 
     fun onExposureCompensation(index: Int) {

@@ -40,8 +40,17 @@ interface CameraController {
 
     fun setZoomRatio(ratio: Float)
 
-    /** Tap-to-focus/meter. Coordinates are normalised *buffer* coordinates (0..1, top-left). */
-    fun focusAndMeter(bufferX: Float, bufferY: Float)
+    /**
+     * Tap-to-focus/meter. Coordinates are normalised *buffer* coordinates (0..1, top-left).
+     * When [lock] is true, AE/AF stays locked on this point instead of auto-cancelling.
+     */
+    fun focusAndMeter(bufferX: Float, bufferY: Float, lock: Boolean = false)
+
+    /** Locks or unlocks current exposure & focus (AE/AF Lock). */
+    fun setAeAfLock(locked: Boolean) = Unit
+
+    /** Cancels any active tap focus/metering and returns to continuous auto exposure/focus. */
+    fun cancelFocusAndMeter() = Unit
 
     fun setFlashMode(mode: FlashMode)
 

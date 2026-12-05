@@ -1,6 +1,7 @@
 package com.littlekenzy.lumencam.ui.camera
 
 import android.content.Context
+import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -256,17 +257,26 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
                     .size(preview.w, preview.h)
                     .viewfinderGestures(
                         onTap = { x, y -> vm.onTapToFocus(x, y) },
+                        onLongPress = { x, y -> vm.onLongPressLock(x, y) },
                         onZoom = vm::onZoomBy,
                         onSwipe = { dir ->
                             val idx = state.modes.indexOf(state.mode)
                             state.modes.getOrNull(idx + dir)?.let(vm::onModeSelected)
                         },
                     )
-                    .semantics { contentDescription = "Viewfinder. Tap to focus, pinch to zoom, swipe to change mode." },
+                    .semantics { contentDescription = "Viewfinder. Tap to focus, press and hold to lock exposure, pinch to zoom, swipe to change mode." },
             ) {
                 if (state.settings.showGrid) GridOverlay(Modifier.fillMaxSize())
                 if (state.settings.showLevel) LevelIndicator(Modifier.fillMaxSize())
-                FocusRing(state.focusPoint, state.focusTick, state.caps, state.manual.evIndex, vm::onExposureCompensation)
+                FocusRing(
+                    point = state.focusPoint,
+                    tick = state.focusTick,
+                    caps = state.caps,
+                    evIndex = state.manual.evIndex,
+                    onEv = vm::onExposureCompensation,
+                    locked = state.aeAfLocked,
+                    onToggleLock = vm::onToggleAeAfLock,
+                )
                 CountdownOverlay(state.countdown, Modifier.fillMaxSize())
                 ModeHint(state, Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
                 if (state.burstCount > 0) {
@@ -304,11 +314,19 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
                     .padding(top = topInset + 8.dp, start = 12.dp, end = 12.dp),
             )
 
+            AeAfLockBanner(
+                locked = state.aeAfLocked,
+                onUnlock = vm::onToggleAeAfLock,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = topInset + 72.dp),
+            )
+
             MessageBanner(
                 state.message,
                 Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = topInset + 70.dp),
+                    .padding(top = topInset + if (state.aeAfLocked) 112.dp else 70.dp),
             )
 
             val bottomModifier = Modifier
@@ -366,23 +384,49 @@ private fun computePreviewRect(maxW: Dp, maxH: Dp, topInset: Dp, aspect: AspectR
 }
 
 /**
- * One gesture detector for the viewfinder: tap = focus, two fingers = pinch zoom,
- * horizontal fling = change mode. Implemented manually so the three never fight.
+ * One gesture detector for the viewfinder:
+ *  - tap = focus & meter (shows EV slider + Lock button),
+ *  - press-and-hold (450 ms) = immediate AE/AF Lock on that spot,
+ *  - two fingers = pinch zoom,
+ *  - horizontal fling = change mode.
+ * Respects child consumption so tapping the Lock button or dragging the EV slider never re-triggers focus.
  */
 private fun Modifier.viewfinderGestures(
     onTap: (Float, Float) -> Unit,
+    onLongPress: (Float, Float) -> Unit,
     onZoom: (Float) -> Unit,
     onSwipe: (Int) -> Unit,
 ): Modifier = pointerInput(Unit) {
     val swipeThreshold = 72.dp.toPx()
     val tapSlop = 12.dp.toPx()
     awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
+        val down = awaitFirstDown(requireUnconsumed = true)
+        val downPos = down.position
+        val downTime = SystemClock.uptimeMillis()
         var dx = 0f
         var dy = 0f
         var multi = false
-        do {
-            val event = awaitPointerEvent()
+        var consumedByChild = false
+        var longPressFired = false
+        while (true) {
+            val remaining = if (!longPressFired && !multi && !consumedByChild && abs(dx) < tapSlop && abs(dy) < tapSlop) {
+                (450L - (SystemClock.uptimeMillis() - downTime)).coerceAtLeast(1L)
+            } else {
+                null
+            }
+            val event = if (remaining != null) {
+                withTimeoutOrNull(remaining) { awaitPointerEvent() }
+            } else {
+                awaitPointerEvent()
+            }
+            if (event == null) {
+                longPressFired = true
+                onLongPress(downPos.x / size.width, downPos.y / size.height)
+                continue
+            }
+            if (event.changes.any { it.isConsumed }) {
+                consumedByChild = true
+            }
             if (event.changes.size >= 2) {
                 multi = true
                 val z = event.calculateZoom()
@@ -394,12 +438,13 @@ private fun Modifier.viewfinderGestures(
                 dx += d.x
                 dy += d.y
             }
-        } while (event.changes.any { it.pressed })
-        if (!multi) {
+            if (event.changes.none { it.pressed }) break
+        }
+        if (!multi && !consumedByChild && !longPressFired) {
             if (abs(dx) > swipeThreshold && abs(dx) > abs(dy) * 1.5f) {
                 onSwipe(if (dx < 0) 1 else -1)
             } else if (abs(dx) < tapSlop && abs(dy) < tapSlop) {
-                onTap(down.position.x / size.width, down.position.y / size.height)
+                onTap(downPos.x / size.width, downPos.y / size.height)
             }
         }
     }

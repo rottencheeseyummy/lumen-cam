@@ -111,7 +111,11 @@ class Camera2Controller(
     @Volatile private var effectiveTargetFps = 30
     @Volatile private var displayRotation = Surface.ROTATION_0
     @Volatile private var lastAeState: Int? = null
+    @Volatile private var aeAfLocked = false
+    @Volatile private var evRelockTemporarilyUnlocked = false
     private var meteringRegion: MeteringRectangle? = null
+    private var autoCancelRunnable: Runnable? = null
+    private var pendingLockRunnable: Runnable? = null
     private var lastExposureUpdate = 0L
 
     override suspend fun start(config: SessionConfig, target: PreviewTarget) = mutex.withLock {
@@ -215,6 +219,12 @@ class Camera2Controller(
     }
 
     private fun closeInternal() {
+        autoCancelRunnable?.let { handler?.removeCallbacks(it) }
+        pendingLockRunnable?.let { handler?.removeCallbacks(it) }
+        autoCancelRunnable = null
+        pendingLockRunnable = null
+        aeAfLocked = false
+        evRelockTemporarilyUnlocked = false
         runCatching { session?.close() }
         runCatching { device?.close() }
         runCatching { jpegReader?.close() }
@@ -327,6 +337,7 @@ class Camera2Controller(
             }
             b.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
             b.set(CaptureRequest.FLASH_MODE, if (flash == FlashMode.TORCH) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
+            b.set(CaptureRequest.CONTROL_AE_LOCK, aeAfLocked && !evRelockTemporarilyUnlocked)
             if (c != null && c.supportsExposureCompensation) {
                 b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, c.evRange.clamp(m.evIndex))
             }
@@ -340,7 +351,7 @@ class Camera2Controller(
         } else {
             val continuous = if (cfg.mode.isVideo) CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             when {
-                meteringRegion != null && CameraMetadata.CONTROL_AF_MODE_AUTO in afModes ->
+                (meteringRegion != null || aeAfLocked) && CameraMetadata.CONTROL_AF_MODE_AUTO in afModes ->
                     b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
                 continuous in afModes -> b.set(CaptureRequest.CONTROL_AF_MODE, continuous)
                 CameraMetadata.CONTROL_AF_MODE_AUTO in afModes -> b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
@@ -359,6 +370,7 @@ class Camera2Controller(
             b.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, IDENTITY_TRANSFORM)
         } else {
             b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+            b.set(CaptureRequest.CONTROL_AWB_LOCK, aeAfLocked && !evRelockTemporarilyUnlocked)
         }
 
         applyZoom(b, ch, c)
@@ -556,13 +568,21 @@ class Camera2Controller(
         handler?.post { refreshRepeating() }
     }
 
-    override fun focusAndMeter(bufferX: Float, bufferY: Float) {
+    override fun focusAndMeter(bufferX: Float, bufferY: Float, lock: Boolean) {
         val h = handler ?: return
         h.post {
             val ch = chars ?: return@post
             val sess = session ?: return@post
             val b = previewBuilder ?: return@post
             val active = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+
+            autoCancelRunnable?.let { h.removeCallbacks(it) }
+            pendingLockRunnable?.let { h.removeCallbacks(it) }
+            autoCancelRunnable = null
+            pendingLockRunnable = null
+            aeAfLocked = false
+            evRelockTemporarilyUnlocked = false
+
             val cx = (bufferX * active.width()).toInt()
             val cy = (bufferY * active.height()).toInt()
             val half = (minOf(active.width(), active.height()) * 0.06f).toInt()
@@ -578,19 +598,59 @@ class Camera2Controller(
                 b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
                 sess.setRepeatingRequest(b.build(), previewCallback, h)
             }
-            // Return to continuous AF after a few seconds, like the stock camera.
-            h.postDelayed({
-                meteringRegion = null
-                runCatching {
-                    b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
-                    session?.capture(b.build(), previewCallback, h)
-                    b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-                    b.set(CaptureRequest.CONTROL_AF_REGIONS, null)
-                    b.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+
+            if (lock) {
+                val lockTask = Runnable {
+                    aeAfLocked = true
+                    refreshRepeating()
                 }
-                refreshRepeating()
-            }, 4000)
+                pendingLockRunnable = lockTask
+                h.postDelayed(lockTask, 380)
+            } else {
+                val cancelTask = Runnable {
+                    if (aeAfLocked) return@Runnable
+                    clearMeteringAndUnlockInternal(b, h)
+                }
+                autoCancelRunnable = cancelTask
+                h.postDelayed(cancelTask, 6000)
+            }
         }
+    }
+
+    override fun setAeAfLock(locked: Boolean) {
+        val h = handler ?: return
+        h.post {
+            val b = previewBuilder ?: return@post
+            autoCancelRunnable?.let { h.removeCallbacks(it) }
+            pendingLockRunnable?.let { h.removeCallbacks(it) }
+            autoCancelRunnable = null
+            pendingLockRunnable = null
+            evRelockTemporarilyUnlocked = false
+            if (locked) {
+                aeAfLocked = true
+                refreshRepeating()
+            } else {
+                clearMeteringAndUnlockInternal(b, h)
+            }
+        }
+    }
+
+    override fun cancelFocusAndMeter() {
+        setAeAfLock(false)
+    }
+
+    private fun clearMeteringAndUnlockInternal(b: CaptureRequest.Builder, h: Handler) {
+        aeAfLocked = false
+        evRelockTemporarilyUnlocked = false
+        meteringRegion = null
+        runCatching {
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+            session?.capture(b.build(), previewCallback, h)
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            b.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+            b.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+        }
+        refreshRepeating()
     }
 
     override fun setFlashMode(mode: FlashMode) {
@@ -599,8 +659,24 @@ class Camera2Controller(
     }
 
     override fun setManualSettings(settings: ManualSettings) {
+        val evChanged = settings.evIndex != manual.evIndex
         manual = settings
-        handler?.post { refreshRepeating() }
+        val h = handler ?: return
+        h.post {
+            if (aeAfLocked && evChanged) {
+                pendingLockRunnable?.let { h.removeCallbacks(it) }
+                evRelockTemporarilyUnlocked = true
+                refreshRepeating()
+                val relock = Runnable {
+                    evRelockTemporarilyUnlocked = false
+                    if (aeAfLocked) refreshRepeating()
+                }
+                pendingLockRunnable = relock
+                h.postDelayed(relock, 420)
+            } else {
+                refreshRepeating()
+            }
+        }
     }
 
     override fun setDisplayRotation(surfaceRotation: Int) {

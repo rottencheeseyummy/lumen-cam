@@ -39,6 +39,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.WbSunny
@@ -154,8 +156,10 @@ fun LevelIndicator(modifier: Modifier = Modifier) {
 }
 
 /**
- * Focus ring with an iOS-style exposure "sun" slider: drag vertically next to the ring to
- * change exposure compensation.
+ * Focus ring with an iOS-style exposure "sun" slider + direct AE/AF Lock toggle button:
+ *  - Tap a bright light -> meters cleanly, then tap the Lock pill right below the ring to freeze
+ *    exposure & focus so it never drifts back to overexposed auto-metering.
+ *  - Long-press anywhere on the viewfinder also locks immediately.
  */
 @Composable
 fun FocusRing(
@@ -164,75 +168,187 @@ fun FocusRing(
     caps: CameraCapabilities?,
     evIndex: Int,
     onEv: (Int) -> Unit,
+    locked: Boolean,
+    onToggleLock: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (point == null) return
-    val scale = remember { Animatable(1.4f) }
+    val reduceMotion = rememberReduceMotion()
+    val scale = remember { Animatable(1.38f) }
     val alpha = remember { Animatable(0f) }
     var interacting by remember { mutableStateOf(false) }
     val ev by rememberUpdatedState(evIndex)
-    LaunchedEffect(tick) {
+
+    LaunchedEffect(tick, locked, reduceMotion) {
         alpha.snapTo(1f)
-        scale.snapTo(1.4f)
-        scale.animateTo(1f, spring(0.55f, Spring.StiffnessMediumLow))
-        delay(2600)
-        while (interacting) delay(300)
-        alpha.animateTo(0.35f, tween(600))
+        if (reduceMotion) {
+            scale.snapTo(1f)
+        } else {
+            scale.snapTo(if (locked) 1.24f else 1.38f)
+            scale.animateTo(1f, liquidJellySpring())
+            if (locked) {
+                scale.animateTo(1.10f, tween(95))
+                scale.animateTo(1f, liquidJellySpring())
+            }
+        }
+        if (locked) {
+            delay(2200)
+            while (interacting) delay(300)
+            alpha.animateTo(0.76f, tween(450))
+        } else {
+            delay(5400)
+            while (interacting) delay(300)
+            alpha.animateTo(0.28f, tween(600))
+        }
     }
+
     androidx.compose.foundation.layout.BoxWithConstraints(modifier.fillMaxSize()) {
         val ringSize = 72.dp
-        run {
-            run {
-                val x = maxWidth * point.first - ringSize / 2
-                val y = maxHeight * point.second - ringSize / 2
-                Row(Modifier.offset(x, y).alpha(alpha.value), verticalAlignment = Alignment.CenterVertically) {
-                    Canvas(Modifier.size(ringSize).scale(scale.value)) {
+        val showEv = caps?.supportsExposureCompensation == true
+        val totalW = if (showEv) ringSize + 36.dp else ringSize
+        val totalH = ringSize + 40.dp
+        val x = (maxWidth * point.first - ringSize / 2).coerceIn(8.dp, (maxWidth - totalW - 8.dp).coerceAtLeast(8.dp))
+        val y = (maxHeight * point.second - ringSize / 2).coerceIn(8.dp, (maxHeight - totalH - 8.dp).coerceAtLeast(8.dp))
+
+        Column(
+            modifier = Modifier
+                .offset(x, y)
+                .alpha(alpha.value),
+            horizontalAlignment = Alignment.Start,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Canvas(Modifier.size(ringSize).scale(scale.value)) {
+                    drawRoundRect(
+                        color = LumenColors.Gold,
+                        style = Stroke((if (locked) 2.2.dp else 1.5.dp).toPx()),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()),
+                    )
+                    if (locked) {
+                        val inset = 5.dp.toPx()
                         drawRoundRect(
-                            LumenColors.Gold,
-                            style = Stroke(1.5.dp.toPx()),
-                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()),
+                            color = LumenColors.Gold.copy(alpha = 0.55f),
+                            topLeft = Offset(inset, inset),
+                            size = androidx.compose.ui.geometry.Size(size.width - inset * 2f, size.height - inset * 2f),
+                            style = Stroke(1.dp.toPx()),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(6.dp.toPx()),
                         )
                     }
-                    if (caps?.supportsExposureCompensation == true) {
-                        val range = caps.evRange
-                        val fraction = (ev - range.lower).toFloat() / (range.upper - range.lower).coerceAtLeast(1)
-                        Box(
-                            Modifier
-                                .padding(start = 6.dp)
-                                .size(width = 28.dp, height = 120.dp)
-                                .semantics { contentDescription = "Exposure compensation, drag up or down" }
-                                .pointerInput(range) {
-                                    var acc = 0f
-                                    detectVerticalDragGestures(
-                                        onDragStart = { interacting = true; acc = 0f },
-                                        onDragEnd = { interacting = false },
-                                        onDragCancel = { interacting = false },
-                                    ) { change, dy ->
-                                        change.consume()
-                                        acc += -dy
-                                        val stepPx = 120.dp.toPx() / (range.upper - range.lower).coerceAtLeast(1)
-                                        if (abs(acc) >= stepPx) {
-                                            val steps = (acc / stepPx).toInt()
-                                            acc -= steps * stepPx
-                                            onEv(range.clamp(ev + steps))
-                                        }
+                }
+                if (showEv && caps != null) {
+                    val range = caps.evRange
+                    val fraction = (ev - range.lower).toFloat() / (range.upper - range.lower).coerceAtLeast(1)
+                    Box(
+                        Modifier
+                            .padding(start = 6.dp)
+                            .size(width = 28.dp, height = 112.dp)
+                            .semantics { contentDescription = "Exposure compensation, drag up or down" }
+                            .pointerInput(range) {
+                                var acc = 0f
+                                detectVerticalDragGestures(
+                                    onDragStart = { interacting = true; acc = 0f },
+                                    onDragEnd = { interacting = false },
+                                    onDragCancel = { interacting = false },
+                                ) { change, dy ->
+                                    change.consume()
+                                    acc += -dy
+                                    val stepPx = 112.dp.toPx() / (range.upper - range.lower).coerceAtLeast(1)
+                                    if (abs(acc) >= stepPx) {
+                                        val steps = (acc / stepPx).toInt()
+                                        acc -= steps * stepPx
+                                        onEv(range.clamp(ev + steps))
                                     }
-                                },
-                            contentAlignment = Alignment.TopCenter,
-                        ) {
-                            Canvas(Modifier.fillMaxSize()) {
-                                drawLine(LumenColors.Gold.copy(alpha = 0.6f), Offset(size.width / 2, 0f), Offset(size.width / 2, size.height), 1.dp.toPx())
-                            }
-                            Icon(
-                                Icons.Rounded.WbSunny, null, tint = LumenColors.Gold,
-                                modifier = Modifier
-                                    .offset(y = 120.dp * (1f - fraction) - 10.dp)
-                                    .size(20.dp),
-                            )
+                                }
+                            },
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            drawLine(LumenColors.Gold.copy(alpha = 0.6f), Offset(size.width / 2, 0f), Offset(size.width / 2, size.height), 1.dp.toPx())
                         }
+                        Icon(
+                            Icons.Rounded.WbSunny, null, tint = LumenColors.Gold,
+                            modifier = Modifier
+                                .offset(y = 112.dp * (1f - fraction) - 10.dp)
+                                .size(20.dp),
+                        )
                     }
                 }
             }
+
+            // Direct one-tap Crystal Liquid Glass AE/AF Lock toggle right beneath the focus ring
+            Row(
+                modifier = Modifier
+                    .padding(top = 6.dp)
+                    .liquidTouchStretch(maxTranslateDp = 3.dp, maxScaleDelta = 0.06f)
+                    .liquidGlass(CircleShape, overGpuGlass = false, rimWidth = 1.1.dp)
+                    .background(
+                        if (locked) LumenColors.Gold.copy(alpha = 0.92f) else Color.Black.copy(alpha = 0.48f),
+                        CircleShape,
+                    )
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = if (locked) "Unlock exposure and focus" else "Lock exposure and focus",
+                        onClick = onToggleLock,
+                    )
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = if (locked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                    contentDescription = null,
+                    tint = if (locked) Color.Black else LumenColors.Gold,
+                    modifier = Modifier.size(13.dp),
+                )
+                Text(
+                    text = if (locked) "LOCKED" else "LOCK",
+                    color = if (locked) Color.Black else Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                )
+            }
+        }
+    }
+}
+
+/** Floating top Crystal Liquid Glass AE/AF LOCK badge; tap anywhere on it to unlock. */
+@Composable
+fun AeAfLockBanner(
+    locked: Boolean,
+    onUnlock: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val reduceMotion = rememberReduceMotion()
+    AnimatedVisibility(
+        visible = locked,
+        modifier = modifier,
+        enter = if (reduceMotion) fadeIn(tween(140)) else fadeIn(tween(150)) + scaleIn(liquidJellySpring(), initialScale = 0.82f),
+        exit = if (reduceMotion) fadeOut(tween(120)) else fadeOut(tween(130)) + scaleOut(targetScale = 0.88f),
+    ) {
+        Row(
+            modifier = Modifier
+                .liquidTouchStretch(maxTranslateDp = 4.dp, maxScaleDelta = 0.05f)
+                .liquidGlass(CircleShape, overGpuGlass = false, rimWidth = 1.25.dp)
+                .background(LumenColors.Gold.copy(alpha = 0.90f), CircleShape)
+                .clickable(role = Role.Button, onClickLabel = "Unlock AE/AF lock", onClick = onUnlock)
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+                .semantics { contentDescription = "Exposure and focus locked. Tap to unlock." },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = Color.Black,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = "AE/AF LOCK",
+                color = Color.Black,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp,
+            )
         }
     }
 }

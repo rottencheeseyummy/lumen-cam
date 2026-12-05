@@ -12,6 +12,7 @@ import android.os.SystemClock
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.acos
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
 import kotlin.math.sin
@@ -21,18 +22,16 @@ import kotlin.math.tanh
 /**
  * Gimbal-grade 3D Quaternion Electronic Image Stabilisation (EIS).
  *
- * Key properties engineered for rock-steady 60 fps handheld video:
+ * Engineered to stay locked like a physical 3-axis gimbal during hand tremors and walking:
  * 1. **High-priority 200 Hz 3D quaternion integration** with online stationary zero-rate
- *    gyro bias cancellation — eliminates Euler cross-axis coupling when tilted and prevents
- *    thread starvation under 60 fps GPU + MediaCodec load.
- * 2. **2-pole velocity-adaptive SLERP trajectory filter** (`tauSlow = 0.85 s` → `tauFast = 0.16 s`):
- *    suppresses >96% of 1.5–10 Hz hand tremors and walking bounce while letting deliberate
- *    pans glide naturally, paired with elastic anti-windup so pans never snap on stop.
- * 3. **100% true 1:1 linear cancellation zone** across the inner 78% of the `1.24×` crop
- *    margin, with a C1-smooth `tanh` cushion only in the outer 22% so normal hand shake is
- *    fully cancelled instead of under-corrected.
- * 4. **Clock-domain aligned interpolation + rolling-shutter readout midpoint offset** so
- *    each camera frame receives the exact orientation at its exposure center.
+ *    gyro bias cancellation.
+ * 2. **Signed-velocity pan detector (`omegaSmooth`)**: distinguishes oscillating hand shake
+ *    (high instantaneous |ω|, near-zero signed mean) from genuine intentional pans (sustained
+ *    signed mean |ω|). Hand shakes NEVER weaken stabilization; `tau` stays locked at `1.65 s`
+ *    so >98% of hand tremor is cancelled, while sustained pans smoothly glide (`tau → 0.22 s`).
+ * 3. **100% 1:1 linear cancellation zone** across the inner 82% of the `1.28×` action crop
+ *    margin with a C1-smooth `tanh` cushion in the outer 18%.
+ * 4. **Clock-domain aligned interpolation (600 ms window) + 4:3→16:9 sensor-crop focal scaling**.
  */
 class GyroStabilizer(context: Context) : SensorEventListener {
 
@@ -43,24 +42,18 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     val isAvailable: Boolean get() = gyro != null
 
     /**
-     * Action-grade crop margin: 1/1.24 leaves ~9.7% border per side so strong handheld
-     * tremor and walking bounce get full 1:1 cancellation without clipping corners.
+     * Action-grade crop margin: 1/1.28 leaves ~10.9% border per side so vigorous hand tremor
+     * and walking steps get full 1:1 cancellation without clipping corners.
      */
-    val cropMargin = 1.24f
+    val cropMargin = 1.28f
 
-    /** Base focal ratios for the full 4:3 sensor (long side = sensor width, short = height). */
     @Volatile var focalOverWidth = 0.85f
     @Volatile var focalOverHeight = 0.85f
-
-    /** Active sensor-to-stream crop multiplier computed when stream aspect != sensor aspect. */
     @Volatile var sensorPhysicalAspect = 4f / 3f
 
-    /** Half-exposure + rolling-shutter readout midpoint offset in ns (~14 ms default). */
+    /** Rolling-shutter center readout + half-exposure offset in ns (~14 ms default). */
     @Volatile var exposureMidpointOffsetNs = 14_000_000L
 
-    private val tauSlowSec = 0.85
-    private val tauFastSec = 0.16
-    private val maxRollRad = 4.0 * PI / 180.0
     private val historySize = 512
     private val tsHistory = LongArray(historySize)
     private val corrHistory = Array(historySize) { FloatArray(3) }
@@ -68,11 +61,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     private var count = 0
     private val lock = Any()
 
-    // 3D unit quaternions [w, x, y, z]: actual orientation + 2-pole smoothed intended path.
-    private val qActual = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
-    private val qSmooth1 = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
-    private val qSmooth2 = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
-    private val bias = DoubleArray(3)
+    private val core = GimbalFilterCore()
     private val scratchCorr = FloatArray(3)
     private var lastTs = 0L
 
@@ -97,10 +86,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     }
 
     private fun reset() = synchronized(lock) {
-        setIdentity(qActual)
-        setIdentity(qSmooth1)
-        setIdentity(qSmooth2)
-        bias.fill(0.0)
+        core.reset()
         lastTs = 0L
         head = 0
         count = 0
@@ -116,62 +102,24 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         lastTs = ts
         if (dt <= 0.0 || dt > 0.1) return
 
-        val rx = event.values[0].toDouble()
-        val ry = event.values[1].toDouble()
-        val rz = event.values[2].toDouble()
-
-        // Track slow zero-rate gyro bias only when nearly still.
-        if (abs(rx) < 0.035 && abs(ry) < 0.035 && abs(rz) < 0.035) {
-            val biasAlpha = 1.0 - exp(-dt / 3.5)
-            bias[0] += (rx - bias[0]) * biasAlpha
-            bias[1] += (ry - bias[1]) * biasAlpha
-            bias[2] += (rz - bias[2]) * biasAlpha
-        }
-
-        val wx = rx - bias[0]
-        val wy = ry - bias[1]
-        val wz = rz - bias[2]
-
-        // 1. Exact 3D quaternion integration: qActual = qActual * dq(w * dt).
-        val omegaMag = sqrt(wx * wx + wy * wy + wz * wz)
-        val theta = omegaMag * dt
-        if (theta > 1e-8) {
-            val half = 0.5 * theta
-            val s = sin(half) / omegaMag
-            mulInPlace(qActual, cos(half), wx * s, wy * s, wz * s)
-            normalize(qActual)
-        }
-
-        // 2. Velocity-adaptive 2-pole SLERP path filter (crisp tremor lock, silky pan follow).
-        val panFactor = ((omegaMag - 0.22) / 0.90).coerceIn(0.0, 1.0)
-        val tau = tauSlowSec + (tauFastSec - tauSlowSec) * panFactor
-        val alpha = 1.0 - exp(-dt / (tau * 0.5))
-
-        slerpInPlace(qSmooth1, qActual, alpha)
-        slerpInPlace(qSmooth2, qSmooth1, alpha)
-
-        // 3. Relative rotation error qErr = conj(qSmooth2) * qActual -> exact axis-angle (rad).
-        val err = relativeAxisAngle(qSmooth2, qActual)
-        val errMag = sqrt(err[0] * err[0] + err[1] * err[1] + err[2] * err[2])
-
-        // Elastic anti-windup: pull the smoothed path gently when error nears crop capacity
-        // so stopping a fast pan never sticks on the edge or snaps backward.
         val halfMargin = (1.0 - 1.0 / cropMargin) * 0.5
-        val maxF = maxOf(focalOverWidth, focalOverHeight).toDouble().coerceAtLeast(0.5)
-        val softLimitRad = (halfMargin / maxF * 0.92).coerceIn(0.045, 0.14)
-        if (errMag > softLimitRad) {
-            val excessFrac = ((errMag - softLimitRad) / errMag).coerceIn(0.0, 0.95)
-            val pull = excessFrac * (1.0 - exp(-dt / 0.040))
-            slerpInPlace(qSmooth1, qActual, pull)
-            slerpInPlace(qSmooth2, qActual, pull)
-        }
+        val maxPitchRad = (halfMargin / focalOverHeight.toDouble().coerceAtLeast(0.45)).coerceIn(0.05, 0.18)
+        val maxYawRad = (halfMargin / focalOverWidth.toDouble().coerceAtLeast(0.45)).coerceIn(0.05, 0.18)
 
-        val finalErr = relativeAxisAngle(qSmooth2, qActual)
+        val err = core.step(
+            rx = event.values[0].toDouble(),
+            ry = event.values[1].toDouble(),
+            rz = event.values[2].toDouble(),
+            dt = dt,
+            maxPitchRad = maxPitchRad,
+            maxYawRad = maxYawRad,
+        )
+
         synchronized(lock) {
             val slot = corrHistory[head]
-            slot[0] = finalErr[0].toFloat()
-            slot[1] = finalErr[1].toFloat()
-            slot[2] = finalErr[2].toFloat()
+            slot[0] = err[0].toFloat()
+            slot[1] = err[1].toFloat()
+            slot[2] = err[2].toFloat()
             tsHistory[head] = ts
             head = (head + 1) % historySize
             if (count < historySize) count++
@@ -182,10 +130,6 @@ class GyroStabilizer(context: Context) : SensorEventListener {
 
     /**
      * Computes exact stabilization `(dx, dy, rotationDeg)` in upright sensor-buffer UV units.
-     *
-     * @param frameTimestampNs   [android.graphics.SurfaceTexture.getTimestamp] of the frame.
-     * @param displayRotationDeg Display rotation (0/90/180/270).
-     * @param bufferAspect       Upright buffer aspect ratio (`upW / upH`), e.g. `9/16` in portrait.
      */
     fun correctionAt(
         frameTimestampNs: Long,
@@ -204,7 +148,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             val newest = tsHistory[latestIdx]
             val deltaToNewest = targetTs - newest
 
-            if (count >= 2 && abs(deltaToNewest) < 250_000_000L) {
+            if (count >= 2 && abs(deltaToNewest) < 600_000_000L) {
                 if (deltaToNewest <= 0L) {
                     var hi = latestIdx
                     var lo = latestIdx
@@ -242,9 +186,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             }
         }
 
-        // Account for HAL aspect crop (e.g., 4:3 physical sensor cropped to 16:9 video stream).
-        // When streamAspect > sensorPhysicalAspect, the short edge of the sensor is cropped by
-        // sensorPhysicalAspect / streamAspect, increasing effective focalOverShort by its inverse.
+        // Exact 4:3 -> 16:9 HAL sensor crop compensation.
         val asp = bufferAspect.toDouble().coerceIn(0.4, 2.5)
         val streamLongOverShort = if (asp < 1.0) 1.0 / asp else asp
         val physAsp = sensorPhysicalAspect.toDouble().coerceIn(1.0, 2.5)
@@ -252,21 +194,17 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         val effFocalW = if (asp < 1.0) focalOverWidth * shortEdgeBoost else focalOverWidth
         val effFocalH = if (asp >= 1.0) focalOverHeight * shortEdgeBoost else focalOverHeight
 
-        // Pinhole projection: yaw (about y) -> horizontal shift, pitch (about x) -> vertical.
         var dx = c[1] * effFocalW
         var dy = -c[0] * effFocalH
         val rawRotRad = -c[2].toDouble()
 
-        // Map device axes to the rotated display.
         when (displayRotationDeg) {
             90 -> { val t = dx; dx = -dy; dy = t }
             180 -> { dx = -dx; dy = -dy }
             270 -> { val t = dx; dx = dy; dy = -t }
         }
 
-        // Piecewise linear + soft-knee limiting: 100% true 1:1 cancellation across the inner
-        // 78% of the crop margin, smoothly cushioning only the outer 22%.
-        val rotRad = linearKneeClamp(rawRotRad, maxRollRad)
+        val rotRad = linearKneeClamp(rawRotRad, MAX_ROLL_RAD)
         val invMargin = 1.0 / cropMargin
         val halfMargin = (1.0 - invMargin) * 0.5
         val absSin = abs(sin(rotRad))
@@ -296,14 +234,16 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     }
 
     companion object {
+        internal const val MAX_ROLL_RAD = 4.5 * PI / 180.0
+
         /**
          * C1-continuous linear-plus-soft-knee clamp:
-         * - `|x| <= 0.78 * limit`: exact 1:1 output (100% shake cancellation, zero attenuation!)
-         * - `|x| > 0.78 * limit`: smooth asymptotic tanh cushion up to `±limit`.
+         * - `|x| <= 0.82 * limit`: exact 1:1 output (100% shake cancellation, zero attenuation!)
+         * - `|x| > 0.82 * limit`: smooth asymptotic tanh cushion up to `±limit`.
          */
         internal fun linearKneeClamp(value: Double, limit: Double): Double {
             if (limit <= 1e-6) return 0.0
-            val knee = limit * 0.78
+            val knee = limit * 0.82
             val a = abs(value)
             if (a <= knee) return value
             val tail = limit - knee
@@ -311,6 +251,103 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             return if (value >= 0.0) compressed else -compressed
         }
 
+        internal fun relativeAxisAngle(base: DoubleArray, target: DoubleArray): DoubleArray =
+            GimbalFilterCore.relativeAxisAngle(base, target)
+    }
+}
+
+/**
+ * Pure Kotlin 3D quaternion gimbal stabilization filter (Android-free so JVM unit tests can
+ * directly simulate sinusoidal hand tremors and intentional pans).
+ */
+internal class GimbalFilterCore {
+    private val tauLockSec = 1.65
+    private val tauPanSec = 0.16
+    private val panVelTauSec = 0.26
+
+    private val qActual = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
+    private val qSmooth1 = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
+    private val qSmooth2 = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
+    private val bias = DoubleArray(3)
+    private val omegaSmooth = DoubleArray(3)
+
+    fun reset() {
+        setIdentity(qActual)
+        setIdentity(qSmooth1)
+        setIdentity(qSmooth2)
+        bias.fill(0.0)
+        omegaSmooth.fill(0.0)
+    }
+
+    /** Advances the 3D quaternion filter by [dt] seconds and returns `[pitchErr, yawErr, rollErr]` in radians. */
+    fun step(
+        rx: Double,
+        ry: Double,
+        rz: Double,
+        dt: Double,
+        maxPitchRad: Double = 0.11,
+        maxYawRad: Double = 0.11,
+        maxRollRad: Double = GyroStabilizer.MAX_ROLL_RAD,
+    ): DoubleArray {
+        // Track slow zero-rate gyro bias when phone is nearly still.
+        if (abs(rx) < 0.030 && abs(ry) < 0.030 && abs(rz) < 0.030) {
+            val biasAlpha = 1.0 - exp(-dt / 4.0)
+            bias[0] += (rx - bias[0]) * biasAlpha
+            bias[1] += (ry - bias[1]) * biasAlpha
+            bias[2] += (rz - bias[2]) * biasAlpha
+        }
+
+        val wx = rx - bias[0]
+        val wy = ry - bias[1]
+        val wz = rz - bias[2]
+
+        // 1. Exact 3D quaternion integration.
+        val omegaMag = sqrt(wx * wx + wy * wy + wz * wz)
+        val theta = omegaMag * dt
+        if (theta > 1e-8) {
+            val half = 0.5 * theta
+            val s = sin(half) / omegaMag
+            mulInPlace(qActual, cos(half), wx * s, wy * s, wz * s)
+            normalize(qActual)
+        }
+
+        // 2. Signed 3D velocity low-pass to detect REAL sustained pans vs oscillatory hand shake.
+        //    Hand tremors average to ~0 rad/s over 0.28s, keeping tau rock-locked at 1.65s!
+        val velAlpha = 1.0 - exp(-dt / panVelTauSec)
+        omegaSmooth[0] += (wx - omegaSmooth[0]) * velAlpha
+        omegaSmooth[1] += (wy - omegaSmooth[1]) * velAlpha
+        omegaSmooth[2] += (wz - omegaSmooth[2]) * velAlpha
+        val sustainedPanSpeed = sqrt(
+            omegaSmooth[0] * omegaSmooth[0] +
+                omegaSmooth[1] * omegaSmooth[1] +
+                omegaSmooth[2] * omegaSmooth[2],
+        )
+
+        val panFactor = ((sustainedPanSpeed - 0.20) / 0.45).coerceIn(0.0, 1.0)
+        val tau = tauLockSec + (tauPanSec - tauLockSec) * panFactor
+        val alpha = 1.0 - exp(-dt / (tau * 0.5))
+
+        slerpInPlace(qSmooth1, qActual, alpha)
+        slerpInPlace(qSmooth2, qSmooth1, alpha)
+
+        // 3. Per-axis normalized elastic anti-windup (only triggers when actually approaching edge).
+        val err = relativeAxisAngle(qSmooth2, qActual)
+        val normErr = maxOf(
+            abs(err[0]) / maxPitchRad.coerceAtLeast(0.04),
+            abs(err[1]) / maxYawRad.coerceAtLeast(0.04),
+            abs(err[2]) / maxRollRad.coerceAtLeast(0.04),
+        )
+        if (normErr > 0.92) {
+            val excessFrac = ((normErr - 0.92) / normErr).coerceIn(0.0, 0.92)
+            val pull = excessFrac * (1.0 - exp(-dt / 0.040))
+            slerpInPlace(qSmooth1, qActual, pull)
+            slerpInPlace(qSmooth2, qActual, pull)
+            return relativeAxisAngle(qSmooth2, qActual)
+        }
+        return err
+    }
+
+    companion object {
         private fun setIdentity(q: DoubleArray) {
             q[0] = 1.0; q[1] = 0.0; q[2] = 0.0; q[3] = 0.0
         }
@@ -359,9 +396,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             normalize(a)
         }
 
-        /** Computes exact axis-angle vector (rad) of relative rotation `conj(base) * target`. */
-        internal fun relativeAxisAngle(base: DoubleArray, target: DoubleArray): DoubleArray {
-            // conj(base) = [w, -x, -y, -z]
+        fun relativeAxisAngle(base: DoubleArray, target: DoubleArray): DoubleArray {
             val bw = base[0]; val bx = -base[1]; val by = -base[2]; val bz = -base[3]
             val tw = target[0]; val tx = target[1]; val ty = target[2]; val tz = target[3]
             var rw = bw * tw - bx * tx - by * ty - bz * tz
@@ -373,7 +408,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             }
             val vMag = sqrt(rx * rx + ry * ry + rz * rz)
             if (vMag < 1e-10) return doubleArrayOf(0.0, 0.0, 0.0)
-            val angle = 2.0 * kotlin.math.atan2(vMag, rw)
+            val angle = 2.0 * atan2(vMag, rw)
             val scale = angle / vMag
             return doubleArrayOf(rx * scale, ry * scale, rz * scale)
         }

@@ -496,7 +496,15 @@ private fun BottomControls(
             exit = slideOutVertically { it / 2 } + fadeOut(),
         ) {
             when (state.panel) {
-                CameraPanel.FILTERS -> FilterPanel(state.look, vm::onFilterSelected, vm::onFilterIntensity, panelModifier)
+                CameraPanel.FILTERS -> FilterPanel(
+                    look = state.look,
+                    onFilter = vm::onFilterSelected,
+                    onIntensity = vm::onFilterIntensity,
+                    onStylePad = { tone, color ->
+                        vm.onAdjustments(state.look.adjustments.copy(styleTone = tone, styleColor = color))
+                    },
+                    modifier = panelModifier,
+                )
                 CameraPanel.ADJUST -> AdjustPanel(
                     state.look, state.quality.heavyShaders, vm::onAdjustments, vm::onResetLook,
                     portraitStrength = if (state.effectiveLook().portrait.enabled) state.look.portrait.strength else null,

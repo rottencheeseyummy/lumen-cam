@@ -64,7 +64,11 @@ import com.littlekenzy.lumencam.designsystem.components.LabeledSlider
 import com.littlekenzy.lumencam.designsystem.theme.CameraGlassTheme
 import com.littlekenzy.lumencam.designsystem.theme.LumenColors
 import com.littlekenzy.lumencam.domain.model.ExportQuality
+import com.littlekenzy.lumencam.domain.model.FilterCategory
 import com.littlekenzy.lumencam.domain.model.FilterPreset
+import com.littlekenzy.lumencam.domain.model.LookAdjustments
+import com.littlekenzy.lumencam.ui.camera.StyleSwatchChip
+import com.littlekenzy.lumencam.ui.components.PhotographicStylePad
 import com.littlekenzy.lumencam.ui.components.ToneCurveEditor
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -173,27 +177,54 @@ fun EditorScreen(onBack: () -> Unit, onDone: (String) -> Unit, vm: EditorViewMod
                             Text("Drag corners or the frame to crop", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
                         }
                     }
-                    EditorTab.FILTER -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterPreset.BUILT_IN.forEach { f ->
-                                GlassChip(f.displayName, f.id == state.look.filter.id, { vm.setFilter(f) }, overGpuGlass = false, contentDescription = "Filter ${f.displayName}")
+                    EditorTab.FILTER -> {
+                        var category by remember(state.look.filter.category) { mutableStateOf(state.look.filter.category) }
+                        val presets = remember(category) { FilterPreset.byCategory(category) }
+                        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                FilterCategory.entries.forEach { cat ->
+                                    GlassChip(cat.label, cat == category, { category = cat }, overGpuGlass = false, contentDescription = "Category ${cat.label}")
+                                }
                             }
-                        }
-                        if (state.look.filter.lutAsset != null) {
-                            LabeledSlider("Intensity", state.look.filterIntensity, vm::setIntensity, "${(state.look.filterIntensity * 100).roundToInt()}%", range = 0f..1f)
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                presets.forEach { f ->
+                                    StyleSwatchChip(f, f.id == state.look.filter.id, { vm.setFilter(f) })
+                                }
+                            }
+                            PhotographicStylePad(
+                                tone = state.look.adjustments.styleTone,
+                                color = state.look.adjustments.styleColor,
+                                accentColor = Color(state.look.filter.swatchArgb),
+                                onChange = { tone, color ->
+                                    vm.setAdjustments(state.look.adjustments.copy(styleTone = tone, styleColor = color))
+                                },
+                            )
+                            if (state.look.filter.lutAsset != null) {
+                                LabeledSlider("Palette", state.look.filterIntensity, vm::setIntensity, "${(state.look.filterIntensity * 100).roundToInt()}%", range = 0f..1f)
+                            }
                         }
                     }
                     EditorTab.ADJUST -> {
                         val a = state.look.adjustments
                         Column(Modifier.verticalScroll(rememberScrollState())) {
-                            LabeledSlider("Exposure", a.exposure, { vm.setAdjustments(a.copy(exposure = it)) }, "%+.1f EV".format(a.exposure), range = -2f..2f)
-                            LabeledSlider("Contrast", a.contrast, { vm.setAdjustments(a.copy(contrast = it)) }, "${(a.contrast * 100).roundToInt()}")
-                            LabeledSlider("Saturation", a.saturation, { vm.setAdjustments(a.copy(saturation = it)) }, "${(a.saturation * 100).roundToInt()}")
-                            LabeledSlider("Warmth", a.warmth, { vm.setAdjustments(a.copy(warmth = it)) }, "${(a.warmth * 100).roundToInt()}")
-                            LabeledSlider("Tint", a.tint, { vm.setAdjustments(a.copy(tint = it)) }, "${(a.tint * 100).roundToInt()}")
-                            LabeledSlider("Vignette", a.vignette, { vm.setAdjustments(a.copy(vignette = it)) }, "${(a.vignette * 100).roundToInt()}", range = 0f..1f)
-                            LabeledSlider("Grain", a.grain, { vm.setAdjustments(a.copy(grain = it)) }, "${(a.grain * 100).roundToInt()}", range = 0f..1f)
-                            LabeledSlider("Sharpen", a.sharpen, { vm.setAdjustments(a.copy(sharpen = it)) }, "${(a.sharpen * 100).roundToInt()}", range = 0f..1f)
+                            Row(Modifier.padding(bottom = 6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GlassChip("iPhone Pro", false, { vm.setAdjustments(LookAdjustments.IPHONE_PRO) }, overGpuGlass = false, contentDescription = "Apply iPhone Pro preset")
+                                GlassChip("Pro Video", false, { vm.setAdjustments(LookAdjustments.PRO_VIDEO) }, overGpuGlass = false, contentDescription = "Apply Pro Video preset")
+                            }
+                            LabeledSlider("Exposure", a.exposure, { vm.setAdjustments(a.copy(exposure = it)) }, "%+.1f EV".format(a.exposure), range = -2f..2f, onReset = { vm.setAdjustments(a.copy(exposure = 0f)) })
+                            LabeledSlider("Highlights", a.highlights, { vm.setAdjustments(a.copy(highlights = it)) }, "${(a.highlights * 100).roundToInt()}", onReset = { vm.setAdjustments(a.copy(highlights = 0f)) })
+                            LabeledSlider("Shadows", a.shadows, { vm.setAdjustments(a.copy(shadows = it)) }, "${(a.shadows * 100).roundToInt()}", onReset = { vm.setAdjustments(a.copy(shadows = 0f)) })
+                            LabeledSlider("Contrast", a.contrast, { vm.setAdjustments(a.copy(contrast = it)) }, "${(a.contrast * 100).roundToInt()}", onReset = { vm.setAdjustments(a.copy(contrast = 0f)) })
+                            LabeledSlider("Vibrance", a.vibrance, { vm.setAdjustments(a.copy(vibrance = it)) }, "${(a.vibrance * 100).roundToInt()}", onReset = { vm.setAdjustments(a.copy(vibrance = 0f)) })
+                            LabeledSlider("Saturation", a.saturation, { vm.setAdjustments(a.copy(saturation = it)) }, "${(a.saturation * 100).roundToInt()}", onReset = { vm.setAdjustments(a.copy(saturation = 0f)) })
+                            LabeledSlider("Warmth", a.warmth, { vm.setAdjustments(a.copy(warmth = it)) }, "${(a.warmth * 100).roundToInt()}", onReset = { vm.setAdjustments(a.copy(warmth = 0f)) })
+                            LabeledSlider("Tint", a.tint, { vm.setAdjustments(a.copy(tint = it)) }, "${(a.tint * 100).roundToInt()}", onReset = { vm.setAdjustments(a.copy(tint = 0f)) })
+                            LabeledSlider("Shadow tint", a.shadowTint, { vm.setAdjustments(a.copy(shadowTint = it)) }, "${(a.shadowTint * 100).roundToInt()}", onReset = { vm.setAdjustments(a.copy(shadowTint = 0f)) })
+                            LabeledSlider("Highlight tint", a.highlightTint, { vm.setAdjustments(a.copy(highlightTint = it)) }, "${(a.highlightTint * 100).roundToInt()}", onReset = { vm.setAdjustments(a.copy(highlightTint = 0f)) })
+                            LabeledSlider("Fade", a.fade, { vm.setAdjustments(a.copy(fade = it)) }, "${(a.fade * 100).roundToInt()}", range = 0f..1f, onReset = { vm.setAdjustments(a.copy(fade = 0f)) })
+                            LabeledSlider("Vignette", a.vignette, { vm.setAdjustments(a.copy(vignette = it)) }, "${(a.vignette * 100).roundToInt()}", range = 0f..1f, onReset = { vm.setAdjustments(a.copy(vignette = 0f)) })
+                            LabeledSlider("Grain", a.grain, { vm.setAdjustments(a.copy(grain = it)) }, "${(a.grain * 100).roundToInt()}", range = 0f..1f, onReset = { vm.setAdjustments(a.copy(grain = 0f)) })
+                            LabeledSlider("Sharpen", a.sharpen, { vm.setAdjustments(a.copy(sharpen = it)) }, "${(a.sharpen * 100).roundToInt()}", range = 0f..1f, onReset = { vm.setAdjustments(a.copy(sharpen = 0f)) })
                         }
                     }
                     EditorTab.CURVE -> Box(Modifier.verticalScroll(rememberScrollState())) {

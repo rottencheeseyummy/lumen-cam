@@ -311,7 +311,8 @@ class CameraViewModel @Inject constructor(
                     _exposure.value = info
                     val expNs = info?.exposureTimeNs
                     if (expNs != null && expNs > 0L) {
-                        stabilizer.exposureMidpointOffsetNs = (expNs / 2L).coerceIn(4_000_000L, 20_000_000L)
+                        // Rolling-shutter center row (~6 ms readout) + half exposure time.
+                        stabilizer.exposureMidpointOffsetNs = (6_000_000L + expNs / 2L).coerceIn(8_000_000L, 26_000_000L)
                     }
                 }
             }
@@ -677,6 +678,9 @@ class CameraViewModel @Inject constructor(
             detector.focalRatios(lens.cameraId)?.let { (fw, fh) ->
                 stabilizer.focalOverWidth = fw * st.zoom
                 stabilizer.focalOverHeight = fh * st.zoom
+            }
+            detector.sensorAspect(lens.cameraId)?.let { asp ->
+                stabilizer.sensorPhysicalAspect = asp
             }
             renderer.setStabilizer(stabilizer)
         } else {

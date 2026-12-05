@@ -342,12 +342,16 @@ class Camera2Controller(
                 else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF,
             )
         }
-        if (cfg.mode.isVideo && c?.supportsVideoStabilization == true) {
-            b.set(
-                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                if (cfg.stabilization == StabilizationMode.STANDARD) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
-            )
+        if (cfg.mode.isVideo && (c?.supportsPreviewStabilization == true || c?.supportsVideoStabilization == true)) {
+            val wantStandard = cfg.stabilization == StabilizationMode.STANDARD
+            val hwMode = when {
+                wantStandard && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && c.supportsPreviewStabilization ->
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                wantStandard && c.supportsVideoStabilization ->
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            }
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, hwMode)
         }
     }
 

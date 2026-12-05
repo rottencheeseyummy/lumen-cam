@@ -101,8 +101,10 @@ class CameraCapabilityDetector(private val context: Context) {
         val highSpeed = runCatching { map?.highSpeedVideoFpsRanges?.maxOfOrNull { it.upper } ?: 0 }.getOrDefault(0)
         val ois = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
             ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
-        val vstab = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
-            ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+        val vstabModes = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
+        val vstab = CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON in vstabModes
+        val pstab = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in vstabModes
         val zoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { FloatSpan(it.lower, it.upper) }
         } else null
@@ -129,6 +131,7 @@ class CameraCapabilityDetector(private val context: Context) {
             supportsManualWhiteBalance = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING in available,
             supportsOis = ois,
             supportsVideoStabilization = vstab,
+            supportsPreviewStabilization = pstab,
             supports60Fps = fpsRanges.any { it.upper >= 60 },
             supportsHighSpeed = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO in available && highSpeed >= 120,
             maxHighSpeedFps = highSpeed,
@@ -261,5 +264,13 @@ class CameraCapabilityDetector(private val context: Context) {
         val size = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
         // Sensor is landscape; in a portrait viewfinder the short side is horizontal.
         (f / size.height) to (f / size.width)
+    }.getOrNull()
+
+    /** Physical sensor long-edge / short-edge aspect ratio (typically 4/3 = 1.333). */
+    fun sensorAspect(cameraId: String): Float? = runCatching {
+        val ch = manager.getCameraCharacteristics(cameraId)
+        val size = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
+        if (size.width <= 0f || size.height <= 0f) return null
+        maxOf(size.width, size.height) / minOf(size.width, size.height)
     }.getOrNull()
 }

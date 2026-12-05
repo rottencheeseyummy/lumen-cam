@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
             val updateVm: UpdateViewModel = hiltViewModel()
             val settings by settingsVm.settings.collectAsStateWithLifecycle()
             val pendingUpdate by updateVm.pendingUpdate.collectAsStateWithLifecycle()
+            val downloadState by updateVm.downloadState.collectAsStateWithLifecycle()
             val manualStatus by updateVm.manualStatus.collectAsStateWithLifecycle()
             LaunchedEffect(Unit) { updateVm.checkOnStartup() }
             LaunchedEffect(manualStatus) {
@@ -69,8 +70,11 @@ class MainActivity : ComponentActivity() {
                 pendingUpdate?.let { info ->
                     UpdateDialog(
                         info = info,
-                        onUpdateNow = { updateVm.dismissForSession() },
+                        downloadState = downloadState,
+                        onStartDownload = { updateVm.startDownload(info) },
+                        onCancelDownload = { updateVm.cancelDownload() },
                         onRemindTomorrow = { updateVm.remindInOneDay() },
+                        onDismiss = { updateVm.dismissForSession() },
                     )
                 }
             }

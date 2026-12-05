@@ -8,6 +8,7 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
+import android.os.Build
 import android.util.Log
 import android.util.Size
 import androidx.annotation.OptIn
@@ -232,14 +233,22 @@ class CameraXController(
                     CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD,
                 )
             }
-            // Hardware EIS & OIS only for STANDARD; in GYRO_EIS our software gyro stabilizer owns
-            // stabilization cleanly (running hardware OIS underneath body-gyro EIS double-corrects).
-            if (config.mode.isVideo && caps.supportsVideoStabilization) {
-                extender.setCaptureRequestOption(
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    if (config.stabilization == StabilizationMode.STANDARD) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                    else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
-                )
+            // Hardware Preview EIS + OIS for STANDARD: on Android 13+ (API 33+), PREVIEW_STABILIZATION
+            // actually stabilizes the Preview SurfaceTexture stream that our GL recorder captures.
+            // In GYRO_EIS mode both hardware EIS and OIS are explicitly disabled so our 3D quaternion
+            // gyro stabilizer has a clean, uncompensated optical stream (zero double-correction).
+            if (config.mode.isVideo && (caps.supportsPreviewStabilization || caps.supportsVideoStabilization)) {
+                val wantStandard = config.stabilization == StabilizationMode.STANDARD
+                val usePreviewStab = wantStandard &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    caps.supportsPreviewStabilization
+                previewBuilder.setPreviewStabilizationEnabled(usePreviewStab)
+                val hwMode = when {
+                    usePreviewStab -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                    wantStandard && caps.supportsVideoStabilization -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    else -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                }
+                extender.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, hwMode)
             }
             if (caps.supportsOis) {
                 val wantOis = if (config.mode.isVideo) {

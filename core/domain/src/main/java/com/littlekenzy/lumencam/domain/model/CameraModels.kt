@@ -82,6 +82,7 @@ data class CameraCapabilities(
     val supportsManualWhiteBalance: Boolean,
     val supportsOis: Boolean,
     val supportsVideoStabilization: Boolean,
+    val supportsPreviewStabilization: Boolean = false,
     val supports60Fps: Boolean,
     val supportsHighSpeed: Boolean,
     val maxHighSpeedFps: Int,

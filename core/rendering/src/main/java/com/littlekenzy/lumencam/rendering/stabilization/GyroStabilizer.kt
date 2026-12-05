@@ -7,34 +7,35 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /**
  * Gyroscope-based Electronic Image Stabilisation (EIS).
  *
- * How it works
- * ------------
- * 1. **Integrate** the gyroscope's angular velocity (rad/s around the device x/y/z axes)
- *    into an absolute camera orientation θ(t). Hand shake is small, so the three axes are
- *    integrated independently (small-angle approximation) – no quaternion needed.
- * 2. **Estimate the intended path** S(t) by low-pass filtering θ(t) with a time constant
- *    of ~0.35 s. Pans and tilts the user *wants* survive the filter, jitter does not.
- * 3. **Correction** = θ(t) − S(t) (the shake). It is converted into an image-space
- *    transform with the pinhole model: a rotation of δ rad about the y/x axis moves the
- *    image by f·tan(δ) ≈ f·δ pixels, rotation about z rotates the image.
- * 4. The renderer applies the correction to the *texture coordinates* of a slightly
- *    zoomed-in crop ([cropMargin]); offsets are clamped so the crop never leaves the
- *    sensor image (no black borders).
+ * Pipeline
+ * --------
+ * 1. **Bias-compensated 200 Hz integration**: integrates angular velocity into camera
+ *    orientation θ(t) while gently tracking zero-rate gyro bias when stationary.
+ * 2. **Velocity-adaptive 2-pole path filter with elastic anti-windup**: estimates the
+ *    intended smooth camera trajectory S(t). Hand tremors are strongly damped (τ ≈ 0.45 s),
+ *    while deliberate pans smoothly shorten τ (→ 0.14 s) and pull S(t) with an elastic
+ *    anti-windup spring so the correction never slams into the crop wall or sticks/snaps.
+ * 3. **Clock-domain aligned interpolation**: auto-detects whether the camera HAL timestamps
+ *    frames in CLOCK_BOOTTIME or CLOCK_MONOTONIC, aligns to the gyro's CLOCK_BOOTTIME, adds
+ *    half-exposure midpoint latency compensation, and linearly interpolates the 200 Hz ring.
+ * 4. **Coupled soft-knee crop limiting**: reserves the exact corner margin consumed by
+ *    aspect-corrected roll rotation and applies smooth `tanh` soft-saturation to translation
+ *    and roll so motion stays continuous and never exposes black borders.
  *
- * Every gyro sample is stored with its timestamp in a ring buffer. The renderer asks for
- * the correction at the *camera frame timestamp*, so the correction matches the moment
- * the frame was exposed rather than "now" (this matters: the camera pipeline is
- * 30–60 ms behind the gyro). If the clocks don't overlap the newest sample is used.
- *
- * Sign conventions are derived from the Android sensor frame (x right, y up, z out of
- * the screen) for the back camera; front camera stabilisation is disabled.
+ * Sign conventions follow the Android sensor frame (x right, y up, z out of screen) for
+ * the back camera; front camera stabilisation is disabled.
  */
 class GyroStabilizer(context: Context) : SensorEventListener {
 
@@ -44,13 +45,21 @@ class GyroStabilizer(context: Context) : SensorEventListener {
 
     val isAvailable: Boolean get() = gyro != null
 
-    /** Visible fraction of the frame; 1/1.12 leaves a 6% border on each side for correction. */
-    val cropMargin = 1.12f
+    /**
+     * Visible fraction of the sensor frame; 1/1.15 leaves ~6.5% margin on each side for
+     * combined translation + roll correction without clipping corners.
+     */
+    val cropMargin = 1.15f
 
     @Volatile var focalOverWidth = 0.75f
     @Volatile var focalOverHeight = 1.0f
 
-    private val tauSec = 0.35
+    /** Half-exposure + readout center offset in ns (~8 ms default for 30/60 fps video). */
+    @Volatile var exposureMidpointOffsetNs = 8_000_000L
+
+    private val tauSlowSec = 0.45
+    private val tauFastSec = 0.14
+    private val maxRollRad = 2.8 * PI / 180.0
     private val historySize = 512
     private val tsHistory = LongArray(historySize)
     private val corrHistory = Array(historySize) { FloatArray(3) }
@@ -58,11 +67,12 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     private var count = 0
     private val lock = Any()
 
-    // Integrated orientation and smoothed path, radians.
+    // Integrated orientation, 2-pole smoothed path, and online zero-rate bias (rad / rad/s).
     private val angle = DoubleArray(3)
-    private val smooth = DoubleArray(3)
+    private val smooth1 = DoubleArray(3)
+    private val smooth2 = DoubleArray(3)
+    private val bias = DoubleArray(3)
     private val scratchCorr = FloatArray(3)
-    private val dampedOut = FloatArray(3)
     private var lastTs = 0L
 
     fun start() {
@@ -71,7 +81,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         val t = HandlerThread("LumenGyro").also { it.start() }
         thread = t
         // 5 ms (200 Hz) is the fastest rate allowed without HIGH_SAMPLING_RATE_SENSORS on
-        // Android 12+; it is plenty for 30/60 fps video. SENSOR_DELAY_FASTEST would throw.
+        // Android 12+; plenty for 30/60 fps video without triggering SecurityException.
         val ok = try {
             sensorManager.registerListener(this, gyro, 5_000, Handler(t.looper))
         } catch (e: SecurityException) {
@@ -88,7 +98,13 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     }
 
     private fun reset() = synchronized(lock) {
-        angle.fill(0.0); smooth.fill(0.0); dampedOut.fill(0f); lastTs = 0L; head = 0; count = 0
+        angle.fill(0.0)
+        smooth1.fill(0.0)
+        smooth2.fill(0.0)
+        bias.fill(0.0)
+        lastTs = 0L
+        head = 0
+        count = 0
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -99,19 +115,62 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         }
         val dt = (ts - lastTs) / 1e9
         lastTs = ts
-        if (dt <= 0 || dt > 0.1) return
+        if (dt <= 0.0 || dt > 0.1) return
 
-        // 1. integrate angular velocity.
-        for (i in 0..2) angle[i] += event.values[i] * dt
-        // 2. exponential low-pass = intended camera path (frame-rate independent alpha).
-        val alpha = 1.0 - exp(-dt / tauSec)
-        for (i in 0..2) smooth[i] += (angle[i] - smooth[i]) * alpha
+        val rx = event.values[0].toDouble()
+        val ry = event.values[1].toDouble()
+        val rz = event.values[2].toDouble()
 
-        // 3. correction (shake) clamped to ±3° so a fast pan never produces a huge jump.
-        val maxRad = 3.0 * PI / 180.0
+        // Track slow gyro zero-rate bias only when the device is nearly stationary.
+        if (abs(rx) < 0.035 && abs(ry) < 0.035 && abs(rz) < 0.035) {
+            val biasAlpha = 1.0 - exp(-dt / 4.0)
+            bias[0] += (rx - bias[0]) * biasAlpha
+            bias[1] += (ry - bias[1]) * biasAlpha
+            bias[2] += (rz - bias[2]) * biasAlpha
+        }
+
+        val wx = rx - bias[0]
+        val wy = ry - bias[1]
+        val wz = rz - bias[2]
+
+        // 1. Integrate bias-corrected angular velocity.
+        angle[0] += wx * dt
+        angle[1] += wy * dt
+        angle[2] += wz * dt
+
+        // 2. Velocity-adaptive 2-pole low-pass filter for the intended camera trajectory.
+        //    Fast deliberate pans smoothly shorten tau so the frame glides without hitting walls.
+        val omegaMag = sqrt(wx * wx + wy * wy + wz * wz)
+        val panFactor = ((omegaMag - 0.15) / 0.70).coerceIn(0.0, 1.0)
+        val tau = tauSlowSec + (tauFastSec - tauSlowSec) * panFactor
+        // Each cascaded pole uses tau * 0.5 for crisp critically-damped step response.
+        val alpha = 1.0 - exp(-dt / (tau * 0.5))
+
+        // Available angular margin before soft saturation begins.
+        val halfMargin = (1.0 - 1.0 / cropMargin) * 0.5
+        val maxPitchRad = (halfMargin / focalOverHeight.toDouble().coerceAtLeast(0.35)).coerceIn(0.025, 0.12)
+        val maxYawRad = (halfMargin / focalOverWidth.toDouble().coerceAtLeast(0.35)).coerceIn(0.025, 0.12)
+        val softLimits = doubleArrayOf(maxPitchRad * 0.85, maxYawRad * 0.85, maxRollRad * 0.85)
+
+        for (i in 0..2) {
+            smooth1[i] += (angle[i] - smooth1[i]) * alpha
+            smooth2[i] += (smooth1[i] - smooth2[i]) * alpha
+
+            // Elastic anti-windup: when deviation nears crop margin, gently pull the path
+            // along with the camera so stopping a pan never causes stick-slip snapping.
+            val err = angle[i] - smooth2[i]
+            val lim = softLimits[i]
+            if (abs(err) > lim) {
+                val excess = err - (if (err > 0) lim else -lim)
+                val pull = excess * (1.0 - exp(-dt / 0.055))
+                smooth1[i] += pull
+                smooth2[i] += pull
+            }
+        }
+
         synchronized(lock) {
             val slot = corrHistory[head]
-            for (i in 0..2) slot[i] = (angle[i] - smooth[i]).coerceIn(-maxRad, maxRad).toFloat()
+            for (i in 0..2) slot[i] = (angle[i] - smooth2[i]).toFloat()
             tsHistory[head] = ts
             head = (head + 1) % historySize
             if (count < historySize) count++
@@ -121,13 +180,24 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     /**
-     * Correction for a frame. Returns (dx, dy, rotationDeg) in output-uv units, already
-     * clamped to the available crop margin.
+     * Computes the exact stabilization transform for a camera frame.
      *
-     * @param displayRotationDeg display rotation (0/90/180/270) so device axes map to screen axes.
+     * Returns `(dx, dy, rotationDeg)` in upright sensor-buffer UV units, smoothly soft-limited
+     * so combined translation + aspect-corrected roll never clips outside the sensor buffer.
+     *
+     * @param frameTimestampNs   [android.graphics.SurfaceTexture.getTimestamp] of the frame.
+     * @param displayRotationDeg Display rotation (0/90/180/270) mapping device axes to screen.
+     * @param bufferAspect       Upright buffer aspect ratio (`upW / upH`), used to reserve the
+     *                           exact corner margin consumed by roll rotation.
      */
-    fun correctionAt(frameTimestampNs: Long, displayRotationDeg: Int, out: FloatArray) {
+    fun correctionAt(
+        frameTimestampNs: Long,
+        displayRotationDeg: Int,
+        out: FloatArray,
+        bufferAspect: Float = 9f / 16f,
+    ) {
         val c = scratchCorr
+        val targetTs = alignTimestampToBoottime(frameTimestampNs) + exposureMidpointOffsetNs
         synchronized(lock) {
             if (count == 0) {
                 out[0] = 0f; out[1] = 0f; out[2] = 0f
@@ -135,51 +205,94 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             }
             val latestIdx = (head - 1 + historySize) % historySize
             val newest = tsHistory[latestIdx]
-            if (abs(frameTimestampNs - newest) < 200_000_000L && count >= 2) {
-                // Find the two samples bracketing frameTimestampNs and linearly interpolate
-                // so fast pans & hand tremors stay silky smooth without discrete sample stepping.
-                var hi = latestIdx
-                var lo = latestIdx
-                for (k in 1 until count) {
-                    val idx = (head - 1 - k + historySize * 2) % historySize
-                    if (tsHistory[idx] <= frameTimestampNs) {
+            val deltaToNewest = targetTs - newest
+
+            if (count >= 2 && abs(deltaToNewest) < 250_000_000L) {
+                if (deltaToNewest <= 0L) {
+                    // Normal path: targetTs lies inside the ring buffer — linearly interpolate.
+                    var hi = latestIdx
+                    var lo = latestIdx
+                    for (k in 1 until count) {
+                        val idx = (head - 1 - k + historySize * 2) % historySize
+                        if (tsHistory[idx] <= targetTs) {
+                            lo = idx
+                            break
+                        }
+                        hi = idx
                         lo = idx
-                        break
                     }
-                    hi = idx
-                    lo = idx
+                    val tLo = tsHistory[lo]
+                    val tHi = tsHistory[hi]
+                    val frac = if (tHi > tLo) {
+                        ((targetTs - tLo).toDouble() / (tHi - tLo).toDouble()).coerceIn(0.0, 1.0).toFloat()
+                    } else 1f
+                    val a = corrHistory[lo]
+                    val b = corrHistory[hi]
+                    c[0] = a[0] + (b[0] - a[0]) * frac
+                    c[1] = a[1] + (b[1] - a[1]) * frac
+                    c[2] = a[2] + (b[2] - a[2]) * frac
+                } else {
+                    // Frame is slightly ahead of newest gyro packet: gently extrapolate up to 12 ms.
+                    val prevIdx = (latestIdx - 1 + historySize) % historySize
+                    val span = (newest - tsHistory[prevIdx]).coerceAtLeast(1_000_000L)
+                    val extrapFrac = (deltaToNewest.coerceAtMost(12_000_000L).toFloat() / span.toFloat()).coerceIn(0f, 1.5f)
+                    val a = corrHistory[prevIdx]
+                    val b = corrHistory[latestIdx]
+                    c[0] = b[0] + (b[0] - a[0]) * extrapFrac
+                    c[1] = b[1] + (b[1] - a[1]) * extrapFrac
+                    c[2] = b[2] + (b[2] - a[2]) * extrapFrac
                 }
-                val tLo = tsHistory[lo]
-                val tHi = tsHistory[hi]
-                val frac = if (tHi > tLo) ((frameTimestampNs - tLo).toFloat() / (tHi - tLo).toFloat()).coerceIn(0f, 1f) else 1f
-                val a = corrHistory[lo]
-                val b = corrHistory[hi]
-                c[0] = a[0] + (b[0] - a[0]) * frac
-                c[1] = a[1] + (b[1] - a[1]) * frac
-                c[2] = a[2] + (b[2] - a[2]) * frac
             } else {
                 corrHistory[latestIdx].copyInto(c)
             }
         }
+
         // Pinhole projection: yaw (about y) -> horizontal shift, pitch (about x) -> vertical.
         var dx = c[1] * focalOverWidth
         var dy = -c[0] * focalOverHeight
-        val rot = -c[2] * (180f / PI.toFloat())
+        val rawRotRad = -c[2].toDouble()
+
         // Map device axes to the rotated display.
         when (displayRotationDeg) {
             90 -> { val t = dx; dx = -dy; dy = t }
             180 -> { dx = -dx; dy = -dy }
             270 -> { val t = dx; dx = dy; dy = -t }
         }
-        val limit = (1f - 1f / cropMargin) / 2f
-        val tx = dx.coerceIn(-limit, limit)
-        val ty = dy.coerceIn(-limit, limit)
-        // Light temporal smoothing prevents micro-jitter when gyro and camera clocks drift.
-        dampedOut[0] += (tx - dampedOut[0]) * 0.65f
-        dampedOut[1] += (ty - dampedOut[1]) * 0.65f
-        dampedOut[2] += (rot - dampedOut[2]) * 0.65f
-        out[0] = dampedOut[0]
-        out[1] = dampedOut[1]
-        out[2] = dampedOut[2]
+
+        // Soft-limit roll first, then reserve the exact rotated-corner cost from translation margin.
+        val rotRad = softClamp(rawRotRad, maxRollRad)
+        val invMargin = 1.0 / cropMargin
+        val halfMargin = (1.0 - invMargin) * 0.5
+        val asp = bufferAspect.toDouble().coerceIn(0.4, 2.5)
+        val absSin = abs(sin(rotRad))
+        val oneMinusCos = 1.0 - cos(rotRad)
+        val rotCostX = 0.5 * invMargin * (absSin / asp + oneMinusCos)
+        val rotCostY = 0.5 * invMargin * (absSin * asp + oneMinusCos)
+
+        val availX = (halfMargin - rotCostX).coerceAtLeast(0.0)
+        val availY = (halfMargin - rotCostY).coerceAtLeast(0.0)
+
+        out[0] = softClamp(dx.toDouble(), availX).toFloat()
+        out[1] = softClamp(dy.toDouble(), availY).toFloat()
+        out[2] = (rotRad * (180.0 / PI)).toFloat()
+    }
+
+    /** Maps a camera frame timestamp onto CLOCK_BOOTTIME (SensorEvent.timestamp domain). */
+    private fun alignTimestampToBoottime(frameTs: Long): Long {
+        val bootNow = SystemClock.elapsedRealtimeNanos()
+        if (frameTs <= 0L) return bootNow - 25_000_000L
+        val monoNow = System.nanoTime()
+        val diffBoot = abs(frameTs - bootNow)
+        val diffMono = abs(frameTs - monoNow)
+        return when {
+            diffBoot <= diffMono && diffBoot < 5_000_000_000L -> frameTs
+            diffMono < diffBoot && diffMono < 5_000_000_000L -> frameTs + (bootNow - monoNow)
+            else -> bootNow - 25_000_000L
+        }
+    }
+
+    private fun softClamp(value: Double, limit: Double): Double {
+        if (limit <= 1e-6) return 0.0
+        return limit * tanh(value / limit)
     }
 }

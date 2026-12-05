@@ -306,7 +306,15 @@ class CameraViewModel @Inject constructor(
                     if (s is CameraSessionState.Error) showMessage(s.message)
                 }
             }
-            controllerJobs += viewModelScope.launch { c.exposureInfo.collect { _exposure.value = it } }
+            controllerJobs += viewModelScope.launch {
+                c.exposureInfo.collect { info ->
+                    _exposure.value = info
+                    val expNs = info?.exposureTimeNs
+                    if (expNs != null && expNs > 0L) {
+                        stabilizer.exposureMidpointOffsetNs = (expNs / 2L).coerceIn(4_000_000L, 20_000_000L)
+                    }
+                }
+            }
         }
         val c = controller!!
         c.setDisplayRotation(displayRotation)
@@ -379,6 +387,14 @@ class CameraViewModel @Inject constructor(
             .lastOrNull { z >= it.zoomRatio - 0.01f } ?: st.lens
         _state.update { it.copy(zoom = z, lens = lensForZoom ?: it.lens) }
         controller?.setZoomRatio(z)
+        if (_state.value.eisActive) {
+            (lensForZoom ?: st.lens)?.let { activeLens ->
+                detector.focalRatios(activeLens.cameraId)?.let { (fw, fh) ->
+                    stabilizer.focalOverWidth = fw * z
+                    stabilizer.focalOverHeight = fh * z
+                }
+            }
+        }
     }
 
     fun onZoomTo(ratio: Float) = onZoomBy(ratio / _state.value.zoom)

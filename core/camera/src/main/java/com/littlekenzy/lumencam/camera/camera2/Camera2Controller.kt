@@ -330,8 +330,17 @@ class Camera2Controller(
             }
             range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it.toRange()) }
         }
-        if (c?.supportsOis == true && cfg.stabilization != StabilizationMode.OFF) {
-            b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+        if (c?.supportsOis == true) {
+            val wantOis = if (cfg.mode.isVideo) {
+                cfg.stabilization == StabilizationMode.STANDARD
+            } else {
+                cfg.stabilization != StabilizationMode.OFF
+            }
+            b.set(
+                CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (wantOis) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+            )
         }
         if (cfg.mode.isVideo && c?.supportsVideoStabilization == true) {
             b.set(

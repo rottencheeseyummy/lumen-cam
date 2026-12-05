@@ -466,7 +466,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             // [1] grade: camera OES -> scene
             val graded = gradedFbo!!
             graded.bind()
-            buildUvMatrix(uvMatrix, withStabilization = true)
+            buildUvMatrix(uvMatrix, withStabilization = true, sampleStabilizer = newCameraFrame)
             GLES30.glUseProgram(gradeProgram)
             GLES30.glUniformMatrix4fv(gradeU["uTexMatrix"], 1, false, texMatrix, 0)
             GLES30.glUniformMatrix4fv(gradeU["uUvMatrix"], 1, false, uvMatrix, 0)
@@ -539,21 +539,37 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     }
 
     /**
-     * uUvMatrix = T(.5) · Rz(rotation) · Mirror · [EIS: T(dx,dy) · Rz(θ) · S(1/margin)] · Fill · T(-.5)
+     * uUvMatrix = T(.5) · Rz(rotation) · Mirror · [EIS: T(dx,dy) · S(1/a,1) · Rz(θ) · S(a,1) · S(1/margin)] · Fill · T(-.5)
      * Maps upright output uv to (pre-SurfaceTexture-transform) buffer uv.
+     *
+     * Roll rotation is sandwiched with the upright sensor-buffer aspect ratio `bufAspect` so
+     * rotation is strictly Euclidean (zero parallelogram shear on 9:16 / 4:3 frames).
      */
-    private fun buildUvMatrix(out: FloatArray, withStabilization: Boolean) {
+    private fun buildUvMatrix(out: FloatArray, withStabilization: Boolean, sampleStabilizer: Boolean = false) {
         Matrix.setIdentityM(out, 0)
         Matrix.translateM(out, 0, 0.5f, 0.5f, 0f)
         Matrix.rotateM(out, 0, rotationDeg.toFloat(), 0f, 0f, 1f)
         if (mirrored) Matrix.scaleM(out, 0, -1f, 1f, 1f)
         val st = stabilizer
         if (withStabilization && st != null && !mirrored) {
-            st.correctionAt(frameTimestampNs, displayRotationDeg, stab)
+            val inp = active
+            val swap = rotationDeg == 90 || rotationDeg == 270
+            val bufAspect = if (inp != null && inp.w > 0 && inp.h > 0) {
+                if (swap) inp.h.toFloat() / inp.w.toFloat() else inp.w.toFloat() / inp.h.toFloat()
+            } else {
+                9f / 16f
+            }
+            if (sampleStabilizer) {
+                st.correctionAt(frameTimestampNs, displayRotationDeg, stab, bufAspect)
+            }
             Matrix.translateM(out, 0, stab[0], stab[1], 0f)
+            Matrix.scaleM(out, 0, 1f / bufAspect, 1f, 1f)
             Matrix.rotateM(out, 0, stab[2], 0f, 0f, 1f)
+            Matrix.scaleM(out, 0, bufAspect, 1f, 1f)
             val s = 1f / st.cropMargin
             Matrix.scaleM(out, 0, s, s, 1f)
+        } else if (sampleStabilizer) {
+            stab[0] = 0f; stab[1] = 0f; stab[2] = 0f
         }
         Matrix.scaleM(out, 0, fillSx, fillSy, 1f)
         Matrix.translateM(out, 0, -0.5f, -0.5f, 0f)

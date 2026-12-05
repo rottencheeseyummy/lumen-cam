@@ -82,10 +82,53 @@ class GlVideoRecorder(
 
         val minFrameIntervalNs = 1_000_000_000L / outputFps
         var lastOutPts = -1L
-        val sink = RenderSink(video.inputSurface, video.width, video.height) { _, _ ->
-            val elapsed = clock.elapsedNs()
-            if (elapsed < 0) return@RenderSink null
-            val out = (elapsed / spec.speed.toDouble()).toLong()
+        var baseSensorTs = -1L
+        var lastSensorTs = -1L
+        var sensorPausedNs = 0L
+        var wasPaused = false
+        val sink = RenderSink(video.inputSurface, video.width, video.height) { frameTs, _ ->
+            val wallElapsed = clock.elapsedNs()
+            if (wallElapsed < 0) {
+                wasPaused = true
+                return@RenderSink null
+            }
+            // Prefer hardware camera sensor timestamps for rock-steady frame pacing (immune to
+            // GL render jitter), while staying anchored to RecordingClock for A/V sync & pauses.
+            val rawElapsed = if (frameTs > 0L) {
+                if (baseSensorTs < 0L) {
+                    baseSensorTs = frameTs - wallElapsed
+                    lastSensorTs = frameTs
+                    wallElapsed
+                } else {
+                    if (wasPaused && lastSensorTs > 0L) {
+                        val gap = frameTs - lastSensorTs
+                        if (gap > minFrameIntervalNs) sensorPausedNs += (gap - minFrameIntervalNs)
+                        wasPaused = false
+                    }
+                    val dt = frameTs - lastSensorTs
+                    if (dt <= 0L || dt > 500_000_000L) {
+                        // Sensor clock jumped or stalled: re-anchor cleanly to wall clock.
+                        baseSensorTs = frameTs - wallElapsed - sensorPausedNs
+                        lastSensorTs = frameTs
+                        wallElapsed
+                    } else {
+                        lastSensorTs = frameTs
+                        val sensorElapsed = frameTs - baseSensorTs - sensorPausedNs
+                        // Gently prevent long-term drift vs audio RecordingClock (> 40 ms).
+                        if (kotlin.math.abs(sensorElapsed - wallElapsed) > 40_000_000L) {
+                            baseSensorTs += (sensorElapsed - wallElapsed) / 4L
+                            frameTs - baseSensorTs - sensorPausedNs
+                        } else {
+                            sensorElapsed
+                        }
+                    }
+                }
+            } else {
+                wasPaused = false
+                wallElapsed
+            }
+            if (rawElapsed < 0L) return@RenderSink null
+            val out = (rawElapsed / spec.speed.toDouble()).toLong()
             if (spec.speed > 1f && lastOutPts >= 0 && out - lastOutPts < minFrameIntervalNs) return@RenderSink null
             if (out <= lastOutPts) return@RenderSink null
             lastOutPts = out

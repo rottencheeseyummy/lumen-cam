@@ -29,7 +29,10 @@ object Routes {
 }
 
 @Composable
-fun LumenNavHost() {
+fun LumenNavHost(
+    checkingUpdate: Boolean = false,
+    onCheckUpdate: () -> Unit = {},
+) {
     val nav = rememberNavController()
     val context = LocalContext.current
     NavHost(
@@ -66,7 +69,11 @@ fun LumenNavHost() {
             )
         }
         composable(Routes.SETTINGS) {
-            SettingsScreen(onBack = { nav.popBackStack() })
+            SettingsScreen(
+                onBack = { nav.popBackStack() },
+                checkingUpdate = checkingUpdate,
+                onCheckUpdate = onCheckUpdate,
+            )
         }
     }
 }

@@ -232,7 +232,8 @@ class CameraXController(
                     CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD,
                 )
             }
-            // Hardware EIS only for STANDARD; our gyro EIS replaces it (never double-stabilise).
+            // Hardware EIS & OIS only for STANDARD; in GYRO_EIS our software gyro stabilizer owns
+            // stabilization cleanly (running hardware OIS underneath body-gyro EIS double-corrects).
             if (config.mode.isVideo && caps.supportsVideoStabilization) {
                 extender.setCaptureRequestOption(
                     CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
@@ -240,8 +241,17 @@ class CameraXController(
                     else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
                 )
             }
-            if (caps.supportsOis && config.stabilization != StabilizationMode.OFF) {
-                extender.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            if (caps.supportsOis) {
+                val wantOis = if (config.mode.isVideo) {
+                    config.stabilization == StabilizationMode.STANDARD
+                } else {
+                    config.stabilization != StabilizationMode.OFF
+                }
+                extender.setCaptureRequestOption(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    if (wantOis) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+                )
             }
         }
         val pv = previewBuilder.build()

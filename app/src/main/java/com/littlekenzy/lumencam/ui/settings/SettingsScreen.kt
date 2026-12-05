@@ -148,7 +148,7 @@ fun SettingsScreen(
                 }
             }
             Text(
-                "Video is recorded from the GPU pipeline, so filters, curves and gyro EIS are baked in. Resolution is capped by the preview stream the device grants (usually 1080p).",
+                "Video is recorded from the GPU pipeline, so filters, curves and gyro EIS are baked in. 4K automatically uses the native Camera2 stream when supported by your device.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }

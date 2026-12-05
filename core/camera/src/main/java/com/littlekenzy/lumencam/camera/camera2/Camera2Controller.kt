@@ -46,6 +46,7 @@ import com.littlekenzy.lumencam.domain.model.ManualSettings
 import com.littlekenzy.lumencam.domain.model.PhotoRequest
 import com.littlekenzy.lumencam.domain.model.SessionConfig
 import com.littlekenzy.lumencam.domain.model.StabilizationMode
+import com.littlekenzy.lumencam.domain.model.VideoResolution
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -107,6 +108,7 @@ class Camera2Controller(
     @Volatile private var zoom = 1f
     @Volatile private var manual = ManualSettings.AUTO
     @Volatile private var flash = FlashMode.OFF
+    @Volatile private var effectiveTargetFps = 30
     @Volatile private var displayRotation = Surface.ROTATION_0
     @Volatile private var lastAeState: Int? = null
     private var meteringRegion: MeteringRectangle? = null
@@ -132,27 +134,55 @@ class Camera2Controller(
 
             val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?: throw CameraOperationException("Camera has no stream configuration")
-            val aspect = if (config.aspect == AspectRatioMode.RATIO_16_9 || config.aspect == AspectRatioMode.FULL) 16f / 9f else 4f / 3f
-            val maxLong = if (config.mode.isVideo) minOf(config.videoResolution.longEdge, config.quality.maxVideoLongEdge)
-            else config.quality.previewMaxLongEdge
-            val previewSize = chooseSize(map.getOutputSizes(SurfaceTexture::class.java), aspect, maxLong)
-            val jpegSize = chooseSize(map.getOutputSizes(ImageFormat.JPEG), aspect, Int.MAX_VALUE)
+            val aspect = if ((config.mode.isVideo && config.videoResolution == VideoResolution.UHD) ||
+                config.aspect == AspectRatioMode.RATIO_16_9 || config.aspect == AspectRatioMode.FULL
+            ) 16f / 9f else 4f / 3f
+            val requestedMaxLong = if (config.mode.isVideo) {
+                config.videoResolution.longEdge
+            } else {
+                config.quality.previewMaxLongEdge
+            }
+            val surfaceSizes = map.getOutputSizes(SurfaceTexture::class.java)
+            var previewSize = chooseSize(surfaceSizes, aspect, requestedMaxLong)
 
-            jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
-            if (config.captureRaw && caps?.supportsRaw == true) {
-                map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }?.let {
-                    rawReader = ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 2)
+            if (!config.mode.isVideo) {
+                val jpegSize = chooseSize(map.getOutputSizes(ImageFormat.JPEG), aspect, Int.MAX_VALUE)
+                jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
+                if (config.captureRaw && caps?.supportsRaw == true) {
+                    map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }?.let {
+                        rawReader = ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 2)
+                    }
                 }
             }
 
-            val inp = target.acquireInput(previewSize.width, previewSize.height)
-            input = inp
-            pushStreamTransform()
+            effectiveTargetFps = resolveEffectiveFps(map, previewSize, config.targetFps)
 
             val dev = openCamera(id, h)
             device = dev
-            val surfaces = listOfNotNull(inp.surface, jpegReader?.surface, rawReader?.surface)
-            val sess = createSession(dev, surfaces, h)
+
+            // Try requested resolution first; if a device HAL rejects 4K on SurfaceTexture,
+            // gracefully fall back to 1080p instead of failing the camera session.
+            var inp = target.acquireInput(previewSize.width, previewSize.height)
+            input = inp
+            pushStreamTransform()
+
+            val sess = try {
+                val surfaces = listOfNotNull(inp.surface, jpegReader?.surface, rawReader?.surface)
+                createSession(dev, surfaces, h)
+            } catch (t: Throwable) {
+                if (config.mode.isVideo && maxOf(previewSize.width, previewSize.height) > 1920) {
+                    Log.w(TAG, "4K SurfaceTexture session rejected (${previewSize.width}x${previewSize.height}), falling back to 1080p", t)
+                    target.releaseInput(inp)
+                    previewSize = chooseSize(surfaceSizes, aspect, 1920)
+                    effectiveTargetFps = resolveEffectiveFps(map, previewSize, config.targetFps)
+                    inp = target.acquireInput(previewSize.width, previewSize.height)
+                    input = inp
+                    pushStreamTransform()
+                    createSession(dev, listOf(inp.surface), h)
+                } else {
+                    throw t
+                }
+            }
             session = sess
 
             val template = if (config.mode.isVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
@@ -168,7 +198,7 @@ class Camera2Controller(
                 activeExtension = if (rawReader != null) "RAW" else null,
                 previewWidth = previewSize.width,
                 previewHeight = previewSize.height,
-                maxFps = config.targetFps,
+                maxFps = effectiveTargetFps,
             )
         } catch (t: Throwable) {
             Log.e(TAG, "start failed", t)
@@ -238,6 +268,18 @@ class Camera2Controller(
                 }
             }, h)
         }
+
+    private fun resolveEffectiveFps(
+        map: android.hardware.camera2.params.StreamConfigurationMap,
+        size: Size,
+        requestedFps: Int,
+    ): Int {
+        if (requestedFps <= 30) return requestedFps
+        val minDurationNs = runCatching { map.getOutputMinFrameDuration(SurfaceTexture::class.java, size) }.getOrDefault(0L)
+        if (minDurationNs <= 0L) return requestedFps
+        val maxSupported = (1_000_000_000.0 / minDurationNs).toInt()
+        return if (maxSupported in 1 until 50) 30 else requestedFps
+    }
 
     private fun chooseSize(sizes: Array<Size>?, aspect: Float, maxLong: Int): Size {
         val list = sizes?.toList().orEmpty()
@@ -325,7 +367,7 @@ class Camera2Controller(
             val range = when (cfg.mode) {
                 CaptureMode.NIGHT -> CameraMath.pickFpsRange(c.aeFpsRanges, 30, lowLight = true)
                 CaptureMode.SLOW_MOTION -> CameraMath.pickFpsRange(c.aeFpsRanges, c.maxAeFps)
-                CaptureMode.VIDEO, CaptureMode.TIME_LAPSE -> CameraMath.pickFpsRange(c.aeFpsRanges, cfg.targetFps)
+                CaptureMode.VIDEO, CaptureMode.TIME_LAPSE -> CameraMath.pickFpsRange(c.aeFpsRanges, effectiveTargetFps)
                 else -> null
             }
             range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it.toRange()) }

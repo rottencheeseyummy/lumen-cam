@@ -53,7 +53,7 @@ data class QualityProfile(
                 livePhoto = true,
                 focusPeaking = true,
                 histogram = true,
-                maxVideoLongEdge = 1920,
+                maxVideoLongEdge = 3840,
                 allow60FpsVideo = true,
                 maxProcessLongEdge = 4096,
             )

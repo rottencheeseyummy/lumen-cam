@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.os.Build
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import com.littlekenzy.lumencam.domain.model.AspectRatioMode
 import com.littlekenzy.lumencam.domain.model.GeoLocation
 import com.littlekenzy.lumencam.domain.model.LookState
 import com.littlekenzy.lumencam.domain.repository.ImageProcessor
@@ -60,6 +61,17 @@ class GpuImageProcessor(
         Unit
     }
 
+    override fun needsAspectCrop(input: File, aspect: AspectRatioMode): Boolean {
+        if (aspect == AspectRatioMode.FULL) return false
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(input.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return aspect == AspectRatioMode.RATIO_1_1
+        val rot = runCatching { ExifInterface(input.absolutePath).rotationDegrees }.getOrDefault(0)
+        val uprightW = if (rot == 90 || rot == 270) bounds.outHeight else bounds.outWidth
+        val uprightH = if (rot == 90 || rot == 270) bounds.outWidth else bounds.outHeight
+        return computeAspectCropRect(uprightW, uprightH, aspect) != null
+    }
+
     /**
      * Decodes with inSampleSize (cheap downscale inside libjpeg) to roughly [maxEdge],
      * then applies EXIF orientation + editor rotation + mirror + crop in a single
@@ -91,15 +103,24 @@ class GpuImageProcessor(
         var upright = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, m, true)
         if (upright !== decoded) decoded.recycle()
 
-        options.crop?.let { c ->
-            val l = (c[0].coerceIn(0f, 1f) * upright.width).toInt()
-            val t = (c[1].coerceIn(0f, 1f) * upright.height).toInt()
-            val r = (c[2].coerceIn(0f, 1f) * upright.width).toInt()
-            val b = (c[3].coerceIn(0f, 1f) * upright.height).toInt()
+        val explicitCrop = options.crop
+        if (explicitCrop != null) {
+            val l = (explicitCrop[0].coerceIn(0f, 1f) * upright.width).toInt()
+            val t = (explicitCrop[1].coerceIn(0f, 1f) * upright.height).toInt()
+            val r = (explicitCrop[2].coerceIn(0f, 1f) * upright.width).toInt()
+            val b = (explicitCrop[3].coerceIn(0f, 1f) * upright.height).toInt()
             if (r - l > 8 && b - t > 8 && (r - l < upright.width || b - t < upright.height)) {
                 val cropped = Bitmap.createBitmap(upright, l, t, r - l, b - t)
                 if (cropped !== upright) upright.recycle()
                 upright = cropped
+            }
+        } else {
+            options.aspectRatio?.let { aspect ->
+                computeAspectCropRect(upright.width, upright.height, aspect)?.let { (l, t, w, h) ->
+                    val cropped = Bitmap.createBitmap(upright, l, t, w, h)
+                    if (cropped !== upright) upright.recycle()
+                    upright = cropped
+                }
             }
         }
         upright
@@ -141,4 +162,33 @@ class GpuImageProcessor(
             ExifInterface.TAG_SUBSEC_TIME_ORIGINAL, ExifInterface.TAG_OFFSET_TIME_ORIGINAL,
         )
     }
+}
+
+/**
+ * Computes a center-crop rectangle `[left, top, cropWidth, cropHeight]` for an upright image
+ * of size [width] × [height] to match [aspect]. Returns `null` when [aspect] is `FULL` or
+ * the image already matches within 2%.
+ */
+internal fun computeAspectCropRect(width: Int, height: Int, aspect: AspectRatioMode): IntArray? {
+    if (width <= 8 || height <= 8 || aspect == AspectRatioMode.FULL) return null
+    val targetRatio = when (aspect) {
+        AspectRatioMode.RATIO_1_1 -> 1f
+        AspectRatioMode.RATIO_16_9 -> if (width >= height) 16f / 9f else 9f / 16f
+        AspectRatioMode.RATIO_4_3 -> if (width >= height) 4f / 3f else 3f / 4f
+        AspectRatioMode.FULL -> return null
+    }
+    val currentRatio = width.toFloat() / height.toFloat()
+    if (kotlin.math.abs(currentRatio - targetRatio) / targetRatio < 0.02f) return null
+    val cropW: Int
+    val cropH: Int
+    if (currentRatio > targetRatio) {
+        cropH = height
+        cropW = (height * targetRatio).toInt().coerceIn(8, width)
+    } else {
+        cropW = width
+        cropH = (width / targetRatio).toInt().coerceIn(8, height)
+    }
+    val left = ((width - cropW) / 2).coerceAtLeast(0)
+    val top = ((height - cropH) / 2).coerceAtLeast(0)
+    return intArrayOf(left, top, cropW, cropH)
 }

@@ -30,6 +30,7 @@ import com.littlekenzy.lumencam.domain.model.SessionConfig
 import com.littlekenzy.lumencam.domain.model.StabilizationMode
 import com.littlekenzy.lumencam.domain.model.TimerMode
 import com.littlekenzy.lumencam.domain.model.ToneCurve
+import com.littlekenzy.lumencam.domain.model.VideoResolution
 import com.littlekenzy.lumencam.domain.repository.DeviceProfileRepository
 import com.littlekenzy.lumencam.domain.repository.SettingsRepository
 import com.littlekenzy.lumencam.domain.usecase.CapturePhotoUseCase
@@ -279,8 +280,12 @@ class CameraViewModel @Inject constructor(
 
     private fun chooseBackend(st: CameraUiState): CameraBackend {
         val lens = st.lens ?: return CameraBackend.CAMERAX
-        val wantsCamera2 = flags.camera2Backend && st.mode == CaptureMode.PRO &&
+        // CameraX Preview use-case is internally capped at 1080p by AndroidX's PREVIEW spec,
+        // whereas Camera2 opens SurfaceTexture directly at native 3840x2160 (4K).
+        val wants4kVideo = st.mode.isVideo && st.settings.videoResolution == VideoResolution.UHD
+        val wantsProCamera2 = st.mode == CaptureMode.PRO &&
             ((st.settings.saveRawWithJpeg && flags.rawCapture && st.caps?.supportsRaw == true) || st.settings.preferCamera2)
+        val wantsCamera2 = flags.camera2Backend && (wants4kVideo || wantsProCamera2)
         return if (wantsCamera2 && controllerFactory.isBackendAvailable(CameraBackend.CAMERA2, lens.cameraId)) CameraBackend.CAMERA2
         else CameraBackend.CAMERAX
     }
@@ -346,6 +351,9 @@ class CameraViewModel @Inject constructor(
         val c = controller!!
         c.setDisplayRotation(displayRotation)
         renderer.setQuality(config.quality)
+        renderer.setMaxSceneLongEdge(
+            if (config.mode.isVideo) config.videoResolution.longEdge else config.quality.previewMaxLongEdge,
+        )
         c.setManualSettings(st.manual)
         c.start(config, renderer)
         lastBound = config
@@ -683,14 +691,15 @@ class CameraViewModel @Inject constructor(
             return@launch
         }
         val caps = st.caps
-        val captureFps = lastBound?.targetFps ?: 30
+        val readyFps = (st.session as? CameraSessionState.Ready)?.maxFps?.takeIf { it > 0 }
+        val captureFps = readyFps ?: lastBound?.targetFps ?: 30
         val speed = when (st.mode) {
             CaptureMode.SLOW_MOTION -> (30f / captureFps).coerceAtMost(1f)
             CaptureMode.TIME_LAPSE -> 15f
             else -> 1f
         }
         val fpsOut = if (speed == 1f) captureFps else 30
-        val bitrate = (w.toLong() * h * fpsOut * 0.14).toLong().coerceIn(3_000_000L, 60_000_000L).toInt()
+        val bitrate = (w.toLong() * h * fpsOut * 0.14).toLong().coerceIn(3_000_000L, 80_000_000L).toInt()
         val file = File(context.cacheDir, "rec_${System.currentTimeMillis()}.mp4")
         live.disarm()
         _state.update { it.copy(liveArmed = false) }

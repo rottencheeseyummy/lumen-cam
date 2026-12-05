@@ -3,6 +3,7 @@ package com.littlekenzy.lumencam.domain.repository
 import android.content.IntentSender
 import android.graphics.Bitmap
 import com.littlekenzy.lumencam.domain.model.AppSettings
+import com.littlekenzy.lumencam.domain.model.AspectRatioMode
 import com.littlekenzy.lumencam.domain.model.DeviceProfile
 import com.littlekenzy.lumencam.domain.model.GeoLocation
 import com.littlekenzy.lumencam.domain.model.LookState
@@ -53,6 +54,8 @@ data class ProcessOptions(
     val extraRotation: Int = 0,
     /** Normalised crop rect (left, top, right, bottom) in the upright image, or null. */
     val crop: FloatArray? = null,
+    /** Desired output aspect ratio center-crop when [crop] is null (e.g., 1:1 square). */
+    val aspectRatio: AspectRatioMode? = null,
     val mirror: Boolean = false,
     val location: GeoLocation? = null,
 )
@@ -69,4 +72,7 @@ interface ImageProcessor {
 
     /** Adds Lumen Cam EXIF tags (software, optional GPS) to an existing JPEG in place. */
     suspend fun stampExif(file: File, location: GeoLocation?)
+
+    /** Lightweight bounds check: returns true if [input] must be center-cropped to match [aspect]. */
+    fun needsAspectCrop(input: File, aspect: AspectRatioMode): Boolean = aspect == AspectRatioMode.RATIO_1_1
 }

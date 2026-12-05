@@ -65,20 +65,34 @@ class GlVideoRecorder(
                 .onFailure { Log.w("GlVideoRecorder", "audio unavailable, recording silent", it) }
                 .getOrNull()
         } else null
-        val muxer = MuxerSink(spec.output.absolutePath, if (audio != null) 2 else 1, spec.orientationHint)
+        var muxer: MuxerSink? = null
         var videoTrack = -1
         val outputFps = if (spec.speed == 1f) spec.captureFps else 30
-        val video = try {
-            createEncoderWithFallback(spec, outputFps,
-                onFormat = { videoTrack = muxer.addTrack(it) },
-                onSample = { buf, info -> muxer.write(videoTrack, buf, info) },
+        val (video, rotated90) = try {
+            createEncoderWithFallback(
+                spec = spec,
+                fps = outputFps,
+                onFormat = { fmt ->
+                    val m = checkNotNull(muxer) { "Muxer not initialized before format callback" }
+                    videoTrack = m.addTrack(fmt)
+                },
+                onSample = { buf, info -> muxer?.write(videoTrack, buf, info) },
             )
         } catch (t: Throwable) {
             audio?.stop()
-            muxer.release()
             spec.output.delete()
             throw t
         }
+        val effectiveOrientation = if (rotated90) (spec.orientationHint + 90) % 360 else spec.orientationHint
+        val activeMuxer = try {
+            MuxerSink(spec.output.absolutePath, if (audio != null) 2 else 1, effectiveOrientation)
+        } catch (t: Throwable) {
+            video.finish(timeoutMs = 1000)
+            audio?.stop()
+            spec.output.delete()
+            throw t
+        }
+        muxer = activeMuxer
 
         val minFrameIntervalNs = 1_000_000_000L / outputFps
         var lastOutPts = -1L
@@ -86,7 +100,7 @@ class GlVideoRecorder(
         var lastSensorTs = -1L
         var sensorPausedNs = 0L
         var wasPaused = false
-        val sink = RenderSink(video.inputSurface, video.width, video.height) { frameTs, _ ->
+        val sink = RenderSink(video.inputSurface, video.width, video.height, rotate90 = rotated90) { frameTs, _ ->
             val wallElapsed = clock.elapsedNs()
             if (wallElapsed < 0) {
                 wasPaused = true
@@ -135,7 +149,7 @@ class GlVideoRecorder(
             out
         }
 
-        audio?.start(muxer)
+        audio?.start(activeMuxer)
         renderer.addSink(sink)
         val ticker = scope.launch {
             var lastSec = -1L
@@ -152,27 +166,59 @@ class GlVideoRecorder(
                 delay(250)
             }
         }
-        session = Session(spec, muxer, video, audio, clock, sink, ticker)
+        session = Session(spec, activeMuxer, video, audio, clock, sink, ticker)
         _state.value = RecordingState.Recording(0)
     }
+
+    private data class EncoderAttempt(
+        val width: Int,
+        val height: Int,
+        val bitrate: Int,
+        val hevc: Boolean,
+        val rotate90: Boolean,
+    )
 
     private fun createEncoderWithFallback(
         spec: RecordingSpec,
         fps: Int,
         onFormat: (android.media.MediaFormat) -> Unit,
         onSample: (java.nio.ByteBuffer, android.media.MediaCodec.BufferInfo) -> Unit,
-    ): SurfaceVideoEncoder {
-        val candidates = listOf(1f, 1920f / maxOf(spec.width, spec.height), 1280f / maxOf(spec.width, spec.height))
+    ): Pair<SurfaceVideoEncoder, Boolean> {
+        val longEdge = maxOf(spec.width, spec.height)
+        val isPortrait = spec.width < spec.height
+        val scales = listOf(1f, 1920f / longEdge, 1280f / longEdge)
             .filter { it <= 1f }
             .distinct()
+
+        val attempts = buildList {
+            for (scale in scales) {
+                val w = SurfaceVideoEncoder.align16((spec.width * scale).toInt())
+                val h = SurfaceVideoEncoder.align16((spec.height * scale).toInt())
+                val br = (spec.bitrate * scale * scale).toInt().coerceAtLeast(2_000_000)
+                val isUhd = maxOf(w, h) > 1920
+                add(EncoderAttempt(w, h, br, hevc = spec.preferHevc, rotate90 = false))
+                if (isUhd && !spec.preferHevc) {
+                    // Many mobile SoCs support 4K/4K60 in HEVC when H.264 refuses.
+                    add(EncoderAttempt(w, h, br, hevc = true, rotate90 = false))
+                }
+                if (isPortrait && isUhd) {
+                    // Many Snapdragon/MediaTek/Exynos encoders accept landscape 3840x2160
+                    // while rejecting portrait 2160x3840; encode rotated + set MP4 orientationHint.
+                    add(EncoderAttempt(h, w, br, hevc = spec.preferHevc, rotate90 = true))
+                    if (!spec.preferHevc) {
+                        add(EncoderAttempt(h, w, br, hevc = true, rotate90 = true))
+                    }
+                }
+            }
+        }
+
         var last: Throwable? = null
-        for (scale in candidates) {
-            val w = SurfaceVideoEncoder.align16((spec.width * scale).toInt())
-            val h = SurfaceVideoEncoder.align16((spec.height * scale).toInt())
+        for (a in attempts) {
             try {
-                return SurfaceVideoEncoder(w, h, (spec.bitrate * scale * scale).toInt().coerceAtLeast(2_000_000), fps, 1, spec.preferHevc, onFormat, onSample)
+                val enc = SurfaceVideoEncoder(a.width, a.height, a.bitrate, fps, 1, a.hevc, onFormat, onSample)
+                return enc to a.rotate90
             } catch (t: Throwable) {
-                Log.w("GlVideoRecorder", "encoder ${w}x$h failed, trying smaller", t)
+                Log.w("GlVideoRecorder", "encoder ${a.width}x${a.height} (hevc=${a.hevc}, rot90=${a.rotate90}) failed, trying next", t)
                 last = t
             }
         }

@@ -113,8 +113,9 @@ class CapturePhotoUseCase(
             )
         }
 
+        val needsCrop = processor.needsAspectCrop(photo.jpegFile, settings.aspectRatio)
         val finalJpeg: File
-        if (!effectiveLook.isIdentity || mirror) {
+        if (!effectiveLook.isIdentity || mirror || needsCrop) {
             finalJpeg = File(cacheDir(), "$baseName.jpg")
             processor.process(
                 input = photo.jpegFile,
@@ -123,6 +124,7 @@ class CapturePhotoUseCase(
                 options = ProcessOptions(
                     jpegQuality = request.jpegQuality,
                     maxLongEdge = quality.maxProcessLongEdge,
+                    aspectRatio = settings.aspectRatio,
                     mirror = mirror,
                     location = geo,
                 ),

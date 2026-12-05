@@ -50,7 +50,10 @@ vec3 sampleInput(vec2 uv) {
 }
 
 // Classic 64^3 lookup with blue-slice interpolation.
-vec3 lookup(vec3 c) {
+// Strictly clamps input to [0, 1] so over-exposed pixels never spill across LUT tile edges
+// into adjacent dark tiles (which causes black rings around bright light sources).
+vec3 lookup(vec3 cIn) {
+    vec3 c = clamp(cIn, 0.0, 1.0);
     float blue = c.b * 63.0;
     vec2 q1;
     q1.y = floor(floor(blue) / 8.0);
@@ -64,7 +67,8 @@ vec3 lookup(vec3 c) {
     return mix(texture(uLut, t1).rgb, texture(uLut, t2).rgb, fract(blue));
 }
 
-float curveAt(float v, int ch) {
+float curveAt(float vIn, int ch) {
+    float v = clamp(vIn, 0.0, 1.0);
     vec4 s = texture(uCurve, vec2((v * 255.0 + 0.5) / 256.0, 0.5));
     return ch == 0 ? s.r : (ch == 1 ? s.g : s.b);
 }
@@ -84,15 +88,24 @@ void main() {
                + sampleInput(vTex - vec2(uInputTexel.x, 0.0))
                + sampleInput(vTex + vec2(0.0, uInputTexel.y))
                + sampleInput(vTex - vec2(0.0, uInputTexel.y));
-        c = clamp(c + (c - n * 0.25) * uSharpen * 1.5, 0.0, 1.0);
+        // Clamp negative overshoot to prevent dark halo rings around bright lamps/highlights
+        vec3 detail = clamp(c - n * 0.25, vec3(-0.14), vec3(0.24));
+        c = clamp(c + detail * uSharpen * 1.5, 0.0, 1.0);
     }
 #endif
 
-    // Linear-light exposure
+    // Linear-light exposure with C1-continuous photographic highlight shoulder roll-off
+    // (eliminates >1.0 overflow that previously caused NaN black rings in shadows/LUT stages)
     if (uExposure != 0.0) {
         vec3 lin = pow(max(c, vec3(0.0)), vec3(2.2));
         lin *= exp2(uExposure);
-        c = pow(lin, vec3(1.0 / 2.2));
+        if (uExposure > 0.0) {
+            float knee = 0.78;
+            float headroom = 1.0 - knee;
+            vec3 over = max(lin - vec3(knee), vec3(0.0));
+            lin = min(lin, vec3(knee)) + (over * headroom) / (over + vec3(headroom));
+        }
+        c = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
     }
 
     // White balance (warmth / tint)
@@ -101,15 +114,15 @@ void main() {
         c = clamp(c, 0.0, 1.0);
     }
 
-    // Filmic shadows & highlights recovery
+    // Filmic shadows & highlights recovery (strictly clamped l0 prevents pow(negative) -> NaN)
     if (uShadows != 0.0 || uHighlights != 0.0) {
-        float l0 = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        float l0 = clamp(dot(c, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
         if (uShadows != 0.0) {
-            float shMask = pow(1.0 - l0, 2.2);
+            float shMask = pow(max(1.0 - l0, 0.0), 2.2);
             c = clamp(c + c * (uShadows * 0.75 * shMask) + vec3(max(uShadows, 0.0) * 0.08 * shMask), 0.0, 1.0);
         }
         if (uHighlights != 0.0) {
-            float hiMask = pow(l0, 2.0);
+            float hiMask = pow(max(l0, 0.0), 2.0);
             float hDelta = uHighlights * 0.45 * hiMask;
             c = clamp(c + vec3(hDelta) * (0.35 + 0.65 * c), 0.0, 1.0);
         }
@@ -118,7 +131,7 @@ void main() {
     // iPhone Photographic Style Tone (2D pad Y: -1 = sculptural dark mood, +1 = airy bright lift)
     if (uStyleTone != 0.0) {
         float gamma = exp2(-uStyleTone * 0.52);
-        c = pow(max(c, vec3(0.0001)), vec3(gamma));
+        c = clamp(pow(clamp(c, vec3(0.0001), vec3(1.0)), vec3(gamma)), 0.0, 1.0);
         if (uStyleTone < 0.0) {
             float sAmt = clamp(-uStyleTone * 0.16, 0.0, 0.18);
             c = clamp(c - sAmt * sin(6.2831853 * c) / 6.2831853, 0.0, 1.0);

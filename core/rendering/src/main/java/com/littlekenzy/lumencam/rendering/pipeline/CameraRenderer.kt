@@ -58,6 +58,7 @@ class RenderSink(
     val surface: Surface,
     val width: Int,
     val height: Int,
+    val rotate90: Boolean = false,
     val ptsFor: (frameTimestampNs: Long, wallNowNs: Long) -> Long?,
 ) {
     internal var eglSurface: EGLSurface? = null
@@ -128,6 +129,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     @Volatile private var look = LookState()
     @Volatile private var lookDirty = true
     @Volatile private var quality = QualityProfile.forTier(DeviceTier.MID)
+    /** Optional override for scene FBO max long edge (e.g. 3840 in 4K video mode). */
+    @Volatile private var maxSceneLongEdge = 0
     @Volatile private var previewRect: PreviewRect? = null
     @Volatile private var glassRegions: List<GlassRegion> = emptyList()
     @Volatile private var glassTint = GlassTint.DARK
@@ -238,6 +241,14 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     fun setQuality(profile: QualityProfile) {
         quality = profile
         requestRender()
+    }
+
+    /** Sets the maximum scene FBO long edge (pass 3840 for 4K video, 0 to use quality tier default). */
+    fun setMaxSceneLongEdge(maxLongEdge: Int) {
+        if (maxLongEdge != maxSceneLongEdge) {
+            maxSceneLongEdge = maxLongEdge
+            requestRender()
+        }
     }
 
     fun setPreviewRect(rect: PreviewRect) {
@@ -513,7 +524,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                     core.makeCurrent(s)
                     GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                     GLES30.glViewport(0, 0, sink.width, sink.height)
-                    copy(scene.texture)
+                    copy(scene.texture, rotated90 = sink.rotate90)
                     core.setPresentationTime(s, pts)
                     core.swapBuffers(s)
                 }
@@ -650,9 +661,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
     }
 
-    private fun copy(texture: Int) {
+    private fun copy(texture: Int, rotated90: Boolean = false) {
         GLES30.glUseProgram(copyProgram)
-        GLES30.glUniformMatrix4fv(copyU["uUvMatrix"], 1, false, GradeBinder.IDENTITY, 0)
+        GLES30.glUniformMatrix4fv(copyU["uUvMatrix"], 1, false, if (rotated90) ROTATE_90_UV else GradeBinder.IDENTITY, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
         GLES30.glUniform1i(copyU["uInput"], 0)
@@ -719,8 +730,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             w = upW.toFloat(); h = w / targetAspect
         }
         val long = maxOf(w, h)
-        if (long > q.previewMaxLongEdge) {
-            val s = q.previewMaxLongEdge / long
+        val capLong = if (maxSceneLongEdge > 0) maxSceneLongEdge else q.previewMaxLongEdge
+        if (long > capLong) {
+            val s = capLong / long
             w *= s; h *= s
         }
         val newW = (w.roundToInt() / 2 * 2).coerceAtLeast(2)
@@ -776,6 +788,20 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             statFrames = 0
             statCpuNs = 0
             statStartMs = now
+        }
+    }
+
+    private companion object {
+        /**
+         * UV transform `T(0.5, 0.5) * Rz(-90°) * T(-0.5, -0.5)` mapping a landscape buffer
+         * `(u, v)` to an upright portrait scene `(v, 1 - u)`. Paired with `orientationHint + 90`
+         * in MP4 muxer so portrait 4K encodes cleanly on landscape-only MediaCodec hardware.
+         */
+        val ROTATE_90_UV: FloatArray = FloatArray(16).also { m ->
+            Matrix.setIdentityM(m, 0)
+            Matrix.translateM(m, 0, 0.5f, 0.5f, 0f)
+            Matrix.rotateM(m, 0, -90f, 0f, 0f, 1f)
+            Matrix.translateM(m, 0, -0.5f, -0.5f, 0f)
         }
     }
 }

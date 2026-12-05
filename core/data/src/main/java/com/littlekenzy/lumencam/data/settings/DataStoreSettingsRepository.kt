@@ -25,6 +25,7 @@ private const val TAG = "LumenSettingsRepo"
 private const val MIRROR_PREFS = "lumen_settings_mirror"
 private const val MIRROR_KEY_JSON = "settings_json"
 private const val BACKUP_FILE = "lumen_settings_backup.json"
+private const val TIER_AUTO_SENTINEL = "AUTO"
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "lumen_settings")
 
@@ -99,8 +100,14 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
 
     private fun read(p: Preferences): AppSettings {
         val d = readMirrorBackup() ?: AppSettings()
+        val rawTier = p[Keys.tier]
+        val resolvedTier = when {
+            rawTier == null -> d.tierOverride
+            rawTier.equals(TIER_AUTO_SENTINEL, ignoreCase = true) -> null
+            else -> SettingsJsonCodec.decodeTier(rawTier) ?: d.tierOverride
+        }
         return AppSettings(
-            tierOverride = p[Keys.tier]?.let(SettingsJsonCodec::decodeTier) ?: d.tierOverride,
+            tierOverride = resolvedTier,
             saveRawWithJpeg = p[Keys.raw] ?: d.saveRawWithJpeg,
             geotag = p[Keys.geotag] ?: d.geotag,
             showGrid = p[Keys.grid] ?: d.showGrid,
@@ -137,19 +144,19 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
     }
 
     override suspend fun update(transform: (AppSettings) -> AppSettings) {
-        var saved: AppSettings? = null
         context.dataStore.edit { p ->
             val current = if (p.asMap().isEmpty()) readMirrorBackup() ?: AppSettings() else read(p)
             val n = transform(current)
             writeToPrefs(p, n)
-            saved = n
+            // Update mirror synchronously inside the edit transaction BEFORE DataStore emits
+            // to collectors so read(p) never observes a stale mirror value.
+            writeMirrorBackup(n)
         }
-        saved?.let(::writeMirrorBackup)
     }
 
     private fun writeToPrefs(p: MutablePreferences, n: AppSettings) {
         val tier = n.tierOverride
-        if (tier == null) p.remove(Keys.tier) else p[Keys.tier] = SettingsJsonCodec.encodeTier(tier)
+        p[Keys.tier] = if (tier == null) TIER_AUTO_SENTINEL else SettingsJsonCodec.encodeTier(tier)
         p[Keys.raw] = n.saveRawWithJpeg
         p[Keys.geotag] = n.geotag
         p[Keys.grid] = n.showGrid

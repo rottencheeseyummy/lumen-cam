@@ -6,7 +6,9 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.view.Choreographer
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -15,21 +17,30 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -53,9 +64,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -63,11 +76,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.littlekenzy.lumencam.designsystem.glass.glassRegion
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
+import com.littlekenzy.lumencam.designsystem.glass.liquidGlassGlow
+import com.littlekenzy.lumencam.designsystem.glass.liquidJellySpring
+import com.littlekenzy.lumencam.designsystem.glass.liquidTouchStretch
+import com.littlekenzy.lumencam.designsystem.glass.rememberReduceMotion
 import com.littlekenzy.lumencam.designsystem.theme.LumenColors
 import com.littlekenzy.lumencam.domain.model.CameraCapabilities
 import com.littlekenzy.lumencam.rendering.RenderStats
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.roundToInt
@@ -284,43 +304,211 @@ fun PerformanceHud(stats: RenderStats, uiFps: Float, eis: Boolean, backend: Stri
 
 @Composable
 fun MessageBanner(message: String?, modifier: Modifier = Modifier) {
-    AnimatedVisibility(message != null, modifier = modifier, enter = fadeIn() + scaleIn(initialScale = 0.9f), exit = fadeOut()) {
+    val reduceMotion = rememberReduceMotion()
+    AnimatedVisibility(
+        visible = message != null,
+        modifier = modifier,
+        enter = if (reduceMotion) fadeIn(tween(140)) else fadeIn(tween(160)) + scaleIn(liquidJellySpring(), initialScale = 0.84f),
+        exit = if (reduceMotion) fadeOut(tween(120)) else fadeOut(tween(140)) + scaleOut(targetScale = 0.90f),
+    ) {
         Box(
             Modifier
-                .liquidGlass(RoundedCornerShape(16.dp), overGpuGlass = false)
-                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .liquidTouchStretch(maxTranslateDp = 4.dp, maxScaleDelta = 0.04f)
+                .liquidGlass(CircleShape, overGpuGlass = false, rimWidth = 1.2.dp)
+                .background(Color.Black.copy(alpha = 0.28f), CircleShape)
+                .padding(horizontal = 18.dp, vertical = 10.dp),
         ) {
             Text(message.orEmpty(), color = Color.White, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
 
+/**
+ * Liquid Glass Recording Capsule — directly modeled on the thick refractive glass voice-recorder
+ * reference:
+ *  - Grows out with a jelly spring (response 0.45, damping 0.55; fade fallback under Reduce Motion)
+ *  - Thick crystal glass capsule registered with GPU refraction + opposing diagonal white specular rims
+ *  - Breathing pink / violet / coral-orange internal glow while actively recording
+ *  - Mic/REC indicator on the left, rolling per-digit tabular timer in the center, and an embedded
+ *    round crystal glass stop button holding a crisp white rounded square on the right
+ *  - Tapping or dragging stretches the glass organically toward the finger and settles back like liquid
+ */
 @Composable
-fun RecordingPill(elapsedMs: Long, paused: Boolean, modifier: Modifier = Modifier) {
-    val blink = remember { Animatable(1f) }
-    LaunchedEffect(paused) {
-        if (paused) blink.snapTo(1f)
-        else while (true) {
-            blink.animateTo(0.2f, tween(500))
-            blink.animateTo(1f, tween(500))
+fun RecordingPill(
+    elapsedMs: Long,
+    paused: Boolean,
+    modifier: Modifier = Modifier,
+    onStop: (() -> Unit)? = null,
+    onTogglePause: (() -> Unit)? = null,
+) {
+    val reduceMotion = rememberReduceMotion()
+    val expandX = remember { Animatable(if (reduceMotion) 1f else 0.44f) }
+    val expandY = remember { Animatable(if (reduceMotion) 1f else 0.78f) }
+    val appearAlpha = remember { Animatable(0f) }
+
+    LaunchedEffect(Unit) {
+        coroutineScope {
+            if (reduceMotion) {
+                expandX.snapTo(1f)
+                expandY.snapTo(1f)
+                launch { appearAlpha.animateTo(1f, tween(160)) }
+            } else {
+                launch { expandX.animateTo(1f, liquidJellySpring()) }
+                launch { expandY.animateTo(1f, liquidJellySpring()) }
+                launch { appearAlpha.animateTo(1f, tween(180)) }
+            }
         }
     }
-    val s = elapsedMs / 1000
+
+    val blink = remember { Animatable(1f) }
+    LaunchedEffect(paused, reduceMotion) {
+        if (paused || reduceMotion) {
+            blink.snapTo(1f)
+        } else {
+            while (true) {
+                blink.animateTo(0.35f, tween(520))
+                blink.animateTo(1f, tween(520))
+            }
+        }
+    }
+
+    val s = (elapsedMs / 1000L).coerceAtLeast(0L)
+    val timeText = if (s >= 3600L) {
+        String.format("%02d:%02d:%02d", s / 3600L, (s / 60L) % 60L, s % 60L)
+    } else {
+        String.format("%02d:%02d", (s / 60L) % 60L, s % 60L)
+    }
+
     Row(
-        modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(LumenColors.Record.copy(alpha = 0.85f))
-            .padding(horizontal = 10.dp, vertical = 4.dp)
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = expandX.value
+                scaleY = expandY.value
+                alpha = appearAlpha.value
+            }
+            .widthIn(min = 246.dp)
+            .height(58.dp)
+            .glassRegion("topbar", 29.dp, order = 0)
+            .liquidTouchStretch(maxTranslateDp = 7.dp, maxScaleDelta = 0.065f)
+            .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.35.dp)
+            .liquidGlassGlow(CircleShape, active = !paused, intensity = 0.92f)
+            .padding(start = 16.dp, end = 8.dp)
             .semantics { contentDescription = "Recording ${s / 60} minutes ${s % 60} seconds" },
         verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Box(Modifier.size(8.dp).alpha(blink.value).background(Color.White, CircleShape))
-        Spacer(Modifier.width(6.dp))
+        // Left: glowing mic / pause indicator
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .then(
+                    if (onTogglePause != null) {
+                        Modifier.clickable(
+                            role = Role.Button,
+                            onClickLabel = if (paused) "Resume recording" else "Pause recording",
+                            onClick = onTogglePause,
+                        )
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .alpha(blink.value)
+                    .background(if (paused) Color.White.copy(alpha = 0.55f) else Color(0xFFFF4D6D), CircleShape),
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = if (paused) Icons.Rounded.Pause else Icons.Rounded.Mic,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = if (paused) 0.72f else 0.96f),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+
+        // Center: crisp white rolling numeric timer (matching SwiftUI .contentTransition(.numericText()))
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                timeText.forEachIndexed { idx, ch ->
+                    RollingTimerChar(
+                        char = ch,
+                        reduceMotion = reduceMotion,
+                        label = "recDigit$idx",
+                    )
+                }
+            }
+            if (paused) {
+                Text(
+                    text = "PAUSED",
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.2.sp,
+                )
+            }
+        }
+
+        // Right: embedded round crystal glass stop button holding a white rounded square
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .liquidTouchStretch(enabled = onStop != null, maxTranslateDp = 4.dp, maxScaleDelta = 0.08f)
+                .liquidGlass(CircleShape, overGpuGlass = false, rimWidth = 1.25.dp)
+                .background(Color.White.copy(alpha = 0.10f), CircleShape)
+                .then(
+                    if (onStop != null) {
+                        Modifier.clickable(role = Role.Button, onClickLabel = "Stop recording", onClick = onStop)
+                    } else {
+                        Modifier
+                    },
+                )
+                .semantics { contentDescription = "Stop recording" },
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(15.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Color.White),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RollingTimerChar(
+    char: Char,
+    reduceMotion: Boolean,
+    label: String,
+) {
+    AnimatedContent(
+        targetState = char,
+        transitionSpec = {
+            if (reduceMotion) {
+                ContentTransform(fadeIn(tween(100)), fadeOut(tween(100)))
+            } else {
+                (slideInVertically(tween(210)) { it / 2 } + fadeIn(tween(180)))
+                    .togetherWith(slideOutVertically(tween(190)) { -it / 2 } + fadeOut(tween(150)))
+            }
+        },
+        label = label,
+    ) { target ->
         Text(
-            String.format("%02d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60) + if (paused) "  PAUSED" else "",
+            text = target.toString(),
             color = Color.White,
-            style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+            style = MaterialTheme.typography.headlineSmall.copy(
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = FontFamily.SansSerif,
+                fontFeatureSettings = "tnum",
+            ),
         )
     }
 }

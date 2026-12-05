@@ -1,14 +1,13 @@
-// Final on-screen composite: viewfinder + ambient backdrop + APPLE LIQUID GLASS + assist overlays.
+// Final on-screen composite: viewfinder + ambient backdrop + CRYSTAL LIQUID GLASS + assist overlays.
 //
-// Optical model ported directly from ektogamat/apple-liquid-glass (Anderson Mancini, MIT)
-// into a single-draw-call analytical SDF + GLSL shader for 60 fps mobile performance:
-//   * IOR = 1.80 (Snell's Law refraction through a 3D hemispherical pillow bevel)
-//   * Low-roughness optical transmission (crystal-clear interior, strong curved edge lens)
-//   * 5-band spectral chromatic aberration / dispersion (R / Y / G / C / B across IOR 1.72..1.88)
-//   * Physical thin-film iridescence (iridescence = 0.9, optical path interference 140..380 nm)
-//   * Clearcoat specular (clearcoat = 0.4, roughness = 0.05) + gentle drifting studio key/rim lights
+// Thick optical crystal glass model matching the Liquid Glass reference (keyframes + poster):
+//   * Crystal-clear interior (ultra-low roughness 0.04 in the flat center, zero muddiness)
+//   * Wide curved edge lens bevel with strong Snell's Law magnification warp (IOR = 1.62..1.85)
+//   * 3-band RGB spectral chromatic dispersion along the thick curved edge (4 texture fetches -> 60/120fps)
+//   * Signature Total-Internal-Reflection (TIR) dark inner rim band right next to a
+//     razor-bright pure-white double specular outer rim (top-left & bottom-right diagonal arcs)
+//   * Subtle thin-film iridescence along grazing edge angles
 //   * Polynomial smooth-minimum (metaball) merging between adjacent glass controls
-//   * User-tunable glass reflectivity / thickness (default 0.45, matching store.js)
 precision highp float;
 
 uniform sampler2D uScene;     // graded viewfinder (sharp)
@@ -18,10 +17,10 @@ uniform vec4 uPreviewRect;    // left, top, width, height in px (top-left origin
 uniform vec4 uRects[8];       // glass boxes: left, top, width, height (px)
 uniform float uRadii[8];      // corner radius per box (px)
 uniform int uRectCount;
-uniform float uRefraction;    // 0 = flat frosted glass (low tier), 1 = full Apple Liquid Glass
+uniform float uRefraction;    // 0 = flat frosted glass (low tier), 1 = full Crystal Liquid Glass
 uniform float uMerge;         // smooth-min radius (px) for metaball merging
 uniform vec4 uGlassTint;      // rgb tint + amount
-uniform float uReflectivity;  // 0.15..0.85 (default 0.45 from ektogamat/apple-liquid-glass)
+uniform float uReflectivity;  // 0.15..0.85 (default 0.45)
 uniform float uDensity;       // display density (px per dp) for resolution-independent bevels
 uniform float uAmbientDim;    // brightness of the letterbox backdrop
 uniform float uPeaking;       // focus peaking on/off
@@ -56,14 +55,12 @@ float glassSdf(vec2 px) {
     return d;
 }
 
-// uv of the viewfinder texture for a screen pixel; .z = 1 when inside the viewfinder.
 vec3 previewUv(vec2 px) {
     vec2 local = (px - uPreviewRect.xy) / uPreviewRect.zw;
     float inside = step(0.0, local.x) * step(0.0, local.y) * step(local.x, 1.0) * step(local.y, 1.0);
     return vec3(local.x, 1.0 - local.y, inside);
 }
 
-// Blurred, cover-fitted copy of the frame for the letterbox areas.
 vec2 ambientUv(vec2 px) {
     float scale = max(uResolution.x / uPreviewRect.z, uResolution.y / uPreviewRect.w);
     vec2 cover = uPreviewRect.zw * scale;
@@ -71,7 +68,6 @@ vec2 ambientUv(vec2 px) {
     return vec2(local.x, 1.0 - local.y);
 }
 
-// Single-branch sharp transmission sample (avoids redundant inside+outside texture reads).
 vec3 sampleSharp(vec2 px) {
     vec3 p = previewUv(px);
     if (p.z > 0.5) {
@@ -88,22 +84,18 @@ vec3 sampleBlurred(vec2 px) {
     return texture(uBlur, clamp(ambientUv(px), 0.0, 1.0)).rgb * uAmbientDim;
 }
 
-// Thin-film interference colour (iridescence = 0.9, thickness 140..380 nm from ektogamat/apple-liquid-glass).
 vec3 evalIridescence(float cosTheta, float thicknessNm) {
-    // Optical path difference in nm (n_film ~= 1.38)
-    float opd = 2.0 * 1.38 * thicknessNm * max(cosTheta, 0.05);
-    // Spectral phase across R=650nm, G=510nm, B=475nm
+    float opd = 2.0 * 1.38 * thicknessNm * max(cosTheta, 0.06);
     vec3 phase = 6.2831853 * opd / vec3(650.0, 510.0, 475.0);
     return 0.5 + 0.5 * cos(phase + vec3(0.0, 1.8, 3.6));
 }
 
-// Procedural studio/warehouse reflection cue (matches <Environment preset="warehouse" intensity=0.25>).
 vec3 sampleStudioEnv(vec3 R) {
-    float topBand = smoothstep(0.15, 0.85, -R.y);
-    float sidePanel = smoothstep(0.35, 0.92, abs(R.x)) * (1.0 - abs(R.y) * 0.5);
-    float horizon = exp(-abs(R.y) * 6.0);
-    vec3 sky = mix(vec3(0.16, 0.19, 0.24), vec3(0.95, 0.97, 1.0), topBand);
-    return sky * 0.45 + vec3(0.85, 0.90, 1.0) * sidePanel * 0.35 + vec3(1.0, 0.96, 0.90) * horizon * 0.18;
+    float topArc = smoothstep(0.10, 0.88, -R.y);
+    float sidePanel = smoothstep(0.32, 0.90, abs(R.x)) * (1.0 - abs(R.y) * 0.45);
+    float horizon = exp(-abs(R.y) * 5.5);
+    vec3 sky = mix(vec3(0.14, 0.18, 0.25), vec3(0.98, 0.99, 1.0), topArc);
+    return sky * 0.52 + vec3(0.88, 0.93, 1.0) * sidePanel * 0.36 + vec3(1.0, 0.97, 0.94) * horizon * 0.20;
 }
 
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
@@ -143,48 +135,47 @@ void main() {
     if (uRectCount > 0) {
         float d = glassSdf(px);
         float dens = max(uDensity, 1.0);
-        // Soft drop-shadow just outside the glass rim for floating 3D depth
-        if (d > -1.0 && d < 12.0 * dens) {
-            float shadow = exp(-max(d, 0.0) / (4.5 * dens)) * 0.22;
+        // Clean floating elevation shadow outside the crystal lip
+        if (d > -1.0 && d < 14.0 * dens) {
+            float shadow = exp(-max(d, 0.0) / (5.0 * dens)) * 0.28;
             col *= (1.0 - shadow);
         }
 
         if (d < 2.0) {
             float refl = clamp(uReflectivity, 0.15, 0.85);
-            float bevelPx = (11.0 + 10.0 * refl) * dens;
-            // edgeT: 0 in the flat crystal centre, 1 right at the curved rim
+            // Wide thick-crystal curved edge bevel (matches reference thick water-lens perimeter)
+            float bevelPx = (14.0 + 13.0 * refl) * dens;
             float edgeT = clamp(1.0 + d / bevelPx, 0.0, 1.0);
-            float bevelCurve = pow(edgeT, 1.65);
+            float bevelCurve = pow(edgeT, 1.95);
 
             vec3 glass;
             vec2 n2d = vec2(0.0, -1.0);
-            float cosTheta = 1.0;
             vec3 N = vec3(0.0, 0.0, 1.0);
 
             if (uRefraction > 0.5) {
-                // 2-tap forward difference (40% less SDF ALU than 4-tap central diff, identical bevel normals)
-                float e = 1.4 * dens * 0.5;
+                float e = 1.3 * dens * 0.5;
                 vec2 g = vec2(
                     glassSdf(px + vec2(e, 0.0)) - d,
                     glassSdf(px + vec2(0.0, e)) - d
                 );
                 n2d = g / max(length(g), 1e-4);
 
-                // 3D hemispherical bevel normal
-                float sinTheta = clamp(bevelCurve * 0.92, 0.0, 0.94);
-                cosTheta = sqrt(max(1.0 - sinTheta * sinTheta, 0.04));
+                // Steep convex dome normal along the curved rim for strong background lens bend
+                float sinTheta = clamp(bevelCurve * 0.95, 0.0, 0.96);
+                float cosTheta = sqrt(max(1.0 - sinTheta * sinTheta, 0.03));
                 N = normalize(vec3(n2d * sinTheta, cosTheta));
 
-                // Snell's Law refraction (IOR = 1.8 from ektogamat/apple-liquid-glass)
                 vec3 V = vec3(0.0, 0.0, 1.0);
-                float thicknessPx = (14.0 + 26.0 * refl) * dens;
-                float rough = mix(0.14, 0.34, bevelCurve);
+                // Thick optical refraction depth -> pronounced edge lens distortion like reference
+                float thicknessPx = (22.0 + 34.0 * refl) * dens;
+                // Crystal-clear interior (0.06), subtle optical softness only inside the curved lip
+                float rough = mix(0.06, 0.24, bevelCurve);
 
-                // Fast 3-band RGB spectral dispersion + single shared roughness blur (4 texture fetches vs 15)
-                float disp = (0.045 + 0.085 * refl) * (0.25 + 0.75 * bevelCurve);
-                vec2 offR = refract(-V, N, 1.0 / (1.80 - disp * 1.35)).xy * thicknessPx;
-                vec2 offG = refract(-V, N, 1.0 / 1.80).xy * thicknessPx;
-                vec2 offB = refract(-V, N, 1.0 / (1.80 + disp * 1.35)).xy * thicknessPx;
+                // 3-band RGB chromatic dispersion concentrated on the curved glass edge
+                float disp = (0.055 + 0.10 * refl) * (0.20 + 0.80 * bevelCurve);
+                vec2 offR = refract(-V, N, 1.0 / (1.82 - disp * 1.45)).xy * thicknessPx;
+                vec2 offG = refract(-V, N, 1.0 / 1.82).xy * thicknessPx;
+                vec2 offB = refract(-V, N, 1.0 / (1.82 + disp * 1.45)).xy * thicknessPx;
 
                 vec3 sharpRgb = vec3(
                     sampleSharp(px + offR).r,
@@ -197,40 +188,46 @@ void main() {
                 glass = sampleBlurred(px);
             }
 
-            // Subtle readability tint (keeps crystal transparency while anchoring white icons/text)
-            float tintAmt = uGlassTint.a * mix(0.88, 0.62, refl);
+            // Ultra-clean crystal transparency (minimal dark haze so refracted scene stays vivid)
+            float tintAmt = uGlassTint.a * mix(0.55, 0.35, refl);
             glass = mix(glass, uGlassTint.rgb, tintAmt);
 
-            // Schlick Fresnel (IOR 1.8 -> F0 = 0.0816) + Thin-film Iridescence (0.9) + Studio env
+            // Signature Total-Internal-Reflection (TIR) crisp dark ring just inside the bright lip
+            float tirBand = smoothstep(2.6 * dens, 0.0, abs(d + 2.9 * dens));
+            glass *= (1.0 - tirBand * (0.28 + 0.16 * refl));
+
+            // Schlick Fresnel + Studio environment reflection + subtle prismatic edge iridescence
             vec3 V = vec3(0.0, 0.0, 1.0);
             float NdotV = clamp(dot(N, V), 0.0, 1.0);
-            float fresnel = 0.0816 + (1.0 - 0.0816) * pow(1.0 - NdotV, 3.6);
+            float fresnel = 0.085 + (1.0 - 0.085) * pow(1.0 - NdotV, 3.2);
 
             vec3 R = reflect(-V, N);
             vec3 envCol = sampleStudioEnv(R);
-            // Thin-film thickness shifts 160..360 nm along screen position + bevel angle
-            float filmNm = mix(160.0, 360.0, clamp(0.5 + 0.35 * sin(px.x * 0.008 + px.y * 0.006 + uTime * 0.4), 0.0, 1.0));
+            float filmNm = mix(175.0, 355.0, clamp(0.5 + 0.35 * sin(px.x * 0.007 + px.y * 0.006 + uTime * 0.35), 0.0, 1.0));
             vec3 irid = evalIridescence(NdotV, filmNm);
 
-            // Environment + iridescent Fresnel reflection along curved rim
-            glass = mix(glass, envCol, fresnel * (0.28 + 0.32 * refl));
-            glass += irid * fresnel * bevelCurve * (0.22 + 0.25 * refl);
+            glass = mix(glass, envCol, fresnel * (0.30 + 0.34 * refl));
+            glass += irid * fresnel * bevelCurve * (0.20 + 0.24 * refl);
 
-            // DynamicLights.jsx directional key light (drifts gently) + opposing rim clearcoat
-            float lx = 0.38 + 0.18 * sin(uTime * 0.45);
-            float ly = -0.82 + 0.10 * cos(uTime * 0.35);
-            vec3 L1 = normalize(vec3(lx, ly, 0.58));
-            vec3 L2 = normalize(vec3(-0.55, 0.74, 0.42));
+            // Dual opposing key & counter-rim studio lights (bright crisp specular arcs on bevel)
+            float lx = 0.42 + 0.14 * sin(uTime * 0.40);
+            float ly = -0.84 + 0.08 * cos(uTime * 0.32);
+            vec3 L1 = normalize(vec3(lx, ly, 0.54));
+            vec3 L2 = normalize(vec3(-0.56, 0.78, 0.38));
             vec3 H1 = normalize(L1 + V);
             vec3 H2 = normalize(L2 + V);
 
-            // Clearcoat (clearcoat = 0.4, clearcoatRoughness = 0.05) -> crisp glossy specular
-            float spec1 = pow(max(dot(N, H1), 0.0), 48.0) * 0.65 + pow(max(dot(N, H1), 0.0), 10.0) * 0.14;
-            float spec2 = pow(max(dot(N, H2), 0.0), 32.0) * 0.32;
-            float rimLine = smoothstep(2.2 * dens * 0.5, 0.0, abs(d + 0.9 * dens * 0.5));
+            float spec1 = pow(max(dot(N, H1), 0.0), 56.0) * 0.88 + pow(max(dot(N, H1), 0.0), 12.0) * 0.16;
+            float spec2 = pow(max(dot(N, H2), 0.0), 40.0) * 0.52;
 
-            glass += vec3(1.0) * (spec1 + spec2) * (0.45 + 0.65 * refl);
-            glass += mix(vec3(1.0), irid, 0.35) * rimLine * (0.28 + 0.22 * refl);
+            // Razor-bright pure-white specular outer rim + secondary inner glass highlight ring
+            float diagBias = 0.48 + 0.52 * max(dot(n2d, normalize(vec2(-0.65, -0.76))), dot(n2d, normalize(vec2(0.62, 0.78))));
+            float outerRim = smoothstep(1.9 * dens * 0.5, 0.0, abs(d + 0.85 * dens * 0.5));
+            float innerLip = smoothstep(2.2 * dens * 0.5, 0.0, abs(d + 4.4 * dens * 0.5)) * 0.24;
+
+            glass += vec3(1.0) * (spec1 + spec2) * (0.55 + 0.65 * refl);
+            glass += mix(vec3(1.0), irid, 0.22) * outerRim * diagBias * (0.58 + 0.34 * refl);
+            glass += vec3(0.95, 0.98, 1.0) * innerLip * diagBias;
 
             float aa = smoothstep(1.0, -1.0, d);
             col = mix(col, glass, aa);

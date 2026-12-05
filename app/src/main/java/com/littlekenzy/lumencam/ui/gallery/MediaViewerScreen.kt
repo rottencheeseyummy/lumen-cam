@@ -57,6 +57,7 @@ import coil.compose.AsyncImage
 import com.littlekenzy.lumencam.designsystem.components.Badge
 import com.littlekenzy.lumencam.designsystem.components.GlassIconButton
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
+import com.littlekenzy.lumencam.designsystem.glass.liquidTouchStretch
 import com.littlekenzy.lumencam.designsystem.theme.CameraGlassTheme
 import com.littlekenzy.lumencam.designsystem.theme.LumenColors
 import com.littlekenzy.lumencam.domain.model.MediaItem
@@ -134,7 +135,8 @@ fun MediaViewerScreen(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = insets.calculateBottomPadding() + 16.dp)
-                        .liquidGlass(RoundedCornerShape(28.dp))
+                        .liquidTouchStretch(maxTranslateDp = 4.dp, maxScaleDelta = 0.03f)
+                        .liquidGlass(RoundedCornerShape(28.dp), rimWidth = 1.25.dp)
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {

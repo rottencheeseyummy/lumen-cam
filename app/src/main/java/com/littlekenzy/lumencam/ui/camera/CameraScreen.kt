@@ -10,8 +10,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -105,6 +108,9 @@ import com.littlekenzy.lumencam.designsystem.glass.LiquidPicker
 import com.littlekenzy.lumencam.designsystem.glass.LocalGlassRegistry
 import com.littlekenzy.lumencam.designsystem.glass.glassRegion
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
+import com.littlekenzy.lumencam.designsystem.glass.liquidJellySpring
+import com.littlekenzy.lumencam.designsystem.glass.liquidTouchStretch
+import com.littlekenzy.lumencam.designsystem.glass.rememberReduceMotion
 import com.littlekenzy.lumencam.designsystem.theme.CameraGlassTheme
 import com.littlekenzy.lumencam.designsystem.theme.LumenColors
 import com.littlekenzy.lumencam.domain.camera.CameraSessionState
@@ -291,6 +297,8 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
                 onTimer = vm::onCycleTimer,
                 onAspect = vm::onCycleAspect,
                 onSettings = onOpenSettings,
+                onStopRecording = vm::onShutter,
+                onTogglePauseRecording = vm::onPauseResumeRecording,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = topInset + 8.dp, start = 12.dp, end = 12.dp),
@@ -424,17 +432,26 @@ private fun TopBar(
     onTimer: () -> Unit,
     onAspect: () -> Unit,
     onSettings: () -> Unit,
+    onStopRecording: () -> Unit,
+    onTogglePauseRecording: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val rec = state.recording
     if (rec is RecordingState.Recording) {
-        RecordingPill(rec.elapsedMs, rec.paused, modifier.padding(top = 10.dp))
+        RecordingPill(
+            elapsedMs = rec.elapsedMs,
+            paused = rec.paused,
+            onStop = onStopRecording,
+            onTogglePause = onTogglePauseRecording,
+            modifier = modifier.padding(top = 4.dp),
+        )
         return
     }
     Row(
         modifier
             .glassRegion("topbar", 26.dp, order = 0)
-            .liquidGlass(RoundedCornerShape(26.dp), overGpuGlass = true)
+            .liquidTouchStretch(maxTranslateDp = 4.dp, maxScaleDelta = 0.03f)
+            .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.25.dp)
             .padding(horizontal = 6.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -498,14 +515,23 @@ private fun BottomControls(
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         // Panels (filters / adjust / curves / pro)
+        val reduceMotion = rememberReduceMotion()
         val panelModifier = Modifier
             .padding(horizontal = 12.dp)
             .fillMaxWidth()
             .heightIn(max = maxPanelHeight)
         AnimatedVisibility(
             visible = state.panel != CameraPanel.NONE,
-            enter = slideInVertically(spring(0.75f, Spring.StiffnessMediumLow)) { it / 2 } + fadeIn(),
-            exit = slideOutVertically { it / 2 } + fadeOut(),
+            enter = if (reduceMotion) {
+                fadeIn(tween(150))
+            } else {
+                slideInVertically(liquidJellySpring()) { it / 3 } + scaleIn(liquidJellySpring(), initialScale = 0.92f) + fadeIn(tween(180))
+            },
+            exit = if (reduceMotion) {
+                fadeOut(tween(120))
+            } else {
+                slideOutVertically { it / 3 } + scaleOut(targetScale = 0.94f) + fadeOut(tween(150))
+            },
         ) {
             when (state.panel) {
                 CameraPanel.FILTERS -> FilterPanel(
@@ -548,7 +574,8 @@ private fun BottomControls(
         Row(
             Modifier
                 .glassRegion("toolbar", 24.dp, order = 4)
-                .liquidGlass(RoundedCornerShape(24.dp), overGpuGlass = true)
+                .liquidTouchStretch(maxTranslateDp = 4.dp, maxScaleDelta = 0.03f)
+                .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.2.dp)
                 .padding(horizontal = 6.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -569,7 +596,8 @@ private fun BottomControls(
             Row(
                 Modifier
                     .glassRegion("lenses", 22.dp, order = 3)
-                    .liquidGlass(RoundedCornerShape(22.dp), overGpuGlass = true)
+                    .liquidTouchStretch(maxTranslateDp = 4.dp, maxScaleDelta = 0.03f)
+                    .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.2.dp)
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -594,7 +622,7 @@ private fun BottomControls(
                 Modifier
                     .padding(horizontal = 24.dp)
                     .glassRegion("modes", 22.dp, order = 2)
-                    .liquidGlass(RoundedCornerShape(22.dp), overGpuGlass = true)
+                    .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.25.dp)
                     .height(44.dp),
             ) {
                 LiquidPicker(
@@ -655,7 +683,8 @@ private fun GalleryThumb(uri: String?, rotation: Float, onClick: () -> Unit) {
         Modifier
             .size(52.dp)
             .glassRegion("gallery", 26.dp, order = 5)
-            .liquidGlass(CircleShape, overGpuGlass = true)
+            .liquidTouchStretch(maxTranslateDp = 4.5.dp, maxScaleDelta = 0.055f)
+            .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.25.dp)
             .clip(CircleShape)
             .clickable(onClickLabel = "Open gallery", onClick = onClick)
             .semantics { contentDescription = "Gallery" },

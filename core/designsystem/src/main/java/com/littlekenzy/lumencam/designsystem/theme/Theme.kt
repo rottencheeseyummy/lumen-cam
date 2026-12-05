@@ -32,24 +32,24 @@ data class GlassStyle(
 )
 
 val DarkGlass = GlassStyle(
-    tint = Color(0xFF14161A),
-    tintAmount = 0.30f,
-    rimTop = Color.White.copy(alpha = 0.42f),
-    rimBottom = Color.White.copy(alpha = 0.06f),
+    tint = Color(0xFF0E1118),
+    tintAmount = 0.18f,
+    rimTop = Color.White.copy(alpha = 0.82f),
+    rimBottom = Color.White.copy(alpha = 0.22f),
     content = Color.White,
-    contentMuted = Color.White.copy(alpha = 0.7f),
-    fill = Color.White.copy(alpha = 0.07f),
+    contentMuted = Color.White.copy(alpha = 0.76f),
+    fill = Color(0xFF141822).copy(alpha = 0.48f),
     isDark = true,
 )
 
 val LightGlass = GlassStyle(
-    tint = Color(0xFFF5F7FB),
-    tintAmount = 0.38f,
-    rimTop = Color.White.copy(alpha = 0.9f),
-    rimBottom = Color.Black.copy(alpha = 0.06f),
+    tint = Color(0xFFF6F9FF),
+    tintAmount = 0.28f,
+    rimTop = Color.White.copy(alpha = 0.96f),
+    rimBottom = Color(0xFF8BB8E8).copy(alpha = 0.32f),
     content = Color(0xFF101114),
-    contentMuted = Color(0xFF101114).copy(alpha = 0.66f),
-    fill = Color.White.copy(alpha = 0.42f),
+    contentMuted = Color(0xFF101114).copy(alpha = 0.68f),
+    fill = Color.White.copy(alpha = 0.44f),
     isDark = false,
 )
 

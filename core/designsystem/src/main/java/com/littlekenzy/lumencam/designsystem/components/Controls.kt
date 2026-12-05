@@ -1,9 +1,9 @@
 package com.littlekenzy.lumencam.designsystem.components
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -53,17 +54,20 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.littlekenzy.lumencam.designsystem.glass.glassRegion
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
+import com.littlekenzy.lumencam.designsystem.glass.liquidGlassGlow
+import com.littlekenzy.lumencam.designsystem.glass.liquidJellySpring
+import com.littlekenzy.lumencam.designsystem.glass.liquidTouchStretch
+import com.littlekenzy.lumencam.designsystem.glass.rememberReduceMotion
 import com.littlekenzy.lumencam.designsystem.theme.LocalGlassStyle
 import com.littlekenzy.lumencam.designsystem.theme.LumenColors
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 enum class ShutterVisual { PHOTO, VIDEO, RECORDING, BUSY }
 
 /**
- * Spring-animated shutter. The inner shape morphs between a white disc (photo), a red
- * disc (video) and a red rounded square (recording) with critically-damped springs.
+ * Crystal Liquid-Glass shutter button.
+ * Thick refractive glass dome with opposing diagonal specular rims, breathing pink/violet/orange
+ * glow while recording, organic touch-stretch toward the finger, and jelly-spring morphing
+ * between white photo disc, coral-red video disc, and crisp white rounded-square stop glyph.
  * Tap = [onClick]; press-and-hold (≥ 380 ms) = [onLongPressStart]/[onLongPressEnd] (burst).
  */
 @Composable
@@ -79,30 +83,46 @@ fun ShutterButton(
     val click by rememberUpdatedState(onClick)
     val lpStart by rememberUpdatedState(onLongPressStart)
     val lpEnd by rememberUpdatedState(onLongPressEnd)
+    val reduceMotion = rememberReduceMotion()
     val pressed = remember { androidx.compose.runtime.mutableStateOf(false) }
-    val scale by animateFloatAsState(if (pressed.value) 0.88f else 1f, spring(0.5f, Spring.StiffnessMedium), label = "shutterScale")
-    val innerSize by animateDpAsState(
-        when (visual) {
-            ShutterVisual.RECORDING -> 30.dp
-            ShutterVisual.BUSY -> 50.dp
-            else -> 62.dp
-        },
-        spring(0.6f, Spring.StiffnessMediumLow), label = "inner",
+
+    val scale by animateFloatAsState(
+        targetValue = if (pressed.value) 0.90f else 1f,
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.50f, stiffness = 320f),
+        label = "shutterScale",
     )
-    val corner by animateDpAsState(if (visual == ShutterVisual.RECORDING) 8.dp else 31.dp, spring(0.7f, Spring.StiffnessMediumLow), label = "corner")
+    val innerSize by animateDpAsState(
+        targetValue = when (visual) {
+            ShutterVisual.RECORDING -> 28.dp
+            ShutterVisual.BUSY -> 48.dp
+            else -> 58.dp
+        },
+        animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
+        label = "inner",
+    )
+    val corner by animateDpAsState(
+        targetValue = if (visual == ShutterVisual.RECORDING) 8.dp else 29.dp,
+        animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
+        label = "corner",
+    )
     val color by animateColorAsState(
-        when (visual) {
+        targetValue = when (visual) {
             ShutterVisual.PHOTO -> Color.White
-            ShutterVisual.BUSY -> Color.White.copy(alpha = 0.5f)
-            else -> LumenColors.Record
-        }, label = "color",
+            ShutterVisual.BUSY -> Color.White.copy(alpha = 0.55f)
+            ShutterVisual.VIDEO -> LumenColors.Record
+            ShutterVisual.RECORDING -> Color.White
+        },
+        label = "color",
     )
 
     Box(
         modifier = modifier
-            .size(80.dp)
-            .glassRegion("shutter", 40.dp, order = 10)
+            .size(82.dp)
+            .glassRegion("shutter", 41.dp, order = 10)
+            .liquidTouchStretch(enabled = enabled, maxTranslateDp = 6.dp, maxScaleDelta = 0.06f)
             .scale(scale)
+            .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.4.dp)
+            .liquidGlassGlow(CircleShape, active = visual == ShutterVisual.RECORDING, intensity = 0.85f)
             .semantics {
                 role = Role.Button
                 this.contentDescription = contentDescription
@@ -131,8 +151,17 @@ fun ShutterButton(
             },
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(80.dp)) {
-            drawCircle(Color.White, radius = size.minDimension / 2f - 3.dp.toPx(), style = Stroke(width = 4.dp.toPx()))
+        Canvas(Modifier.size(82.dp)) {
+            val ringBrush = Brush.linearGradient(
+                0f to Color.White.copy(alpha = 0.92f),
+                0.45f to Color(0xCCBDE8FF),
+                1f to Color.White.copy(alpha = 0.78f),
+            )
+            drawCircle(
+                brush = ringBrush,
+                radius = size.minDimension / 2f - 5.dp.toPx(),
+                style = Stroke(width = 2.4.dp.toPx()),
+            )
         }
         Box(
             Modifier
@@ -143,7 +172,7 @@ fun ShutterButton(
     }
 }
 
-/** Circular liquid-glass icon button, 44 dp touch target, with optional icon rotation. */
+/** Circular liquid-glass icon button, 44 dp touch target, with liquid touch-stretch and jelly spring. */
 @Composable
 fun GlassIconButton(
     icon: ImageVector,
@@ -158,16 +187,22 @@ fun GlassIconButton(
     overGpuGlass: Boolean = true,
     enabled: Boolean = true,
 ) {
+    val reduceMotion = rememberReduceMotion()
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.9f else 1f, spring(0.55f, Spring.StiffnessMedium), label = "btn")
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.90f else 1f,
+        animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
+        label = "btn",
+    )
     Box(
         modifier = modifier
             .size(size)
             .then(if (glassKey != null) Modifier.glassRegion(glassKey, size / 2) else Modifier)
+            .liquidTouchStretch(enabled = enabled, maxTranslateDp = 4.dp, maxScaleDelta = 0.055f)
             .scale(scale)
-            .liquidGlass(CircleShape, overGpuGlass = overGpuGlass)
-            .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.9f) else Color.Transparent, CircleShape)
+            .liquidGlass(CircleShape, overGpuGlass = overGpuGlass, rimWidth = 1.15.dp)
+            .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.86f) else Color.Transparent, CircleShape)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { this.contentDescription = contentDescription },
         contentAlignment = Alignment.Center,
@@ -181,7 +216,7 @@ fun GlassIconButton(
     }
 }
 
-/** Text pill (zoom levels, chips). */
+/** Text pill (zoom levels, chips) with crystal double-rim glass and jelly stretch. */
 @Composable
 fun GlassChip(
     text: String,
@@ -195,13 +230,19 @@ fun GlassChip(
     textRotation: Float = 0f,
 ) {
     val style = LocalGlassStyle.current
-    val scale by animateFloatAsState(if (selected) 1.08f else 1f, spring(0.5f, Spring.StiffnessMediumLow), label = "chip")
+    val reduceMotion = rememberReduceMotion()
+    val scale by animateFloatAsState(
+        targetValue = if (selected) 1.07f else 1f,
+        animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
+        label = "chip",
+    )
     Box(
         modifier = modifier
             .then(if (glassKey != null) Modifier.glassRegion(glassKey, 18.dp) else Modifier)
+            .liquidTouchStretch(maxTranslateDp = 3.5.dp, maxScaleDelta = 0.045f)
             .scale(scale)
-            .liquidGlass(RoundedCornerShape(18.dp), overGpuGlass = overGpuGlass)
-            .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else Color.Transparent, RoundedCornerShape(18.dp))
+            .liquidGlass(RoundedCornerShape(18.dp), overGpuGlass = overGpuGlass, rimWidth = 1.15.dp)
+            .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent, RoundedCornerShape(18.dp))
             .clickable(role = Role.Button, onClick = onClick)
             .semantics {
                 this.contentDescription = contentDescription
@@ -221,20 +262,23 @@ fun GlassChip(
     }
 }
 
-/** Large glass panel container (sheets, pro controls). */
+/** Large crystal liquid-glass panel container (sheets, pro controls). */
 @Composable
 fun GlassPanel(
     modifier: Modifier = Modifier,
     glassKey: Any? = null,
     cornerRadius: Dp = 26.dp,
     overGpuGlass: Boolean = true,
+    glowActive: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     content: @Composable () -> Unit,
 ) {
+    val shape = RoundedCornerShape(cornerRadius)
     Box(
         modifier = modifier
             .then(if (glassKey != null) Modifier.glassRegion(glassKey, cornerRadius) else Modifier)
-            .liquidGlass(RoundedCornerShape(cornerRadius), overGpuGlass = overGpuGlass)
+            .liquidGlass(shape, overGpuGlass = overGpuGlass, rimWidth = 1.2.dp)
+            .liquidGlassGlow(shape, active = glowActive, intensity = 0.45f)
             .padding(contentPadding),
     ) { content() }
 }

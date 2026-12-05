@@ -36,6 +36,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.littlekenzy.lumencam.BuildConfig
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
+import com.littlekenzy.lumencam.designsystem.glass.liquidGlassGlow
+import com.littlekenzy.lumencam.designsystem.glass.liquidTouchStretch
 import com.littlekenzy.lumencam.update.ApkDownloader
 import com.littlekenzy.lumencam.update.AppUpdateInfo
 import com.littlekenzy.lumencam.update.DownloadState
@@ -76,10 +78,15 @@ fun UpdateDialog(
             modifier = Modifier
                 .fillMaxWidth(0.90f)
                 .widthIn(max = 420.dp)
+                .liquidTouchStretch(maxTranslateDp = 3.dp, maxScaleDelta = 0.015f)
                 .clip(shape)
-                .background(Color(0xEB101216), shape)
-                .liquidGlass(shape)
-                .border(1.dp, Color.White.copy(alpha = 0.16f), shape)
+                .background(Color(0xD80D1118), shape)
+                .liquidGlass(shape, overGpuGlass = false, rimWidth = 1.3.dp)
+                .liquidGlassGlow(
+                    shape = shape,
+                    active = isDownloading || downloadState is DownloadState.ReadyToInstall,
+                    intensity = 0.52f,
+                )
                 .padding(20.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {

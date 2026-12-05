@@ -1,0 +1,232 @@
+package com.littlekenzy.lumencam.ui.settings
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.littlekenzy.lumencam.designsystem.components.GlassChip
+import com.littlekenzy.lumencam.designsystem.components.GlassIconButton
+import com.littlekenzy.lumencam.designsystem.components.LabeledSlider
+import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
+import com.littlekenzy.lumencam.domain.model.CameraCapabilities
+import com.littlekenzy.lumencam.domain.model.DeviceTier
+import com.littlekenzy.lumencam.domain.model.StabilizationMode
+import com.littlekenzy.lumencam.domain.model.ThemeMode
+import com.littlekenzy.lumencam.domain.model.VideoResolution
+import com.littlekenzy.lumencam.rendering.vulkan.VulkanPreviewRenderer
+import com.littlekenzy.lumencam.ui.permissions.Permissions
+import kotlin.math.roundToInt
+
+@Composable
+fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = hiltViewModel()) {
+    val s by vm.settings.collectAsStateWithLifecycle()
+    val profile by vm.profile.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    LaunchedEffect(Unit) { vm.loadProfile() }
+    val locationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+        vm.update { it.copy(geotag = r.values.any { granted -> granted }) }
+    }
+    val insets = WindowInsets.safeDrawing.asPaddingValues()
+    val onSurface = MaterialTheme.colorScheme.onSurface
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .verticalScroll(rememberScrollState())
+            .padding(top = insets.calculateTopPadding() + 8.dp, bottom = insets.calculateBottomPadding() + 24.dp, start = 16.dp, end = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            GlassIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onBack, overGpuGlass = false, tint = onSurface)
+            Text("Settings", style = MaterialTheme.typography.headlineSmall, color = onSurface)
+        }
+
+        Section("Performance") {
+            val detected = profile?.detectedTier
+            Text(
+                "Detected tier: ${detected?.name ?: "…"}  (score ${vm.tierScore}/100)",
+                style = MaterialTheme.typography.bodyMedium, color = onSurface,
+            )
+            profile?.specs?.let { sp ->
+                Text(
+                    "${"%.1f".format(sp.totalRamMb / 1024f)} GB RAM · ${sp.cpuCores} cores${if (sp.maxCpuFreqMhz > 0) " @ ${sp.maxCpuFreqMhz} MHz" else ""} · camera HAL ${sp.bestHardwareLevel} · GLES ${sp.glesVersionMajor}",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassChip("Auto", s.tierOverride == null, { vm.update { it.copy(tierOverride = null) } }, overGpuGlass = false, contentDescription = "Quality auto")
+                DeviceTier.entries.forEach { t ->
+                    GlassChip(t.name.lowercase().replaceFirstChar { it.uppercase() }, s.tierOverride == t, { vm.update { it.copy(tierOverride = t) } },
+                        overGpuGlass = false, contentDescription = "Quality ${t.name.lowercase()}")
+                }
+            }
+            Text(
+                "Low: 720p preview, no refraction/grain/portrait blur, Live Photo off. Mid: 1080p, refraction. High: heavy shaders (grain, sharpen, double blur).",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ToggleRow("Performance HUD (measured fps)", s.showPerformanceHud) { v -> vm.update { it.copy(showPerformanceHud = v) } }
+        }
+
+        Section("Photo") {
+            ToggleRow("Live Photos", s.livePhoto) { v -> vm.update { it.copy(livePhoto = v) } }
+            ToggleRow("Save RAW (DNG) + JPEG in Pro mode", s.saveRawWithJpeg) { v -> vm.update { it.copy(saveRawWithJpeg = v) } }
+            ToggleRow("Prefer Camera2 engine in Pro mode", s.preferCamera2) { v -> vm.update { it.copy(preferCamera2 = v) } }
+            ToggleRow("Mirror front camera photos", s.mirrorFrontPhotos) { v -> vm.update { it.copy(mirrorFrontPhotos = v) } }
+            LabeledSlider(
+                "JPEG quality", s.jpegQuality.toFloat(), { v -> vm.update { it.copy(jpegQuality = v.roundToInt()) } },
+                "${s.jpegQuality}", range = 70f..100f,
+            )
+            ToggleRow("Geotag photos", s.geotag) { v ->
+                if (v && !Permissions.LOCATION.any { Permissions.granted(context, it) }) locationLauncher.launch(Permissions.LOCATION)
+                else vm.update { it.copy(geotag = v) }
+            }
+        }
+
+        Section("Video") {
+            Text("Resolution", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                VideoResolution.entries.forEach { r ->
+                    GlassChip(r.label, s.videoResolution == r, { vm.update { it.copy(videoResolution = r) } }, overGpuGlass = false)
+                }
+            }
+            Text("Frame rate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(30, 60).forEach { f ->
+                    GlassChip("$f fps", s.videoFps == f, { vm.update { it.copy(videoFps = f) } }, overGpuGlass = false)
+                }
+            }
+            Text("Stabilization", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StabilizationMode.entries.forEach { m ->
+                    val label = when (m) { StabilizationMode.OFF -> "Off"; StabilizationMode.STANDARD -> "Device EIS/OIS"; StabilizationMode.GYRO_EIS -> "Lumen gyro EIS" }
+                    GlassChip(label, s.stabilization == m, { vm.update { it.copy(stabilization = m) } }, overGpuGlass = false)
+                }
+            }
+            Text(
+                "Video is recorded from the GPU pipeline, so filters, curves and gyro EIS are baked in. Resolution is capped by the preview stream the device grants (usually 1080p).",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Section("Viewfinder & controls") {
+            ToggleRow("Grid", s.showGrid) { v -> vm.update { it.copy(showGrid = v) } }
+            ToggleRow("Level", s.showLevel) { v -> vm.update { it.copy(showLevel = v) } }
+            ToggleRow("Shutter sound", s.shutterSound) { v -> vm.update { it.copy(shutterSound = v) } }
+            ToggleRow("Haptics", s.haptics) { v -> vm.update { it.copy(haptics = v) } }
+            ToggleRow("Volume keys take photos", s.volumeKeyShutter) { v -> vm.update { it.copy(volumeKeyShutter = v) } }
+        }
+
+        Section("Appearance") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ThemeMode.entries.forEach { m ->
+                    GlassChip(m.name.lowercase().replaceFirstChar { it.uppercase() }, s.themeMode == m, { vm.update { it.copy(themeMode = m) } }, overGpuGlass = false)
+                }
+            }
+        }
+
+        Section("Device capabilities") {
+            val p = profile
+            if (p == null) {
+                Text("Detecting…", color = onSurface)
+            } else {
+                Text(
+                    "Lenses: " + p.lenses.joinToString { "${it.label}${if (it.label.first().isDigit()) "×" else ""} (${it.kind.name.lowercase().replace('_', '-')})" },
+                    style = MaterialTheme.typography.bodySmall, color = onSurface,
+                )
+                p.capabilities.values.forEach { c -> CapabilityCard(c) }
+                Text(
+                    "Renderer: OpenGL ES 3.0 · Vulkan hardware ${if (VulkanPreviewRenderer.isSupported(context)) "present (renderer stub, not active)" else "not available"}",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text("Lumen Cam 1.0 · GPL-free, MIT licensed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun Section(title: String, content: @Composable () -> Unit) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .liquidGlass(RoundedCornerShape(22.dp))
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
+        content()
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(role = Role.Switch) { onChange(!checked) }
+            .semantics { contentDescription = label }
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun CapabilityCard(c: CameraCapabilities) {
+    fun yn(b: Boolean) = if (b) "✓" else "–"
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text("Camera ${c.cameraId} · ${c.facing.name.lowercase()} · ${c.hardwareLevel}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
+        val lines = listOf(
+            "RAW/DNG ${yn(c.supportsRaw)}   Manual sensor ${yn(c.supportsManualSensor)}   Manual focus ${yn(c.supportsManualFocus)}",
+            "OIS ${yn(c.supportsOis)}   Video EIS ${yn(c.supportsVideoStabilization)}   60 fps ${yn(c.supports60Fps)}   High-speed ${if (c.supportsHighSpeed) "${c.maxHighSpeedFps} fps" else "–"}",
+            "Depth ${yn(c.supportsDepth)}   Flash ${yn(c.hasFlash)}   Multi-camera ${yn(c.supportsLogicalMultiCamera)}",
+            "Extensions: HDR ${yn(c.supportsHdrExtension)}  Night ${yn(c.supportsNightExtension)}  Bokeh ${yn(c.supportsBokehExtension)}",
+            "Zoom ${"%.1f".format(c.zoomRange.lower)}–${"%.1f".format(c.zoomRange.upper)}×" +
+                (c.isoRange?.let { "   ISO ${it.lower}–${it.upper}" } ?: "") +
+                "   max AE ${c.maxAeFps} fps",
+        )
+        lines.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+    }
+}

@@ -1,0 +1,199 @@
+<div align="center">
+
+# ◉ Lumen Cam
+
+**A native Android camera with a GPU viewfinder, real liquid-glass UI, LUT filters, tone curves, Live Photos and gyro-stabilised video.**
+
+Kotlin · Jetpack Compose · CameraX + Camera2 · OpenGL ES 3.0 · Hilt · Clean Architecture · min SDK 24
+
+[![Android CI](https://github.com/LittleKenzy/lumen-cam/actions/workflows/android.yml/badge.svg)](https://github.com/LittleKenzy/lumen-cam/actions/workflows/android.yml)
+![minSdk](https://img.shields.io/badge/minSdk-24-3DDC84)
+![targetSdk](https://img.shields.io/badge/targetSdk-36-3DDC84)
+![Kotlin](https://img.shields.io/badge/Kotlin-2.3-7F52FF)
+![License](https://img.shields.io/badge/license-MIT-FFD34E)
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshot-camera.png" width="210" alt="Lumen Cam viewfinder with liquid glass controls" /><br /><sub><b>Viewfinder &amp; Liquid Glass</b></sub></td>
+    <td align="center"><img src="docs/screenshot-filters.png" width="210" alt="Lumen Cam real-time LUT filters" /><br /><sub><b>Real-time LUT Filters</b></sub></td>
+    <td align="center"><img src="docs/screenshot-editor.png" width="210" alt="Lumen Cam tone curve editor" /><br /><sub><b>Post-Capture Editor</b></sub></td>
+    <td align="center"><img src="docs/screenshot-settings.png" width="210" alt="Lumen Cam adaptive quality tiers and settings" /><br /><sub><b>Adaptive Tiers &amp; Settings</b></sub></td>
+  </tr>
+</table>
+
+</div>
+
+---
+
+## Why it's different
+
+Most camera apps put a blurred `View` over a `PreviewView`. Lumen Cam renders **everything behind the controls on the GPU**:
+
+* The camera stream goes into an **external OES texture** owned by a custom OpenGL ES 3.0 renderer – CameraX or Camera2 never draw to the screen directly.
+* Every glass control (top bar, mode switcher, lens pills, shutter ring, panels) reports its rounded rect from Compose. The final composite shader evaluates those as **signed distance fields**, merges them with a **smooth-minimum (metaball)**, derives a surface normal from the SDF gradient and **refracts** a pre-blurred copy of the frame with per-channel **chromatic dispersion**, a Fresnel rim and a specular highlight.
+* Filters, curves, synthetic bokeh and **gyro EIS** run in the same GPU graph, so the **video and the saved photo look exactly like the viewfinder**.
+
+## Feature checklist
+
+Legend: ✅ implemented & compiled · 🧪 verified on emulator (API 37) · ⚠️ implemented, needs real-device validation · 🧱 stub by design
+
+### 1 · Core foundation
+| Feature | Status |
+|---|---|
+| 100 % Kotlin, coroutines + Flow | ✅ |
+| Jetpack Compose UI (Material 3, BOM 2026.01) | ✅ 🧪 |
+| MVVM + Clean Architecture (`:core:domain` / `:core:data` / `:core:camera` / `:core:rendering` / `:core:designsystem` / `:app`) | ✅ |
+| Hilt DI (single composition root, inner layers annotation-free) | ✅ |
+| `CameraController` abstraction – `CameraXController` (default) + `Camera2Controller` (RAW / manual) swapped at runtime | ✅ 🧪 (CameraX) ⚠️ (Camera2) |
+| OpenGL ES 3.0 preview pipeline via Compose `AndroidView(SurfaceView)` + own EGL thread | ✅ 🧪 |
+| Vulkan path | 🧱 capability detection + integration seam (`VulkanPreviewRenderer`), falls back to GLES |
+| GLSL shader graph, no per-pixel CPU loops | ✅ |
+
+### 2 · Universal device compatibility
+| Feature | Status |
+|---|---|
+| CameraManager enumeration: back / front / external, logical multi-camera physical lenses, depth-only sensors | ✅ 🧪 |
+| Dynamic lens switcher (only lenses that exist; ultra-wide/tele via `CONTROL_ZOOM_RATIO`) | ✅ 🧪 |
+| Runtime detection: HDR/Night/Bokeh extensions, RAW, 60 fps, OIS, video EIS, high-speed, depth, flash, manual sensor/focus/WB | ✅ (shown in *Settings → Device capabilities*) |
+| Adaptive tiers LOW / MID / HIGH from RAM, CPU cores × freq, camera HAL level, Media Performance Class (unit-tested) | ✅ 🧪 (emulator → LOW) |
+| Tier budgets: preview size, heavy shaders, refraction, blur, portrait, Live Photo, histogram; Auto/Manual override | ✅ |
+| Edge-to-edge, cutouts, all aspect ratios (4:3 / 16:9 / 1:1 / Full), landscape layout for tablets & multi-window | ✅ 🧪 (portrait) |
+| Permission flow with rationale screens and "Open settings" fallback (camera, mic, storage ≤ API 28, media read, location) | ✅ |
+
+### 3 · Capture modes
+| Mode | Implementation |
+|---|---|
+| Photo | CameraX `ImageCapture`, zero-shutter-lag mode, burst on long-press (20 frames), 3 s / 10 s timer, flash auto/on/torch, HDR extension toggle | ✅ 🧪 |
+| Night | OEM Night extension when present, else low-fps AE range (longer exposure) + GPU shadow-lift curve on save | ✅ |
+| Portrait | OEM Bokeh extension when present, else **synthetic GPU bokeh** with tap-to-place elliptical focus mask + bokeh highlight boost | ✅ 🧪 |
+| Pro | ISO (log slider), shutter stops, focus distance, Kelvin WB, EV; peaking, zebra, live histogram; RAW+JPEG through Camera2 + `DngCreator` | ✅ ⚠️ |
+| Video | GPU-recorded H.264 + AAC (MediaCodec + MediaMuxer), pause/resume, 30/60 fps | ✅ 🧪 |
+| Slow motion | Max AE frame rate, timestamps stretched to 30 fps playback (2×/4×) | ✅ ⚠️ |
+| Time-lapse | 15× with frame decimation | ✅ |
+| Live Photos | Rolling **encoded** ring buffer (1.5 s pre-roll) + 1.5 s post-roll muxed next to the JPEG, long-press to play | ✅ 🧪 (clip + badge) ⚠️ (device fps) |
+
+### 4 · Liquid Glass UI
+* GPU glass over the camera: SDF rounded boxes → metaball smooth-min → refraction + dispersion + Fresnel rim (`composite.frag`). ✅ 🧪
+* Ambient backdrop: letterbox areas show a dimmed, blurred cover-fit of the frame, so glass always has something to bend. ✅ 🧪
+* Compose glass elsewhere: AGSL `RuntimeShader` sheen on API 33+, gradient fallback below. ✅
+* **Metaball mode switcher** (`LiquidPicker`): spring-physics capsule with asymmetric edge springs + a lagging droplet merged with an AGSL smooth-min. ✅ 🧪
+* Spring shutter morph (photo disc → red disc → recording square), press scaling, haptics, shutter sounds. ✅
+* Icons counter-rotate with device orientation (UI stays portrait-locked like iOS). ✅
+
+### 5 · Filters & look
+* 9 LUT filters (Vivid, Golden, Cinema, Chrome, Fade, Arctic, Neon, Noir, Mono) + intensity – 512×512 64³ cubes generated by `tools/generate_luts.py`. ✅ 🧪
+* Adjustments: exposure (linear light), contrast, saturation, warmth, tint, vignette, grain\*, sharpen\* (\*HIGH tier). ✅
+* RGB + per-channel **tone curve** editor (monotone Fritsch–Carlson spline, baked to a 256×1 GPU table, unit-tested). ✅ 🧪
+
+### 6 · Video & stabilisation
+* Gyro EIS: integrate gyroscope → low-pass intended path (τ = 0.35 s) → correction mapped to a texture-space transform on a 1.12× crop, aligned to the frame timestamp via a ring buffer. ✅ ⚠️
+* Never double-stabilises: Lumen EIS disables HAL EIS; "Device EIS/OIS" mode uses the HAL instead. ✅
+
+### 7 · Gallery & output
+* MediaStore (scoped storage) in **DCIM/Lumen Cam**; legacy path for API 24–28. ✅ 🧪
+* EXIF copied + Software/Make/Model, optional GPS geotag (no Play Services). ✅
+* Built-in gallery grid with LIVE / RAW / duration badges, long-press Live motion, multi-select share/delete (Android 11+ delete confirmation). ✅ 🧪
+* Viewer: pager, pinch-zoom, video player (Media3), details, share sheet. ✅ 🧪
+* Editor: crop (free / 1:1 / 4:3 / 3:4 / 16:9) + rotate, filter + intensity, adjustments, tone curve, export quality presets, full-res GPU export. ✅ 🧪
+
+### 8 · Quality & performance
+* Performance HUD with **measured** GL fps, CPU submit time, camera/scene size, UI (Choreographer) fps. ✅ 🧪
+* Lifecycle: camera opened only while the screen is STARTED, released on stop, recording finalised on stop; GPU pipeline survives config changes. ✅ 🧪
+* Errors become user-readable banners; unsupported features are hidden, never crash. ✅
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph app[":app (Compose + Hilt)"]
+        UI[Camera / Gallery / Editor / Settings screens] --> VM[ViewModels]
+    end
+    subgraph domain[":core:domain"]
+        UC[Use cases] --> IF[CameraController · VideoRecorder · LivePhotoRecorder · Repositories]
+    end
+    subgraph camera[":core:camera"]
+        CX[CameraXController] & C2[Camera2Controller] & CAP[CapabilityDetector + tier]
+    end
+    subgraph rendering[":core:rendering"]
+        GL[CameraRenderer GLES3] --> ENC[MediaCodec video / Live Photo]
+        OFF[Offscreen GPU processor]
+        EIS[GyroStabilizer]
+    end
+    subgraph data[":core:data"]
+        MS[MediaStore] & DS[DataStore] & GPU[GpuImageProcessor] & LOC[Location]
+    end
+    VM --> UC
+    CX & C2 -- "PreviewTarget (OES SurfaceTexture)" --> GL
+    camera -.implements.-> IF
+    rendering -.implements.-> IF
+    data -.implements.-> IF
+    GPU --> OFF
+```
+
+### Camera → screen pipeline
+
+```mermaid
+flowchart TD
+    HAL[Camera HAL] --> ST[SurfaceTexture / OES texture]
+    ST --> G["grade.frag: crop · rotate · mirror · EIS → exposure · WB · contrast · sat · curve · LUT · vignette · grain"]
+    G --> P{"Portrait?"}
+    P -- yes --> PB["blur.frag ×2 → portrait.frag (focus mask)"]
+    P -- no --> S[scene FBO]
+    PB --> S
+    S --> B["blur.frag at 1/4–1/8 res (frosted backdrop)"]
+    S --> C["composite.frag: viewfinder + SDF liquid glass + peaking / zebra"]
+    B --> C
+    C --> SV[SurfaceView]
+    S --> E["copy.frag → MediaCodec surfaces (video, Live Photo)"]
+    S --> H[64×64 readback → histogram]
+```
+
+## Project structure
+
+```
+lumen-cam/
+├── app/                         Compose UI, navigation, ViewModels, Hilt composition root
+│   └── ui/{camera,gallery,editor,settings,permissions,components,navigation}
+├── core/
+│   ├── domain/                  models, CameraController contract, repositories, use cases (+ unit tests)
+│   ├── camera/                  CameraX + Camera2 controllers, capability detection, tiering
+│   ├── rendering/               EGL/GLES3 renderer, encoders, gyro EIS, offscreen processor, Vulkan stub
+│   │   └── src/main/assets/
+│   │       ├── shaders/         camera.vert quad.vert grade.frag blur.frag portrait.frag composite.frag copy.frag
+│   │       └── luts/            identity + 9 filter LUTs (512×512 PNG)
+│   ├── data/                    MediaStore, EXIF, DataStore settings, location, GPU image processor
+│   └── designsystem/            Liquid Glass theme, AGSL sheen, metaball LiquidPicker, spring controls
+├── tools/generate_luts.py       regenerates the LUT folder (stdlib only)
+└── .github/workflows/android.yml
+```
+
+## Build & run
+
+Requirements: **JDK 17+** (Android Studio's bundled JBR works), Android SDK with platform **36**.
+
+```bash
+git clone https://github.com/LittleKenzy/lumen-cam.git
+cd lumen-cam
+./gradlew testDebugUnitTest      # domain unit tests (tone curve + tier classifier), < 1 min
+./gradlew :app:assembleDebug     # app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:installDebug      # with a device/emulator attached
+```
+
+On Windows use `gradlew.bat`. If Gradle can't find the SDK, create `local.properties` with `sdk.dir=/path/to/Android/Sdk`.
+
+`assembleRelease` produces an R8-minified APK signed with the debug key so it installs out of the box – replace the signing config before publishing.
+
+### Toggle features
+Everything major can be switched off in `FeatureFlags` (`core/domain/.../FeatureFlags.kt`), wired in `AppModule.featureFlags()`. Runtime capability checks are applied on top.
+
+## Honest notes
+
+* **Verified on an API 37 emulator**: GPU preview (back + front, upright & mirrored), liquid glass SDF composite, metaball picker, LUT filter preview + baked JPEG save, synthetic Portrait GPU bokeh, video recording (H.264 + AAC A/V aligned), Live Photo clip capture, Gallery + MediaViewer + Post-capture Editor GPU export, adaptive tier detection & Settings.
+* **Needs a physical device to validate**: Camera2 RAW/DNG, manual sensor controls, OEM extensions, gyro EIS sign conventions per device, 60 fps / slow-motion frame rates, real 60 fps on mid-range hardware.
+* Video resolution is bounded by the preview stream the device grants (CameraX typically 1080p); recording from the GPU pipeline is what makes filters/EIS bake in.
+* Slow motion uses the highest regular AE frame rate (usually 60 fps → 2×). True 120/240 fps constrained high-speed sessions are not implemented.
+* The Vulkan renderer is a documented stub, by design.
+
+## License
+
+MIT © LittleKenzy

@@ -1,0 +1,73 @@
+package com.littlekenzy.lumencam.domain.model
+
+enum class MediaType { PHOTO, VIDEO }
+
+/**
+ * An item of the built-in gallery. URIs are kept as strings so the domain layer stays
+ * free of android.net.Uri.
+ */
+data class MediaItem(
+    val id: Long,
+    val uri: String,
+    val type: MediaType,
+    val displayName: String,
+    val mimeType: String,
+    val dateTakenMs: Long,
+    val width: Int,
+    val height: Int,
+    val durationMs: Long = 0L,
+    val sizeBytes: Long = 0L,
+    /** True when this entry is a DNG, or a JPEG that has a sibling DNG. */
+    val isRaw: Boolean = false,
+    val rawCompanionUri: String? = null,
+    /** Motion clip of a Live Photo (hidden from the grid, attached to its still). */
+    val liveVideoUri: String? = null,
+) {
+    val isLive: Boolean get() = liveVideoUri != null
+}
+
+/** Result of a saved capture. */
+data class SavedMedia(
+    val uri: String,
+    val displayName: String,
+    val type: MediaType,
+    val rawUri: String? = null,
+    val liveVideoUri: String? = null,
+)
+
+/** Geographic location for EXIF geotagging. */
+data class GeoLocation(val latitude: Double, val longitude: Double, val altitude: Double?, val timeMs: Long)
+
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+enum class ExportQuality(val label: String, val jpegQuality: Int, val maxLongEdge: Int) {
+    MAXIMUM("Maximum", 100, Int.MAX_VALUE),
+    HIGH("High", 92, Int.MAX_VALUE),
+    BALANCED("Balanced", 85, 3072),
+    SMALL("Small", 75, 1600),
+}
+
+/**
+ * Persisted user settings. [tierOverride] = null means "auto-detect".
+ */
+data class AppSettings(
+    val tierOverride: DeviceTier? = null,
+    val saveRawWithJpeg: Boolean = false,
+    val geotag: Boolean = false,
+    val showGrid: Boolean = true,
+    val showLevel: Boolean = true,
+    val stabilization: StabilizationMode = StabilizationMode.GYRO_EIS,
+    val livePhoto: Boolean = false,
+    val videoResolution: VideoResolution = VideoResolution.FHD,
+    val videoFps: Int = 30,
+    val shutterSound: Boolean = true,
+    val haptics: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val showPerformanceHud: Boolean = false,
+    val preferCamera2: Boolean = false,
+    val jpegQuality: Int = 95,
+    val aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_4_3,
+    val lastFilterId: String = FilterPreset.ORIGINAL.id,
+    val volumeKeyShutter: Boolean = true,
+    val mirrorFrontPhotos: Boolean = true,
+)

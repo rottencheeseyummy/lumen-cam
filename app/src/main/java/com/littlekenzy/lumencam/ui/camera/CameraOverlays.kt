@@ -1,0 +1,326 @@
+package com.littlekenzy.lumencam.ui.camera
+
+import android.content.Context
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.view.Choreographer
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.WbSunny
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
+import com.littlekenzy.lumencam.designsystem.theme.LumenColors
+import com.littlekenzy.lumencam.domain.model.CameraCapabilities
+import com.littlekenzy.lumencam.rendering.RenderStats
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.roundToInt
+
+/** Rule-of-thirds grid. */
+@Composable
+fun GridOverlay(modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val c = Color.White.copy(alpha = 0.28f)
+        val s = 1.dp.toPx()
+        for (i in 1..2) {
+            drawLine(c, Offset(size.width * i / 3f, 0f), Offset(size.width * i / 3f, size.height), s)
+            drawLine(c, Offset(0f, size.height * i / 3f), Offset(size.width, size.height * i / 3f), s)
+        }
+    }
+}
+
+/** Device roll angle in degrees from the gravity sensor (low-pass filtered). */
+@Composable
+fun rememberRollDegrees(enabled: Boolean): Float {
+    val context = LocalContext.current
+    var roll by remember { mutableFloatStateOf(0f) }
+    DisposableEffect(enabled) {
+        if (!enabled) return@DisposableEffect onDispose { }
+        val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        val sensor = sm.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(e: SensorEvent) {
+                val x = e.values[0]
+                val y = e.values[1]
+                if (abs(x) + abs(y) < 3f) return // lying flat: roll is meaningless
+                val r = Math.toDegrees(atan2(x.toDouble(), y.toDouble())).toFloat()
+                roll += (r - roll) * 0.15f
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+        sensor?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_UI) }
+        onDispose { sm.unregisterListener(listener) }
+    }
+    return roll
+}
+
+/** Horizon level: a line that turns gold when the device is level within 1°. */
+@Composable
+fun LevelIndicator(modifier: Modifier = Modifier) {
+    val roll = rememberRollDegrees(true)
+    // Snap to the nearest landscape/portrait horizon.
+    val target = listOf(0f, 90f, -90f, 180f, -180f).minByOrNull { abs(roll - it) } ?: 0f
+    val delta = roll - target
+    if (abs(delta) > 25f) return
+    val level = abs(delta) < 1f
+    Canvas(modifier.semantics { contentDescription = if (level) "Level" else "Tilted ${delta.roundToInt()} degrees" }) {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val len = size.width * 0.18f
+        val color = if (level) LumenColors.Gold else Color.White.copy(alpha = 0.8f)
+        drawLine(Color.White.copy(alpha = 0.5f), Offset(cx - len - 24.dp.toPx(), cy), Offset(cx - len, cy), 1.5.dp.toPx())
+        drawLine(Color.White.copy(alpha = 0.5f), Offset(cx + len, cy), Offset(cx + len + 24.dp.toPx(), cy), 1.5.dp.toPx())
+        rotate(-delta, Offset(cx, cy)) {
+            drawLine(color, Offset(cx - len, cy), Offset(cx + len, cy), 2.dp.toPx())
+        }
+    }
+}
+
+/**
+ * Focus ring with an iOS-style exposure "sun" slider: drag vertically next to the ring to
+ * change exposure compensation.
+ */
+@Composable
+fun FocusRing(
+    point: Pair<Float, Float>?,
+    tick: Int,
+    caps: CameraCapabilities?,
+    evIndex: Int,
+    onEv: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (point == null) return
+    val scale = remember { Animatable(1.4f) }
+    val alpha = remember { Animatable(0f) }
+    var interacting by remember { mutableStateOf(false) }
+    val ev by rememberUpdatedState(evIndex)
+    LaunchedEffect(tick) {
+        alpha.snapTo(1f)
+        scale.snapTo(1.4f)
+        scale.animateTo(1f, spring(0.55f, Spring.StiffnessMediumLow))
+        delay(2600)
+        while (interacting) delay(300)
+        alpha.animateTo(0.35f, tween(600))
+    }
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier.fillMaxSize()) {
+        val ringSize = 72.dp
+        run {
+            run {
+                val x = maxWidth * point.first - ringSize / 2
+                val y = maxHeight * point.second - ringSize / 2
+                Row(Modifier.offset(x, y).alpha(alpha.value), verticalAlignment = Alignment.CenterVertically) {
+                    Canvas(Modifier.size(ringSize).scale(scale.value)) {
+                        drawRoundRect(
+                            LumenColors.Gold,
+                            style = Stroke(1.5.dp.toPx()),
+                            cornerRadius = androidx.compose.ui.geometry.CornerRadius(10.dp.toPx()),
+                        )
+                    }
+                    if (caps?.supportsExposureCompensation == true) {
+                        val range = caps.evRange
+                        val fraction = (ev - range.lower).toFloat() / (range.upper - range.lower).coerceAtLeast(1)
+                        Box(
+                            Modifier
+                                .padding(start = 6.dp)
+                                .size(width = 28.dp, height = 120.dp)
+                                .semantics { contentDescription = "Exposure compensation, drag up or down" }
+                                .pointerInput(range) {
+                                    var acc = 0f
+                                    detectVerticalDragGestures(
+                                        onDragStart = { interacting = true; acc = 0f },
+                                        onDragEnd = { interacting = false },
+                                        onDragCancel = { interacting = false },
+                                    ) { change, dy ->
+                                        change.consume()
+                                        acc += -dy
+                                        val stepPx = 120.dp.toPx() / (range.upper - range.lower).coerceAtLeast(1)
+                                        if (abs(acc) >= stepPx) {
+                                            val steps = (acc / stepPx).toInt()
+                                            acc -= steps * stepPx
+                                            onEv(range.clamp(ev + steps))
+                                        }
+                                    }
+                                },
+                            contentAlignment = Alignment.TopCenter,
+                        ) {
+                            Canvas(Modifier.fillMaxSize()) {
+                                drawLine(LumenColors.Gold.copy(alpha = 0.6f), Offset(size.width / 2, 0f), Offset(size.width / 2, size.height), 1.dp.toPx())
+                            }
+                            Icon(
+                                Icons.Rounded.WbSunny, null, tint = LumenColors.Gold,
+                                modifier = Modifier
+                                    .offset(y = 120.dp * (1f - fraction) - 10.dp)
+                                    .size(20.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CountdownOverlay(seconds: Int?, modifier: Modifier = Modifier) {
+    AnimatedVisibility(seconds != null, modifier = modifier, enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut()) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+            Text(
+                "${seconds ?: ""}",
+                color = Color.White,
+                fontSize = 96.sp,
+                fontWeight = FontWeight.Light,
+                modifier = Modifier.semantics { contentDescription = "Timer $seconds seconds" },
+            )
+        }
+    }
+}
+
+/** Measures UI (Compose/Choreographer) frame rate – shown next to the GL renderer stats. */
+@Composable
+fun rememberUiFps(enabled: Boolean): Float {
+    var fps by remember { mutableFloatStateOf(0f) }
+    DisposableEffect(enabled) {
+        if (!enabled) return@DisposableEffect onDispose { }
+        val choreographer = Choreographer.getInstance()
+        var frames = 0
+        var start = 0L
+        var running = true
+        val cb = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                if (!running) return
+                if (start == 0L) start = frameTimeNanos
+                frames++
+                val elapsed = frameTimeNanos - start
+                if (elapsed >= 1_000_000_000L) {
+                    fps = frames * 1e9f / elapsed
+                    frames = 0
+                    start = frameTimeNanos
+                }
+                choreographer.postFrameCallback(this)
+            }
+        }
+        choreographer.postFrameCallback(cb)
+        onDispose {
+            running = false
+            choreographer.removeFrameCallback(cb)
+        }
+    }
+    return fps
+}
+
+@Composable
+fun PerformanceHud(stats: RenderStats, uiFps: Float, eis: Boolean, backend: String, modifier: Modifier = Modifier) {
+    Column(
+        modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color.Black.copy(alpha = 0.55f))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        val mono = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
+        val gpuColor = if (stats.fps >= 50f) Color(0xFF6CFF8E) else if (stats.fps >= 28f) LumenColors.Gold else LumenColors.Record
+        Text("GL  ${"%.1f".format(stats.fps)} fps  ${"%.2f".format(stats.frameCpuMs)} ms", style = mono, color = gpuColor)
+        Text("UI  ${"%.1f".format(uiFps)} fps", style = mono, color = Color.White)
+        Text("cam ${stats.cameraWidth}×${stats.cameraHeight}  scene ${stats.sceneWidth}×${stats.sceneHeight}", style = mono, color = Color.White)
+        Text("tier ${stats.tierLabel}  $backend${if (eis) "  EIS" else ""}", style = mono, color = Color.White)
+    }
+}
+
+@Composable
+fun MessageBanner(message: String?, modifier: Modifier = Modifier) {
+    AnimatedVisibility(message != null, modifier = modifier, enter = fadeIn() + scaleIn(initialScale = 0.9f), exit = fadeOut()) {
+        Box(
+            Modifier
+                .liquidGlass(RoundedCornerShape(16.dp), overGpuGlass = false)
+                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            Text(message.orEmpty(), color = Color.White, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+@Composable
+fun RecordingPill(elapsedMs: Long, paused: Boolean, modifier: Modifier = Modifier) {
+    val blink = remember { Animatable(1f) }
+    LaunchedEffect(paused) {
+        if (paused) blink.snapTo(1f)
+        else while (true) {
+            blink.animateTo(0.2f, tween(500))
+            blink.animateTo(1f, tween(500))
+        }
+    }
+    val s = elapsedMs / 1000
+    Row(
+        modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(LumenColors.Record.copy(alpha = 0.85f))
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .semantics { contentDescription = "Recording ${s / 60} minutes ${s % 60} seconds" },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(8.dp).alpha(blink.value).background(Color.White, CircleShape))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            String.format("%02d:%02d:%02d", s / 3600, (s / 60) % 60, s % 60) + if (paused) "  PAUSED" else "",
+            color = Color.White,
+            style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
+        )
+    }
+}

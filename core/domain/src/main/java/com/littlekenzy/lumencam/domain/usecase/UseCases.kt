@@ -1,0 +1,199 @@
+package com.littlekenzy.lumencam.domain.usecase
+
+import com.littlekenzy.lumencam.domain.camera.CameraController
+import com.littlekenzy.lumencam.domain.camera.LivePhotoRecorder
+import com.littlekenzy.lumencam.domain.model.AppSettings
+import com.littlekenzy.lumencam.domain.model.CameraCapabilities
+import com.littlekenzy.lumencam.domain.model.CaptureMode
+import com.littlekenzy.lumencam.domain.model.DeviceProfile
+import com.littlekenzy.lumencam.domain.model.FeatureFlags
+import com.littlekenzy.lumencam.domain.model.LensFacing
+import com.littlekenzy.lumencam.domain.model.LookState
+import com.littlekenzy.lumencam.domain.model.MediaItem
+import com.littlekenzy.lumencam.domain.model.MediaType
+import com.littlekenzy.lumencam.domain.model.PhotoRequest
+import com.littlekenzy.lumencam.domain.model.QualityProfile
+import com.littlekenzy.lumencam.domain.model.SavedMedia
+import com.littlekenzy.lumencam.domain.model.ToneCurve
+import com.littlekenzy.lumencam.domain.repository.ImageProcessor
+import com.littlekenzy.lumencam.domain.repository.LocationRepository
+import com.littlekenzy.lumencam.domain.repository.MediaRepository
+import com.littlekenzy.lumencam.domain.repository.ProcessOptions
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/** Picks the effective quality budget: manual override wins, otherwise the detected tier. */
+class ResolveQualityProfileUseCase {
+    operator fun invoke(profile: DeviceProfile, settings: AppSettings, flags: FeatureFlags): QualityProfile {
+        val base = QualityProfile.forTier(settings.tierOverride ?: profile.detectedTier)
+        return base.copy(
+            glassRefraction = base.glassRefraction && flags.liquidGlassRefraction,
+            livePhoto = base.livePhoto && flags.livePhoto,
+            histogram = base.histogram && flags.histogram,
+            focusPeaking = base.focusPeaking && flags.focusPeaking,
+            portraitBlur = base.portraitBlur && flags.portraitMode,
+        )
+    }
+}
+
+/**
+ * Filters the mode list against feature flags and the capabilities of the active camera.
+ * Modes the hardware cannot support are hidden, never shown disabled-and-crashing.
+ */
+class GetAvailableModesUseCase {
+    operator fun invoke(flags: FeatureFlags, caps: CameraCapabilities?): List<CaptureMode> =
+        CaptureMode.entries.filter { mode ->
+            when (mode) {
+                CaptureMode.PHOTO, CaptureMode.VIDEO -> true
+                CaptureMode.NIGHT -> flags.nightMode
+                CaptureMode.PORTRAIT -> flags.portraitMode
+                CaptureMode.PRO -> flags.proMode && caps != null &&
+                    (caps.supportsManualExposure || caps.supportsManualFocus || caps.supportsExposureCompensation)
+                CaptureMode.SLOW_MOTION -> flags.slowMotion && caps != null && caps.maxAeFps >= 60
+                CaptureMode.TIME_LAPSE -> flags.timeLapse
+            }
+        }
+}
+
+/**
+ * Full still-capture pipeline:
+ *  1. trigger the shutter on the active backend,
+ *  2. (in parallel) finish the Live Photo motion clip,
+ *  3. GPU-process the JPEG when a look / night boost / mirroring is required,
+ *  4. stamp EXIF (geotag optional), save JPEG (+DNG, +MP4) to the "Lumen Cam" album.
+ */
+class CapturePhotoUseCase(
+    private val processor: ImageProcessor,
+    private val media: MediaRepository,
+    private val location: LocationRepository,
+    private val cacheDir: () -> File,
+) {
+    suspend operator fun invoke(
+        controller: CameraController,
+        request: PhotoRequest,
+        look: LookState,
+        settings: AppSettings,
+        quality: QualityProfile,
+        mode: CaptureMode,
+        nightExtensionActive: Boolean,
+        liveRecorder: LivePhotoRecorder?,
+    ): SavedMedia = coroutineScope {
+        // Start finishing the Live Photo clip immediately so its pre-roll is centred on the
+        // shutter press, not on the moment the JPEG arrives.
+        val liveJob = liveRecorder?.takeIf { it.isArmed.value }?.let { rec ->
+            async {
+                val clip = File(cacheDir(), "live_${System.nanoTime()}.mp4")
+                if (rec.capture(clip, request.renderedFrameRotation)) clip else null
+            }
+        }
+
+        val photo = controller.capturePhoto(request)
+        val baseName = MediaNames.base(photo.timestampMs)
+
+        val geo = if (settings.geotag) location.currentLocation() else null
+        val nightBoost = mode == CaptureMode.NIGHT && !nightExtensionActive
+        val mirror = photo.facing == LensFacing.FRONT && settings.mirrorFrontPhotos
+        var effectiveLook = if (nightBoost && look.curve.isIdentity) look.copy(curve = ToneCurve.NIGHT_LIFT) else look
+        if (effectiveLook.portrait.enabled) {
+            // The portrait focus point was picked on the display-upright viewfinder; the
+            // saved JPEG is upright relative to the *world*, so rotate the point with it.
+            val mirroredInPreview = photo.facing == LensFacing.FRONT
+            effectiveLook = effectiveLook.copy(
+                portrait = effectiveLook.portrait.rotated(request.renderedFrameRotation, flipX = mirroredInPreview && !mirror),
+            )
+        }
+
+        val finalJpeg: File
+        if (!effectiveLook.isIdentity || mirror) {
+            finalJpeg = File(cacheDir(), "$baseName.jpg")
+            processor.process(
+                input = photo.jpegFile,
+                output = finalJpeg,
+                look = effectiveLook,
+                options = ProcessOptions(
+                    jpegQuality = request.jpegQuality,
+                    maxLongEdge = quality.maxProcessLongEdge,
+                    mirror = mirror,
+                    location = geo,
+                ),
+            )
+            photo.jpegFile.delete()
+        } else {
+            finalJpeg = photo.jpegFile
+            processor.stampExif(finalJpeg, geo)
+        }
+
+        val saved = media.saveImage(finalJpeg, "$baseName.jpg", "image/jpeg", photo.timestampMs)
+        finalJpeg.delete()
+
+        val rawUri = photo.rawFile?.let { raw ->
+            runCatching { media.saveImage(raw, "$baseName.dng", "image/x-adobe-dng", photo.timestampMs).uri }
+                .also { raw.delete() }
+                .getOrNull()
+        }
+
+        val liveUri = liveJob?.await()?.let { clip ->
+            runCatching { media.saveVideo(clip, "$baseName$LIVE_SUFFIX.mp4", photo.timestampMs).uri }
+                .also { clip.delete() }
+                .getOrNull()
+        }
+
+        saved.copy(rawUri = rawUri, liveVideoUri = liveUri)
+    }
+
+    companion object {
+        const val LIVE_SUFFIX = "_LIVE"
+    }
+}
+
+class SaveVideoUseCase(private val media: MediaRepository) {
+    suspend operator fun invoke(file: File, timestampMs: Long): SavedMedia {
+        val saved = media.saveVideo(file, "${MediaNames.base(timestampMs, prefix = "LUMEN_VID_")}.mp4", timestampMs)
+        file.delete()
+        return saved
+    }
+}
+
+class ObserveGalleryUseCase(private val media: MediaRepository) {
+    operator fun invoke(): Flow<List<MediaItem>> = media.observeMedia()
+}
+
+class DeleteMediaUseCase(private val media: MediaRepository) {
+    suspend operator fun invoke(items: List<MediaItem>) =
+        media.delete(items.flatMap { listOfNotNull(it.uri, it.rawCompanionUri, it.liveVideoUri) })
+}
+
+/** Renders an edited image at full resolution on the GPU and saves it as a new photo. */
+class ExportEditedImageUseCase(
+    private val processor: ImageProcessor,
+    private val media: MediaRepository,
+    private val cacheDir: () -> File,
+) {
+    suspend operator fun invoke(source: MediaItem, look: LookState, options: ProcessOptions): SavedMedia {
+        require(source.type == MediaType.PHOTO) { "Only photos can be edited" }
+        val input = media.copyToCache(source.uri)
+        val now = System.currentTimeMillis()
+        val name = "${MediaNames.base(now, prefix = "LUMEN_EDIT_")}.jpg"
+        val out = File(cacheDir(), name)
+        try {
+            processor.process(input, out, look, options)
+            return media.saveImage(out, name, "image/jpeg", now)
+        } finally {
+            input.delete()
+            out.delete()
+        }
+    }
+}
+
+object MediaNames {
+    // ThreadLocal.withInitial is API 26+, so subclass for API 24 compatibility.
+    private val format = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue() = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
+    }
+    fun base(timestampMs: Long, prefix: String = "LUMEN_"): String = prefix + format.get()!!.format(Date(timestampMs))
+}

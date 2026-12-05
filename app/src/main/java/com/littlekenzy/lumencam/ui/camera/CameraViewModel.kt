@@ -38,6 +38,9 @@ import com.littlekenzy.lumencam.domain.usecase.GetAvailableModesUseCase
 import com.littlekenzy.lumencam.domain.usecase.ObserveGalleryUseCase
 import com.littlekenzy.lumencam.domain.usecase.ResolveQualityProfileUseCase
 import com.littlekenzy.lumencam.domain.usecase.SaveVideoUseCase
+import com.littlekenzy.lumencam.feature.cleanshot.domain.CaptureBurstUseCase
+import com.littlekenzy.lumencam.feature.cleanshot.domain.CleanShotCaptureProgress
+import com.littlekenzy.lumencam.feature.eraser.ml.LiveLensHazeAnalyzer
 import com.littlekenzy.lumencam.rendering.GlassRegion
 import com.littlekenzy.lumencam.rendering.PreviewRect
 import com.littlekenzy.lumencam.util.HardwareKeyBus
@@ -70,6 +73,7 @@ sealed interface CameraEvent {
     data object RecordStartFeedback : CameraEvent
     data object RecordStopFeedback : CameraEvent
     data object RequestMicPermission : CameraEvent
+    data object OpenCleanShotReview : CameraEvent
     data class LightHaptic(val strong: Boolean = false) : CameraEvent
 }
 
@@ -97,6 +101,7 @@ class CameraViewModel @Inject constructor(
     observeGallery: ObserveGalleryUseCase,
     private val keyBus: HardwareKeyBus,
     private val detector: CameraCapabilityDetector,
+    private val captureCleanShotBurst: CaptureBurstUseCase,
 ) : ViewModel() {
 
     val renderer = pipelineFactory.createRenderer()
@@ -125,11 +130,14 @@ class CameraViewModel @Inject constructor(
     private var deviceOrientation = 0
     private var displayRotation = Surface.ROTATION_0
     private var burstJob: Job? = null
+    private var cleanShotJob: Job? = null
+    private var quickEraseJob: Job? = null
     private var timerJob: Job? = null
     private var messageJob: Job? = null
     private var lookPersistJob: Job? = null
     private var recordingStartMs = 0L
     private var cameraPrefsRestored = false
+    private val lensHazeAnalyzer = LiveLensHazeAnalyzer()
 
     init {
         viewModelScope.launch {
@@ -221,8 +229,17 @@ class CameraViewModel @Inject constructor(
             _state.map { it.effectiveLook() }.distinctUntilChanged().collect { renderer.setLook(it) }
         }
         viewModelScope.launch {
-            _state.map { Triple(it.peaking, it.zebra, it.histogram && it.quality.histogram) }.distinctUntilChanged()
+            _state.map { Triple(it.peaking, it.zebra, (it.histogram || it.settings.lensDirtWarning) && it.quality.histogram) }.distinctUntilChanged()
                 .collect { (p, z, h) -> renderer.setAssists(p, z, h) }
+        }
+        viewModelScope.launch {
+            renderer.histogram.collect { bins ->
+                val st = _state.value
+                if (!st.settings.lensDirtWarning || !started || st.isRecording || st.cleanShotProgress.active) return@collect
+                if (lensHazeAnalyzer.onHistogram(bins)) {
+                    _state.update { it.copy(lensDirtBanner = "Lens looks dirty. Wipe it for a sharper photo.") }
+                }
+            }
         }
     }
 
@@ -240,9 +257,11 @@ class CameraViewModel @Inject constructor(
         started = false
         keyBus.isListening = false
         burstJob?.cancel()
+        cleanShotJob?.cancel()
+        quickEraseJob?.cancel()
         timerJob?.cancel()
         if (lookPersistJob?.isActive == true) persistLookDebounced(delayMs = 0L)
-        _state.update { it.copy(countdown = null, burstCount = 0) }
+        _state.update { it.copy(countdown = null, burstCount = 0, cleanShotProgress = CleanShotCaptureProgress(), quickEraseUri = null) }
         viewModelScope.launch {
             sessionMutex.withLock {
                 if (_state.value.isRecording) finishRecording()
@@ -634,6 +653,9 @@ class CameraViewModel @Inject constructor(
     fun onGlassRegions(regions: List<GlassRegion>) = renderer.setGlassRegions(regions)
 
     fun consumeMessage() = _state.update { it.copy(message = null) }
+    fun dismissLensDirtBanner() = _state.update { it.copy(lensDirtBanner = null) }
+    fun dismissQuickErase() = _state.update { it.copy(quickEraseUri = null) }
+    fun onStopCleanShotEarly() = captureCleanShotBurst.requestStopEarly()
 
     // -------------------------------------------------------------------- shutter
 
@@ -643,10 +665,39 @@ class CameraViewModel @Inject constructor(
             if (st.countdown != null) cancelTimer()
             return
         }
+        if (st.cleanShotProgress.active) {
+            captureCleanShotBurst.requestStopEarly()
+            return
+        }
         when {
             st.mode.isVideo -> if (st.isRecording) stopRecording() else startRecording()
+            st.mode == CaptureMode.CLEAN_SHOT -> startCleanShotCapture()
             st.timer != TimerMode.OFF -> startTimer(st.timer.seconds)
             else -> takePhoto()
+        }
+    }
+
+    private fun startCleanShotCapture() {
+        val st = _state.value
+        val c = controller ?: return
+        if (cleanShotJob?.isActive == true) return
+        cleanShotJob = viewModelScope.launch {
+            _state.update { it.copy(capturing = true) }
+            _events.tryEmit(CameraEvent.ShutterFeedback)
+            val outcome = captureCleanShotBurst(
+                controller = c,
+                tier = st.settings.tierOverride ?: st.profile?.detectedTier ?: com.littlekenzy.lumencam.domain.model.DeviceTier.MID,
+                settings = st.settings,
+                look = st.effectiveLook(),
+                displayRotation = renderedFrameRotation,
+                mirrorFront = st.lens?.facing == LensFacing.FRONT && st.settings.mirrorFrontPhotos,
+                onProgress = { p -> _state.update { it.copy(cleanShotProgress = p) } },
+            )
+            _state.update { it.copy(capturing = false, cleanShotProgress = CleanShotCaptureProgress()) }
+            when (outcome) {
+                is CaptureBurstUseCase.Outcome.Success -> _events.tryEmit(CameraEvent.OpenCleanShotReview)
+                is CaptureBurstUseCase.Outcome.Failed -> showMessage(outcome.message)
+            }
         }
     }
 
@@ -678,7 +729,7 @@ class CameraViewModel @Inject constructor(
         _events.tryEmit(CameraEvent.ShutterFeedback)
         renderer.triggerShutterFlash()
         try {
-            capturePhoto(
+            val saved = capturePhoto(
                 controller = c,
                 request = PhotoRequest(
                     deviceOrientationDegrees = deviceOrientation,
@@ -695,10 +746,20 @@ class CameraViewModel @Inject constructor(
                 liveRecorder = if (liveActive) live else null,
                 flash = st.flash,
             )
+            if (!fromBurst) showQuickErasePreview(saved.uri)
         } catch (t: Throwable) {
             showMessage(t.message ?: "Capture failed")
         } finally {
             _state.update { it.copy(capturing = false, liveCapturing = false) }
+        }
+    }
+
+    private fun showQuickErasePreview(uri: String) {
+        _state.update { it.copy(quickEraseUri = uri) }
+        quickEraseJob?.cancel()
+        quickEraseJob = viewModelScope.launch {
+            delay(5000)
+            _state.update { if (it.quickEraseUri == uri) it.copy(quickEraseUri = null) else it }
         }
     }
 

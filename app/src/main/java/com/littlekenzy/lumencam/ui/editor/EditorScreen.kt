@@ -74,7 +74,12 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
-fun EditorScreen(onBack: () -> Unit, onDone: (String) -> Unit, vm: EditorViewModel = hiltViewModel()) {
+fun EditorScreen(
+    onBack: () -> Unit,
+    onDone: (String) -> Unit,
+    onOpenMagicEraser: (String) -> Unit = {},
+    vm: EditorViewModel = hiltViewModel(),
+) {
     val state by vm.state.collectAsStateWithLifecycle()
     val insets = WindowInsets.safeDrawing.asPaddingValues()
     LaunchedEffect(Unit) { vm.done.collect { onDone(it) } }
@@ -174,6 +179,9 @@ fun EditorScreen(onBack: () -> Unit, onDone: (String) -> Unit, vm: EditorViewMod
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             GlassIconButton(Icons.Rounded.RotateRight, "Rotate 90 degrees", vm::rotate, overGpuGlass = false)
                             GlassIconButton(Icons.Rounded.Crop, "Reset crop", { vm.setCrop(listOf(0f, 0f, 1f, 1f)) }, overGpuGlass = false)
+                            state.item?.uri?.let { uri ->
+                                GlassChip("Smart Fill / Erase", false, { onOpenMagicEraser(uri) }, overGpuGlass = false)
+                            }
                             Text("Drag corners or the frame to crop", color = Color.White.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
                         }
                     }

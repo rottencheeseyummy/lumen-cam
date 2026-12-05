@@ -56,6 +56,22 @@ enum class ExportQuality(val label: String, val jpegQuality: Int, val maxLongEdg
     SMALL("Small", 75, 1600),
 }
 
+enum class CleanShotDuration(val label: String, val maxSeconds: Int, val isSmart: Boolean = false) {
+    SMART("Smart", 8, isSmart = true),
+    SEC_3("3 s", 3),
+    SEC_5("5 s", 5),
+    SEC_8("8 s", 8),
+    SEC_15("15 s", 15),
+    SEC_30("30 s", 30),
+}
+
+enum class ProcessingQuality(val label: String) {
+    AUTO("Auto"),
+    FAST("Fast"),
+    BALANCED("Balanced"),
+    BEST("Best"),
+}
+
 /**
  * Persisted user settings. [tierOverride] = null means "auto-detect".
  */
@@ -96,4 +112,13 @@ data class AppSettings(
     val portraitStrength: Float = 0.8f,
     val lookAdjustments: LookAdjustments = LookAdjustments(),
     val toneCurve: ToneCurve = ToneCurve.IDENTITY,
+    // Magic Eraser & Clean Shot settings (persisted across updates)
+    val eraserAutoDetect: Boolean = true,
+    val cleanShotDuration: CleanShotDuration = CleanShotDuration.SMART,
+    val processingQuality: ProcessingQuality = ProcessingQuality.AUTO,
+    val eraserSaveOriginal: Boolean = true,
+    val showAiFilledOverlay: Boolean = true,
+    val lensDirtWarning: Boolean = true,
+    val cloudEnhancementEnabled: Boolean = false,
+    val cloudConsentAccepted: Boolean = false,
 )

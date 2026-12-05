@@ -21,14 +21,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -44,11 +49,15 @@ import com.littlekenzy.lumencam.designsystem.components.GlassIconButton
 import com.littlekenzy.lumencam.designsystem.components.LabeledSlider
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
 import com.littlekenzy.lumencam.domain.model.CameraCapabilities
+import com.littlekenzy.lumencam.domain.model.CleanShotDuration
 import com.littlekenzy.lumencam.domain.model.DeviceTier
+import com.littlekenzy.lumencam.domain.model.ProcessingQuality
 import com.littlekenzy.lumencam.domain.model.ShutterSoundStyle
 import com.littlekenzy.lumencam.domain.model.StabilizationMode
 import com.littlekenzy.lumencam.domain.model.ThemeMode
 import com.littlekenzy.lumencam.domain.model.VideoResolution
+import com.littlekenzy.lumencam.feature.eraser.data.ModelCatalog
+import com.littlekenzy.lumencam.feature.eraser.data.ModelDownloadState
 import com.littlekenzy.lumencam.rendering.vulkan.VulkanPreviewRenderer
 import com.littlekenzy.lumencam.ui.permissions.Permissions
 import com.littlekenzy.lumencam.util.ShutterSoundEngine
@@ -63,6 +72,8 @@ fun SettingsScreen(
 ) {
     val s by vm.settings.collectAsStateWithLifecycle()
     val profile by vm.profile.collectAsStateWithLifecycle()
+    val modelStates by vm.modelStates.collectAsStateWithLifecycle()
+    var showCloudConsent by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val previewSound = remember { ShutterSoundEngine(context) }
     DisposableEffect(Unit) { onDispose { previewSound.release() } }
@@ -124,6 +135,88 @@ fun SettingsScreen(
             ToggleRow("Geotag photos", s.geotag) { v ->
                 if (v && !Permissions.LOCATION.any { Permissions.granted(context, it) }) locationLauncher.launch(Permissions.LOCATION)
                 else vm.update { it.copy(geotag = v) }
+            }
+        }
+
+        Section("Magic Eraser & Clean Shot") {
+            ToggleRow("Auto-detect distractions on open", s.eraserAutoDetect) { v ->
+                vm.update { it.copy(eraserAutoDetect = v) }
+            }
+            Text("Clean Shot default duration", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CleanShotDuration.entries.forEach { d ->
+                    GlassChip(d.label, s.cleanShotDuration == d, { vm.update { it.copy(cleanShotDuration = d) } }, overGpuGlass = false)
+                }
+            }
+            Text("Processing quality", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ProcessingQuality.entries.forEach { q ->
+                    GlassChip(q.label, s.processingQuality == q, { vm.update { it.copy(processingQuality = q) } }, overGpuGlass = false)
+                }
+            }
+            ToggleRow("Save original copy", s.eraserSaveOriginal) { v ->
+                vm.update { it.copy(eraserSaveOriginal = v) }
+            }
+            ToggleRow("Show AI-filled overlay", s.showAiFilledOverlay) { v ->
+                vm.update { it.copy(showAiFilledOverlay = v) }
+            }
+            ToggleRow("Lens dirt warning", s.lensDirtWarning) { v ->
+                vm.update { it.copy(lensDirtWarning = v) }
+            }
+            ToggleRow("Cloud enhancement (optional)", s.cloudEnhancementEnabled) { v ->
+                if (v && !s.cloudConsentAccepted) {
+                    showCloudConsent = true
+                } else {
+                    vm.update { it.copy(cloudEnhancementEnabled = v) }
+                }
+            }
+            Text(
+                "All Magic Eraser and Clean Shot processing runs on-device by default. Cloud enhancement is strictly opt-in.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Spacer(Modifier.height(4.dp))
+            val usedMb = vm.totalModelBytes() / (1024f * 1024f)
+            Text(
+                "On-device AI models (${"%.1f".format(usedMb)} MB stored)",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ModelCatalog.ALL.forEach { spec ->
+                val st = modelStates[spec.id] ?: ModelDownloadState.NotDownloaded
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(spec.displayName, style = MaterialTheme.typography.labelLarge, color = onSurface)
+                            val sizeLabel = when (st) {
+                                is ModelDownloadState.Ready -> "%.1f MB installed · %s".format(st.sizeBytes / 1_048_576f, spec.licence)
+                                is ModelDownloadState.Downloading -> "Downloading ${(st.progress * 100).toInt()}%…"
+                                is ModelDownloadState.Error -> st.message
+                                ModelDownloadState.NotDownloaded -> "~%.0f MB · %s · %s".format(spec.approxSizeBytes / 1_048_576f, spec.inputResolution, spec.licence)
+                            }
+                            Text(sizeLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        when (st) {
+                            is ModelDownloadState.Ready -> GlassChip("Delete", false, { vm.deleteModel(spec) }, overGpuGlass = false)
+                            is ModelDownloadState.Downloading -> GlassChip("${(st.progress * 100).toInt()}%", true, {}, overGpuGlass = false)
+                            else -> GlassChip("Download", true, { vm.downloadModel(spec) }, overGpuGlass = false)
+                        }
+                    }
+                    if (st is ModelDownloadState.Downloading) {
+                        LinearProgressIndicator(progress = { st.progress }, modifier = Modifier.fillMaxWidth())
+                    }
+                }
             }
         }
 
@@ -275,6 +368,29 @@ fun SettingsScreen(
         }
         Spacer(Modifier.height(8.dp))
         Text("Lumen Cam v${BuildConfig.VERSION_NAME} · GPL-free, MIT licensed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+
+    if (showCloudConsent) {
+        AlertDialog(
+            onDismissRequest = { showCloudConsent = false },
+            title = { Text("Enable optional Cloud Enhancement?") },
+            text = {
+                Text(
+                    "When enabled and configured, only the photo you explicitly tap 'Erase' on is sent over HTTPS to your chosen endpoint for high-resolution inpainting, then deleted immediately after processing. On-device processing stays the default when offline.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showCloudConsent = false
+                        vm.update { it.copy(cloudEnhancementEnabled = true, cloudConsentAccepted = true) }
+                    },
+                ) { Text("Accept & Enable") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCloudConsent = false }) { Text("Keep On-Device Only") }
+            },
+        )
     }
 }
 

@@ -19,6 +19,8 @@ data class FeatureFlags(
     val rawCapture: Boolean = true,
     val histogram: Boolean = true,
     val focusPeaking: Boolean = true,
+    val magicEraser: Boolean = true,
+    val cleanShot: Boolean = true,
     /** Vulkan renderer is a stub; kept off until implemented. */
     val vulkanRenderer: Boolean = false,
 )

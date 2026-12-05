@@ -53,6 +53,7 @@ class GetAvailableModesUseCase {
             when (mode) {
                 CaptureMode.PHOTO, CaptureMode.VIDEO -> true
                 CaptureMode.NIGHT -> flags.nightMode
+                CaptureMode.CLEAN_SHOT -> flags.cleanShot
                 CaptureMode.PORTRAIT -> flags.portraitMode
                 CaptureMode.PRO -> flags.proMode && caps != null &&
                     (caps.supportsManualExposure || caps.supportsManualFocus || caps.supportsExposureCompensation)

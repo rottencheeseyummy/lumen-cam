@@ -79,6 +79,15 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         val portraitStrength = floatPreferencesKey("portrait_strength")
         val lookAdjustments = stringPreferencesKey("look_adjustments")
         val toneCurve = stringPreferencesKey("tone_curve")
+        // Magic Eraser & Clean Shot
+        val eraserAutoDetect = booleanPreferencesKey("eraser_auto_detect")
+        val cleanShotDuration = stringPreferencesKey("clean_shot_duration")
+        val processingQuality = stringPreferencesKey("processing_quality")
+        val eraserSaveOriginal = booleanPreferencesKey("eraser_save_original")
+        val showAiFilledOverlay = booleanPreferencesKey("show_ai_filled_overlay")
+        val lensDirtWarning = booleanPreferencesKey("lens_dirt_warning")
+        val cloudEnhancementEnabled = booleanPreferencesKey("cloud_enhancement_enabled")
+        val cloudConsentAccepted = booleanPreferencesKey("cloud_consent_accepted")
     }
 
     override val settings: Flow<AppSettings> = context.dataStore.data
@@ -140,6 +149,14 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             portraitStrength = (p[Keys.portraitStrength] ?: d.portraitStrength).coerceIn(0f, 1f),
             lookAdjustments = p[Keys.lookAdjustments]?.let(SettingsJsonCodec::decodeAdjustments) ?: d.lookAdjustments,
             toneCurve = p[Keys.toneCurve]?.let(SettingsJsonCodec::decodeToneCurve) ?: d.toneCurve,
+            eraserAutoDetect = p[Keys.eraserAutoDetect] ?: d.eraserAutoDetect,
+            cleanShotDuration = p[Keys.cleanShotDuration]?.let(SettingsJsonCodec::decodeCleanShotDuration) ?: d.cleanShotDuration,
+            processingQuality = p[Keys.processingQuality]?.let(SettingsJsonCodec::decodeProcessingQuality) ?: d.processingQuality,
+            eraserSaveOriginal = p[Keys.eraserSaveOriginal] ?: d.eraserSaveOriginal,
+            showAiFilledOverlay = p[Keys.showAiFilledOverlay] ?: d.showAiFilledOverlay,
+            lensDirtWarning = p[Keys.lensDirtWarning] ?: d.lensDirtWarning,
+            cloudEnhancementEnabled = p[Keys.cloudEnhancementEnabled] ?: d.cloudEnhancementEnabled,
+            cloudConsentAccepted = p[Keys.cloudConsentAccepted] ?: d.cloudConsentAccepted,
         )
     }
 
@@ -189,6 +206,14 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         p[Keys.portraitStrength] = n.portraitStrength.coerceIn(0f, 1f)
         p[Keys.lookAdjustments] = SettingsJsonCodec.encodeAdjustments(n.lookAdjustments)
         p[Keys.toneCurve] = SettingsJsonCodec.encodeToneCurve(n.toneCurve)
+        p[Keys.eraserAutoDetect] = n.eraserAutoDetect
+        p[Keys.cleanShotDuration] = SettingsJsonCodec.encodeCleanShotDuration(n.cleanShotDuration)
+        p[Keys.processingQuality] = SettingsJsonCodec.encodeProcessingQuality(n.processingQuality)
+        p[Keys.eraserSaveOriginal] = n.eraserSaveOriginal
+        p[Keys.showAiFilledOverlay] = n.showAiFilledOverlay
+        p[Keys.lensDirtWarning] = n.lensDirtWarning
+        p[Keys.cloudEnhancementEnabled] = n.cloudEnhancementEnabled
+        p[Keys.cloudConsentAccepted] = n.cloudConsentAccepted
     }
 
     private fun readMirrorBackup(): AppSettings? {

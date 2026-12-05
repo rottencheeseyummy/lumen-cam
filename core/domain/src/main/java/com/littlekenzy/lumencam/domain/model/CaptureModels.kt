@@ -6,6 +6,7 @@ package com.littlekenzy.lumencam.domain.model
  */
 enum class CaptureMode(val label: String, val isVideo: Boolean) {
     NIGHT("Night", false),
+    CLEAN_SHOT("Clean", false),
     PORTRAIT("Portrait", false),
     PHOTO("Photo", false),
     VIDEO("Video", true),

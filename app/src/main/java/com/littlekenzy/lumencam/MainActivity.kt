@@ -1,5 +1,8 @@
 package com.littlekenzy.lumencam
 
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.widget.Toast
@@ -10,6 +13,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.littlekenzy.lumencam.designsystem.theme.LumenTheme
@@ -28,6 +32,8 @@ class MainActivity : ComponentActivity() {
 
     @Inject lateinit var keyBus: HardwareKeyBus
 
+    private val incomingEditUri = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // Edge-to-edge: content draws behind status/navigation bars and display cutouts;
         // every screen applies WindowInsets explicitly.
@@ -36,6 +42,8 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
+        incomingEditUri.value = extractIncomingImageUri(intent)
+
         setContent {
             val settingsVm: SettingsViewModel = hiltViewModel()
             val updateVm: UpdateViewModel = hiltViewModel()
@@ -66,6 +74,8 @@ class MainActivity : ComponentActivity() {
                 LumenNavHost(
                     checkingUpdate = manualStatus is ManualCheckResult.Checking,
                     onCheckUpdate = { updateVm.checkManually() },
+                    incomingEditUri = incomingEditUri.value,
+                    onIncomingEditConsumed = { incomingEditUri.value = null },
                 )
                 pendingUpdate?.let { info ->
                     UpdateDialog(
@@ -78,6 +88,29 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractIncomingImageUri(intent)?.let { incomingEditUri.value = it }
+    }
+
+    private fun extractIncomingImageUri(intent: Intent?): String? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                uri?.toString()
+            }
+            Intent.ACTION_EDIT -> intent.data?.toString()
+            else -> null
         }
     }
 

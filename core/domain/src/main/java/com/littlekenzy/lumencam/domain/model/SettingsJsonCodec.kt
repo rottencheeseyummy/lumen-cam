@@ -49,6 +49,14 @@ object SettingsJsonCodec {
             "portraitStrength" to fmt(s.portraitStrength),
             "lookAdjustments" to quote(encodeAdjustments(s.lookAdjustments)),
             "toneCurve" to quote(encodeToneCurve(s.toneCurve)),
+            "eraserAutoDetect" to s.eraserAutoDetect.toString(),
+            "cleanShotDuration" to quote(encodeCleanShotDuration(s.cleanShotDuration)),
+            "processingQuality" to quote(encodeProcessingQuality(s.processingQuality)),
+            "eraserSaveOriginal" to s.eraserSaveOriginal.toString(),
+            "showAiFilledOverlay" to s.showAiFilledOverlay.toString(),
+            "lensDirtWarning" to s.lensDirtWarning.toString(),
+            "cloudEnhancementEnabled" to s.cloudEnhancementEnabled.toString(),
+            "cloudConsentAccepted" to s.cloudConsentAccepted.toString(),
         )
         return pairs.entries.joinToString(prefix = "{", postfix = "}") { (k, v) -> "\"$k\":$v" }
     }
@@ -91,6 +99,14 @@ object SettingsJsonCodec {
             portraitStrength = map["portraitStrength"]?.toFloatOrNull()?.coerceIn(0f, 1f) ?: d.portraitStrength,
             lookAdjustments = map["lookAdjustments"]?.let(::decodeAdjustments) ?: d.lookAdjustments,
             toneCurve = map["toneCurve"]?.let(::decodeToneCurve) ?: d.toneCurve,
+            eraserAutoDetect = map["eraserAutoDetect"]?.toBooleanStrictOrNull() ?: d.eraserAutoDetect,
+            cleanShotDuration = map["cleanShotDuration"]?.let(::decodeCleanShotDuration) ?: d.cleanShotDuration,
+            processingQuality = map["processingQuality"]?.let(::decodeProcessingQuality) ?: d.processingQuality,
+            eraserSaveOriginal = map["eraserSaveOriginal"]?.toBooleanStrictOrNull() ?: d.eraserSaveOriginal,
+            showAiFilledOverlay = map["showAiFilledOverlay"]?.toBooleanStrictOrNull() ?: d.showAiFilledOverlay,
+            lensDirtWarning = map["lensDirtWarning"]?.toBooleanStrictOrNull() ?: d.lensDirtWarning,
+            cloudEnhancementEnabled = map["cloudEnhancementEnabled"]?.toBooleanStrictOrNull() ?: d.cloudEnhancementEnabled,
+            cloudConsentAccepted = map["cloudConsentAccepted"]?.toBooleanStrictOrNull() ?: d.cloudConsentAccepted,
         )
     }
 
@@ -174,6 +190,7 @@ object SettingsJsonCodec {
 
     fun encodeCaptureMode(v: CaptureMode): String = when (v) {
         CaptureMode.NIGHT -> "NIGHT"
+        CaptureMode.CLEAN_SHOT -> "CLEAN_SHOT"
         CaptureMode.PORTRAIT -> "PORTRAIT"
         CaptureMode.PHOTO -> "PHOTO"
         CaptureMode.VIDEO -> "VIDEO"
@@ -183,12 +200,45 @@ object SettingsJsonCodec {
     }
     fun decodeCaptureMode(s: String): CaptureMode? = when (s.uppercase(Locale.US)) {
         "NIGHT" -> CaptureMode.NIGHT
+        "CLEAN_SHOT" -> CaptureMode.CLEAN_SHOT
         "PORTRAIT" -> CaptureMode.PORTRAIT
         "PHOTO" -> CaptureMode.PHOTO
         "VIDEO" -> CaptureMode.VIDEO
         "SLOW_MOTION" -> CaptureMode.SLOW_MOTION
         "TIME_LAPSE" -> CaptureMode.TIME_LAPSE
         "PRO" -> CaptureMode.PRO
+        else -> null
+    }
+
+    fun encodeCleanShotDuration(v: CleanShotDuration): String = when (v) {
+        CleanShotDuration.SMART -> "SMART"
+        CleanShotDuration.SEC_3 -> "SEC_3"
+        CleanShotDuration.SEC_5 -> "SEC_5"
+        CleanShotDuration.SEC_8 -> "SEC_8"
+        CleanShotDuration.SEC_15 -> "SEC_15"
+        CleanShotDuration.SEC_30 -> "SEC_30"
+    }
+    fun decodeCleanShotDuration(s: String): CleanShotDuration? = when (s.uppercase(Locale.US)) {
+        "SMART" -> CleanShotDuration.SMART
+        "SEC_3" -> CleanShotDuration.SEC_3
+        "SEC_5" -> CleanShotDuration.SEC_5
+        "SEC_8" -> CleanShotDuration.SEC_8
+        "SEC_15" -> CleanShotDuration.SEC_15
+        "SEC_30" -> CleanShotDuration.SEC_30
+        else -> null
+    }
+
+    fun encodeProcessingQuality(v: ProcessingQuality): String = when (v) {
+        ProcessingQuality.AUTO -> "AUTO"
+        ProcessingQuality.FAST -> "FAST"
+        ProcessingQuality.BALANCED -> "BALANCED"
+        ProcessingQuality.BEST -> "BEST"
+    }
+    fun decodeProcessingQuality(s: String): ProcessingQuality? = when (s.uppercase(Locale.US)) {
+        "AUTO" -> ProcessingQuality.AUTO
+        "FAST" -> ProcessingQuality.FAST
+        "BALANCED" -> ProcessingQuality.BALANCED
+        "BEST" -> ProcessingQuality.BEST
         else -> null
     }
 

@@ -121,6 +121,7 @@ import com.littlekenzy.lumencam.domain.model.CameraBackend
 import com.littlekenzy.lumencam.domain.model.CaptureMode
 import com.littlekenzy.lumencam.domain.model.FlashMode
 import com.littlekenzy.lumencam.domain.model.TimerMode
+import com.littlekenzy.lumencam.feature.cleanshot.ui.CleanShotCaptureOverlay
 import com.littlekenzy.lumencam.rendering.GlassRegion
 import com.littlekenzy.lumencam.rendering.GlassTint
 import com.littlekenzy.lumencam.rendering.PreviewRect
@@ -134,17 +135,25 @@ import kotlin.math.abs
 fun CameraRoute(
     onOpenGallery: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenMagicEraser: (String) -> Unit = {},
+    onOpenCleanShotReview: () -> Unit = {},
     viewModel: CameraViewModel = hiltViewModel(),
 ) {
     CameraPermissionGate {
         CameraGlassTheme {
-            CameraScreen(viewModel, onOpenGallery, onOpenSettings)
+            CameraScreen(viewModel, onOpenGallery, onOpenSettings, onOpenMagicEraser, onOpenCleanShotReview)
         }
     }
 }
 
 @Composable
-private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenSettings: () -> Unit) {
+private fun CameraScreen(
+    vm: CameraViewModel,
+    onOpenGallery: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenMagicEraser: (String) -> Unit,
+    onOpenCleanShotReview: () -> Unit,
+) {
     val state by vm.state.collectAsStateWithLifecycle()
     val stats by vm.renderStats.collectAsStateWithLifecycle()
     val histogram by vm.histogram.collectAsStateWithLifecycle()
@@ -206,6 +215,7 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
                 CameraEvent.RecordStartFeedback -> if (s.shutterSound) sound.playRecordStart(s.shutterSoundStyle, s.shutterVolume)
                 CameraEvent.RecordStopFeedback -> if (s.shutterSound) sound.playRecordStop(s.shutterSoundStyle, s.shutterVolume)
                 CameraEvent.RequestMicPermission -> if (!Permissions.granted(context, Permissions.MIC)) micLauncher.launch(Permissions.MIC)
+                CameraEvent.OpenCleanShotReview -> onOpenCleanShotReview()
                 is CameraEvent.LightHaptic -> if (s.haptics) view.performHapticFeedback(
                     if (e.strong) HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.CLOCK_TICK,
                 )
@@ -287,6 +297,11 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
                         modifier = Modifier.align(Alignment.Center),
                     )
                 }
+                CleanShotCaptureOverlay(
+                    progress = state.cleanShotProgress,
+                    onStopEarly = vm::onStopCleanShotEarly,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
 
             if (state.settings.showPerformanceHud) {
@@ -335,6 +350,35 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
                     .align(Alignment.TopCenter)
                     .padding(top = topInset + if (state.aeAfLocked || state.liveCapturing) 114.dp else 70.dp),
             )
+
+            state.lensDirtBanner?.let { dirtMsg ->
+                GlassChip(
+                    text = dirtMsg,
+                    selected = false,
+                    onClick = vm::dismissLensDirtBanner,
+                    overGpuGlass = false,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = topInset + 116.dp, start = 16.dp, end = 16.dp),
+                )
+            }
+
+            state.quickEraseUri?.let { recentUri ->
+                if (!state.isRecording && !state.cleanShotProgress.active) {
+                    GlassChip(
+                        text = "✨ Erase",
+                        selected = true,
+                        onClick = {
+                            vm.dismissQuickErase()
+                            onOpenMagicEraser(recentUri)
+                        },
+                        overGpuGlass = false,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 24.dp, bottom = bottomInset + 104.dp),
+                    )
+                }
+            }
 
             val bottomModifier = Modifier
                 .align(if (landscape) Alignment.CenterEnd else Alignment.BottomCenter)
@@ -461,6 +505,7 @@ private fun Modifier.viewfinderGestures(
 private fun ModeHint(state: CameraUiState, modifier: Modifier = Modifier) {
     val text = when (state.mode) {
         CaptureMode.NIGHT -> if (state.activeExtension == "NIGHT") "Night · device processing" else "Night · hold steady"
+        CaptureMode.CLEAN_SHOT -> "Hold steady. Moving people will be removed."
         CaptureMode.PORTRAIT -> when {
             state.activeExtension == "BOKEH" -> "Portrait · device bokeh"
             state.quality.portraitBlur -> "Portrait · tap your subject"

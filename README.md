@@ -64,6 +64,7 @@ Legend: ✅ implemented & compiled · 🧪 verified on emulator (API 37) · ⚠�
 | Mode | Implementation |
 |---|---|
 | Photo | CameraX `ImageCapture`, zero-shutter-lag mode, burst on long-press (20 frames), 3 s / 10 s timer, flash auto/on/torch, HDR extension toggle | ✅ 🧪 |
+| Clean Shot | Multi-frame aligned burst that removes moving people, detects tripod/handheld stability, live cleanliness heatmap, ghost repair, AI gap fill & Review screen (Compare, Keep Subject, Fix Area, Save/Save All) | ✅ ⚠️ |
 | Night | OEM Night extension when present, else low-fps AE range (longer exposure) + GPU shadow-lift curve on save | ✅ |
 | Portrait | OEM Bokeh extension when present, else **synthetic GPU bokeh** with tap-to-place elliptical focus mask + bokeh highlight boost | ✅ 🧪 |
 | Pro | ISO (log slider), shutter stops, focus distance, Kelvin WB, EV; peaking, zebra, live histogram; RAW+JPEG through Camera2 + `DngCreator` | ✅ ⚠️ |
@@ -90,14 +91,19 @@ Legend: ✅ implemented & compiled · 🧪 verified on emulator (API 37) · ⚠�
 * Gyro EIS: integrate gyroscope → low-pass intended path (τ = 0.35 s) → correction mapped to a texture-space transform on a 1.12× crop, aligned to the frame timestamp via a ring buffer. ✅ ⚠️
 * Never double-stabilises: Lumen EIS disables HAL EIS; "Device EIS/OIS" mode uses the HAL instead. ✅
 
-### 7 · Gallery & output
+### 7 · Magic Eraser & Clean Shot (`:feature:eraser`, `:feature:cleanshot`)
+* **Magic Eraser**: on-device LiteRT (GPU → NNAPI → XNNPACK CPU) + native C++17 JNI PatchMatch fallback, overlapping cosine-feathered tiling (512/1024 px), ML Kit object/person auto-detection with main-subject protection, MobileSAM/region tap-to-select, brush/eraser + edge snapping, power-line/wire removal, glass reflection reduction, live & post-capture lens haze/smudge fix, background expansion (outpainting with up to 3 variations) + straighten Smart Fill, Move Subject with rule-of-thirds snap & contact shadow, 35-step persistent undo/redo, 8× zoom/pan, hold-to-compare & split slider, Try again variations, non-destructive XMP provenance export & optional consent-gated Cloud interface. ✅ (see [docs/magic-eraser.md](docs/magic-eraser.md) and [MODELS.md](MODELS.md))
+* **4 Entry Points**: Gallery Viewer *Erase* button, post-capture quick *✨ Erase* chip, Clean Shot Review *Fix Area*, and Android Share Sheet (*Edit in LumenCam*). ✅
+* **Clean Shot Mode**: multi-frame burst in mode carousel, AE/AWB/AF lock on frame 1, gyro tripod/shake detector, Smart Duration + live 16×16 cleanliness heatmap, native C++ RANSAC homography alignment + patch-coherent temporal fusion + ghost repair + Magic Eraser gap fill, Review Screen with Compare / Keep Subject / Fix Area / Save / Save All. ✅ (see [docs/clean-shot.md](docs/clean-shot.md))
+
+### 8 · Gallery & output
 * MediaStore (scoped storage) in **DCIM/Lumen Cam**; legacy path for API 24–28. ✅ 🧪
 * EXIF copied + Software/Make/Model, optional GPS geotag (no Play Services). ✅
 * Built-in gallery grid with LIVE / RAW / duration badges, long-press Live motion, multi-select share/delete (Android 11+ delete confirmation). ✅ 🧪
 * Viewer: pager, pinch-zoom, video player (Media3), details, share sheet. ✅ 🧪
 * Editor: crop (free / 1:1 / 4:3 / 3:4 / 16:9) + rotate, filter + intensity, adjustments, tone curve, export quality presets, full-res GPU export. ✅ 🧪
 
-### 8 · Quality & performance
+### 9 · Quality & performance
 * Performance HUD with **measured** GL fps, CPU submit time, camera/scene size, UI (Choreographer) fps. ✅ 🧪
 * Lifecycle: camera opened only while the screen is STARTED, released on stop, recording finalised on stop; GPU pipeline survives config changes. ✅ 🧪
 * Errors become user-readable banners; unsupported features are hidden, never crash. ✅

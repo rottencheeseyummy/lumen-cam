@@ -24,6 +24,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Info
@@ -71,6 +72,7 @@ fun MediaViewerScreen(
     mediaId: Long,
     onBack: () -> Unit,
     onEdit: (MediaItem) -> Unit,
+    onErase: (MediaItem) -> Unit = {},
     vm: GalleryViewModel = hiltViewModel(),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -142,6 +144,7 @@ fun MediaViewerScreen(
                 ) {
                     GlassIconButton(Icons.Rounded.Share, "Share", { shareMedia(context, listOf(current)) }, overGpuGlass = false)
                     if (current.type == MediaType.PHOTO && !current.mimeType.contains("dng")) {
+                        GlassIconButton(Icons.Rounded.AutoFixHigh, "Erase", { onErase(current) }, overGpuGlass = false)
                         GlassIconButton(Icons.Rounded.Edit, "Edit", { onEdit(current) }, overGpuGlass = false)
                     }
                     GlassIconButton(Icons.Rounded.Info, "Details", { showInfo = true }, overGpuGlass = false)

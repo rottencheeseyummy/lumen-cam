@@ -17,6 +17,7 @@ import com.littlekenzy.lumencam.domain.model.ManualSettings
 import com.littlekenzy.lumencam.domain.model.MediaItem
 import com.littlekenzy.lumencam.domain.model.QualityProfile
 import com.littlekenzy.lumencam.domain.model.TimerMode
+import com.littlekenzy.lumencam.feature.cleanshot.domain.CleanShotCaptureProgress
 
 enum class CameraPanel { NONE, FILTERS, ADJUST, CURVES, PRO, QUICK }
 
@@ -56,6 +57,12 @@ data class CameraUiState(
     val eisActive: Boolean = false,
     /** Rotation for icons so they stay upright while the UI is portrait-locked. */
     val iconRotation: Float = 0f,
+    /** Live Clean Shot Mode burst progress & cleanliness heatmap overlay. */
+    val cleanShotProgress: CleanShotCaptureProgress = CleanShotCaptureProgress(),
+    /** Brief post-capture preview URI offering a one-tap "Erase" jump into Magic Eraser. */
+    val quickEraseUri: String? = null,
+    /** One-per-session lens smudge/haze warning banner when persistent haze is detected. */
+    val lensDirtBanner: String? = null,
 ) {
     val aspect: AspectRatioMode get() = settings.aspectRatio
     val activeExtension: String? get() = (session as? CameraSessionState.Ready)?.activeExtension

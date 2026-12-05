@@ -84,4 +84,16 @@ data class AppSettings(
     val mirrorFrontPhotos: Boolean = true,
     /** Liquid Glass reflectivity & optical thickness (0.15..0.85, default 0.45 from ektogamat/apple-liquid-glass). */
     val glassReflectivity: Float = 0.45f,
+    // Persisted viewfinder & camera controls so updates/restarts never wipe user setup.
+    val lastCaptureMode: CaptureMode = CaptureMode.PHOTO,
+    val flashMode: FlashMode = FlashMode.OFF,
+    val timerMode: TimerMode = TimerMode.OFF,
+    val hdrEnabled: Boolean = false,
+    val focusPeaking: Boolean = false,
+    val zebraStripes: Boolean = false,
+    val histogramEnabled: Boolean = false,
+    val filterIntensity: Float = 1f,
+    val portraitStrength: Float = 0.8f,
+    val lookAdjustments: LookAdjustments = LookAdjustments(),
+    val toneCurve: ToneCurve = ToneCurve.IDENTITY,
 )

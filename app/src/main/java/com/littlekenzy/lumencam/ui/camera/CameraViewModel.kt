@@ -126,8 +126,9 @@ class CameraViewModel @Inject constructor(
     private var burstJob: Job? = null
     private var timerJob: Job? = null
     private var messageJob: Job? = null
+    private var lookPersistJob: Job? = null
     private var recordingStartMs = 0L
-    private var filterRestored = false
+    private var cameraPrefsRestored = false
 
     init {
         viewModelScope.launch {
@@ -142,6 +143,11 @@ class CameraViewModel @Inject constructor(
             val settings = settingsRepo.settings.first()
             val lens = profile.defaultLens
             val caps = profile.capabilitiesFor(lens)
+            val modes = availableModes(flags, caps)
+            val restoredMode = if (settings.lastCaptureMode in modes) settings.lastCaptureMode else CaptureMode.PHOTO
+            // Never cold-start with the flashlight torch blazing unexpectedly; preserve OFF/AUTO/ON.
+            val restoredFlash = if (settings.flashMode == FlashMode.TORCH) FlashMode.OFF else settings.flashMode
+            cameraPrefsRestored = true
             _state.update {
                 it.copy(
                     loading = false,
@@ -151,7 +157,21 @@ class CameraViewModel @Inject constructor(
                     caps = caps,
                     zoom = lens?.zoomRatio ?: 1f,
                     quality = resolveQuality(profile, settings, flags),
-                    modes = availableModes(flags, caps),
+                    modes = modes,
+                    mode = restoredMode,
+                    flash = if (restoredMode.isVideo) FlashMode.OFF else restoredFlash,
+                    timer = if (restoredMode.isVideo) TimerMode.OFF else settings.timerMode,
+                    hdr = settings.hdrEnabled,
+                    peaking = settings.focusPeaking,
+                    zebra = settings.zebraStripes,
+                    histogram = settings.histogramEnabled,
+                    look = it.look.copy(
+                        filter = FilterPreset.byId(settings.lastFilterId),
+                        filterIntensity = settings.filterIntensity,
+                        adjustments = settings.lookAdjustments,
+                        curve = settings.toneCurve,
+                        portrait = it.look.portrait.copy(strength = settings.portraitStrength),
+                    ),
                 )
             }
             requestBind()
@@ -161,9 +181,14 @@ class CameraViewModel @Inject constructor(
             settingsRepo.settings.collect { s ->
                 val before = _state.value
                 _state.update { st ->
-                    val restoredLook = if (!filterRestored) {
-                        filterRestored = true
-                        st.look.copy(filter = FilterPreset.byId(s.lastFilterId))
+                    val restoredLook = if (!cameraPrefsRestored) {
+                        st.look.copy(
+                            filter = FilterPreset.byId(s.lastFilterId),
+                            filterIntensity = s.filterIntensity,
+                            adjustments = s.lookAdjustments,
+                            curve = s.toneCurve,
+                            portrait = st.look.portrait.copy(strength = s.portraitStrength),
+                        )
                     } else st.look
                     st.copy(
                         settings = s,
@@ -215,6 +240,7 @@ class CameraViewModel @Inject constructor(
         keyBus.isListening = false
         burstJob?.cancel()
         timerJob?.cancel()
+        if (lookPersistJob?.isActive == true) persistLookDebounced(delayMs = 0L)
         _state.update { it.copy(countdown = null, burstCount = 0) }
         viewModelScope.launch {
             sessionMutex.withLock {
@@ -350,6 +376,7 @@ class CameraViewModel @Inject constructor(
             )
         }
         if (mode != CaptureMode.PRO) controller?.setManualSettings(_state.value.manual)
+        viewModelScope.launch { settingsRepo.update { it.copy(lastCaptureMode = mode) } }
         _events.tryEmit(CameraEvent.LightHaptic())
         requestBind()
     }
@@ -432,16 +459,17 @@ class CameraViewModel @Inject constructor(
         }
         _state.update { it.copy(flash = next) }
         controller?.setFlashMode(next)
+        viewModelScope.launch { settingsRepo.update { it.copy(flashMode = next) } }
     }
 
     fun onCycleTimer() {
-        _state.update {
-            it.copy(timer = when (it.timer) {
-                TimerMode.OFF -> TimerMode.THREE
-                TimerMode.THREE -> TimerMode.TEN
-                TimerMode.TEN -> TimerMode.OFF
-            })
+        val next = when (_state.value.timer) {
+            TimerMode.OFF -> TimerMode.THREE
+            TimerMode.THREE -> TimerMode.TEN
+            TimerMode.TEN -> TimerMode.OFF
         }
+        _state.update { it.copy(timer = next) }
+        viewModelScope.launch { settingsRepo.update { it.copy(timerMode = next) } }
     }
 
     fun onCycleAspect() {
@@ -455,7 +483,9 @@ class CameraViewModel @Inject constructor(
     }
 
     fun onToggleHdr() {
-        _state.update { it.copy(hdr = !it.hdr) }
+        val next = !_state.value.hdr
+        _state.update { it.copy(hdr = next) }
+        viewModelScope.launch { settingsRepo.update { it.copy(hdrEnabled = next) } }
         requestBind()
     }
 
@@ -479,11 +509,47 @@ class CameraViewModel @Inject constructor(
         _events.tryEmit(CameraEvent.LightHaptic())
     }
 
-    fun onFilterIntensity(v: Float) = _state.update { it.copy(look = it.look.copy(filterIntensity = v)) }
-    fun onAdjustments(a: LookAdjustments) = _state.update { it.copy(look = it.look.copy(adjustments = a)) }
-    fun onCurve(c: ToneCurve) = _state.update { it.copy(look = it.look.copy(curve = c)) }
-    fun onPortraitStrength(v: Float) = _state.update { it.copy(look = it.look.copy(portrait = it.look.portrait.copy(strength = v))) }
-    fun onResetLook() = _state.update { it.copy(look = it.look.copy(adjustments = LookAdjustments(), curve = ToneCurve.IDENTITY, filterIntensity = 1f)) }
+    fun onFilterIntensity(v: Float) {
+        _state.update { it.copy(look = it.look.copy(filterIntensity = v)) }
+        persistLookDebounced()
+    }
+
+    fun onAdjustments(a: LookAdjustments) {
+        _state.update { it.copy(look = it.look.copy(adjustments = a)) }
+        persistLookDebounced()
+    }
+
+    fun onCurve(c: ToneCurve) {
+        _state.update { it.copy(look = it.look.copy(curve = c)) }
+        persistLookDebounced()
+    }
+
+    fun onPortraitStrength(v: Float) {
+        _state.update { it.copy(look = it.look.copy(portrait = it.look.portrait.copy(strength = v))) }
+        persistLookDebounced()
+    }
+
+    fun onResetLook() {
+        _state.update { it.copy(look = it.look.copy(adjustments = LookAdjustments(), curve = ToneCurve.IDENTITY, filterIntensity = 1f)) }
+        persistLookDebounced(delayMs = 0L)
+    }
+
+    private fun persistLookDebounced(delayMs: Long = 220L) {
+        lookPersistJob?.cancel()
+        lookPersistJob = viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            val l = _state.value.look
+            settingsRepo.update {
+                it.copy(
+                    lastFilterId = l.filter.id,
+                    filterIntensity = l.filterIntensity,
+                    portraitStrength = l.portrait.strength,
+                    lookAdjustments = l.adjustments,
+                    toneCurve = l.curve,
+                )
+            }
+        }
+    }
 
     fun onManualSettings(m: ManualSettings) {
         _state.update { it.copy(manual = m) }
@@ -497,6 +563,16 @@ class CameraViewModel @Inject constructor(
                 zebra = zebra ?: it.zebra,
                 histogram = histogram ?: it.histogram,
             )
+        }
+        val st = _state.value
+        viewModelScope.launch {
+            settingsRepo.update {
+                it.copy(
+                    focusPeaking = st.peaking,
+                    zebraStripes = st.zebra,
+                    histogramEnabled = st.histogram,
+                )
+            }
         }
     }
 

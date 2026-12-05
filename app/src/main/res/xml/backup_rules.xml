@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="file" path="datastore/lumen_settings.preferences_pb" />
+    <include domain="file" path="lumen_settings_backup.json" />
+    <include domain="sharedpref" path="lumen_settings_mirror.xml" />
+</full-backup-content>

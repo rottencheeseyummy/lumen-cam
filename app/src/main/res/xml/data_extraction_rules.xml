@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="file" path="datastore/lumen_settings.preferences_pb" />
+        <include domain="file" path="lumen_settings_backup.json" />
+        <include domain="sharedpref" path="lumen_settings_mirror.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="file" path="datastore/lumen_settings.preferences_pb" />
+        <include domain="file" path="lumen_settings_backup.json" />
+        <include domain="sharedpref" path="lumen_settings_mirror.xml" />
+    </device-transfer>
+</data-extraction-rules>

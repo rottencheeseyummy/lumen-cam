@@ -1,7 +1,9 @@
 package com.littlekenzy.lumencam.data.settings
 
 import android.content.Context
+import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -11,22 +13,35 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.littlekenzy.lumencam.domain.model.AppSettings
-import com.littlekenzy.lumencam.domain.model.AspectRatioMode
-import com.littlekenzy.lumencam.domain.model.DeviceTier
-import com.littlekenzy.lumencam.domain.model.ShutterSoundStyle
-import com.littlekenzy.lumencam.domain.model.StabilizationMode
-import com.littlekenzy.lumencam.domain.model.ThemeMode
-import com.littlekenzy.lumencam.domain.model.VideoResolution
+import com.littlekenzy.lumencam.domain.model.SettingsJsonCodec
 import com.littlekenzy.lumencam.domain.repository.SettingsRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import java.io.File
+
+private const val TAG = "LumenSettingsRepo"
+private const val MIRROR_PREFS = "lumen_settings_mirror"
+private const val MIRROR_KEY_JSON = "settings_json"
+private const val BACKUP_FILE = "lumen_settings_backup.json"
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "lumen_settings")
 
-/** DataStore-backed settings. Unknown/corrupt values fall back to defaults instead of crashing. */
+/**
+ * Update-proof settings storage backed by Jetpack DataStore + dual atomic JSON mirrors
+ * (`filesDir/lumen_settings_backup.json` and `SharedPreferences`).
+ *
+ * Guarantees user preferences survive every app update:
+ * - Uses R8-proof explicit tokens via [SettingsJsonCodec] (immune to enum obfuscation).
+ * - Mirrors every write atomically to JSON file + SharedPreferences.
+ * - If DataStore is ever empty or unreadable after an update/crash, automatically recovers
+ *   from the mirror backup instead of resetting to factory defaults.
+ */
 class DataStoreSettingsRepository(private val context: Context) : SettingsRepository {
+
+    private val mirrorPrefs by lazy { context.getSharedPreferences(MIRROR_PREFS, Context.MODE_PRIVATE) }
+    private val backupFile by lazy { File(context.filesDir, BACKUP_FILE) }
 
     private object Keys {
         val tier = stringPreferencesKey("tier_override")
@@ -51,71 +66,148 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         val volumeKey = booleanPreferencesKey("volume_key")
         val mirror = booleanPreferencesKey("mirror_front")
         val glassReflectivity = floatPreferencesKey("glass_reflectivity")
+        // Persisted viewfinder & camera controls
+        val captureMode = stringPreferencesKey("last_capture_mode")
+        val flashMode = stringPreferencesKey("flash_mode")
+        val timerMode = stringPreferencesKey("timer_mode")
+        val hdrEnabled = booleanPreferencesKey("hdr_enabled")
+        val focusPeaking = booleanPreferencesKey("focus_peaking")
+        val zebraStripes = booleanPreferencesKey("zebra_stripes")
+        val histogramEnabled = booleanPreferencesKey("histogram_enabled")
+        val filterIntensity = floatPreferencesKey("filter_intensity")
+        val portraitStrength = floatPreferencesKey("portrait_strength")
+        val lookAdjustments = stringPreferencesKey("look_adjustments")
+        val toneCurve = stringPreferencesKey("tone_curve")
     }
 
     override val settings: Flow<AppSettings> = context.dataStore.data
-        .catch { emit(emptyPreferences()) }
-        .map { read(it) }
+        .catch { err ->
+            Log.w(TAG, "DataStore read failed, falling back to mirror backup", err)
+            emit(emptyPreferences())
+        }
+        .map { p ->
+            if (p.asMap().isEmpty()) {
+                readMirrorBackup() ?: AppSettings()
+            } else {
+                val parsed = read(p)
+                // Keep mirror in sync on first read after upgrading from older builds.
+                if (!backupFile.exists()) writeMirrorBackup(parsed)
+                parsed
+            }
+        }
         .distinctUntilChanged()
 
     private fun read(p: Preferences): AppSettings {
-        val d = AppSettings()
+        val d = readMirrorBackup() ?: AppSettings()
         return AppSettings(
-            tierOverride = p[Keys.tier]?.let { enumOrNull<DeviceTier>(it) },
+            tierOverride = p[Keys.tier]?.let(SettingsJsonCodec::decodeTier) ?: d.tierOverride,
             saveRawWithJpeg = p[Keys.raw] ?: d.saveRawWithJpeg,
             geotag = p[Keys.geotag] ?: d.geotag,
             showGrid = p[Keys.grid] ?: d.showGrid,
             showLevel = p[Keys.level] ?: d.showLevel,
-            stabilization = p[Keys.stabilization]?.let { enumOrNull<StabilizationMode>(it) } ?: d.stabilization,
+            stabilization = p[Keys.stabilization]?.let(SettingsJsonCodec::decodeStabilization) ?: d.stabilization,
             livePhoto = p[Keys.live] ?: d.livePhoto,
-            videoResolution = p[Keys.videoRes]?.let { enumOrNull<VideoResolution>(it) } ?: d.videoResolution,
+            videoResolution = p[Keys.videoRes]?.let(SettingsJsonCodec::decodeResolution) ?: d.videoResolution,
             videoFps = p[Keys.videoFps] ?: d.videoFps,
             shutterSound = p[Keys.shutterSound] ?: d.shutterSound,
-            shutterSoundStyle = p[Keys.shutterSoundStyle]?.let { enumOrNull<ShutterSoundStyle>(it) } ?: d.shutterSoundStyle,
+            shutterSoundStyle = p[Keys.shutterSoundStyle]?.let(SettingsJsonCodec::decodeShutterStyle) ?: d.shutterSoundStyle,
             shutterVolume = (p[Keys.shutterVolume] ?: d.shutterVolume).coerceIn(0.10f, 1.0f),
             haptics = p[Keys.haptics] ?: d.haptics,
-            themeMode = p[Keys.theme]?.let { enumOrNull<ThemeMode>(it) } ?: d.themeMode,
+            themeMode = p[Keys.theme]?.let(SettingsJsonCodec::decodeTheme) ?: d.themeMode,
             showPerformanceHud = p[Keys.hud] ?: d.showPerformanceHud,
             preferCamera2 = p[Keys.camera2] ?: d.preferCamera2,
             jpegQuality = p[Keys.jpegQuality] ?: d.jpegQuality,
-            aspectRatio = p[Keys.aspect]?.let { enumOrNull<AspectRatioMode>(it) } ?: d.aspectRatio,
+            aspectRatio = p[Keys.aspect]?.let(SettingsJsonCodec::decodeAspect) ?: d.aspectRatio,
             lastFilterId = p[Keys.filter] ?: d.lastFilterId,
             volumeKeyShutter = p[Keys.volumeKey] ?: d.volumeKeyShutter,
             mirrorFrontPhotos = p[Keys.mirror] ?: d.mirrorFrontPhotos,
             glassReflectivity = (p[Keys.glassReflectivity] ?: d.glassReflectivity).coerceIn(0.15f, 0.85f),
+            lastCaptureMode = p[Keys.captureMode]?.let(SettingsJsonCodec::decodeCaptureMode) ?: d.lastCaptureMode,
+            flashMode = p[Keys.flashMode]?.let(SettingsJsonCodec::decodeFlash) ?: d.flashMode,
+            timerMode = p[Keys.timerMode]?.let(SettingsJsonCodec::decodeTimer) ?: d.timerMode,
+            hdrEnabled = p[Keys.hdrEnabled] ?: d.hdrEnabled,
+            focusPeaking = p[Keys.focusPeaking] ?: d.focusPeaking,
+            zebraStripes = p[Keys.zebraStripes] ?: d.zebraStripes,
+            histogramEnabled = p[Keys.histogramEnabled] ?: d.histogramEnabled,
+            filterIntensity = (p[Keys.filterIntensity] ?: d.filterIntensity).coerceIn(0f, 1f),
+            portraitStrength = (p[Keys.portraitStrength] ?: d.portraitStrength).coerceIn(0f, 1f),
+            lookAdjustments = p[Keys.lookAdjustments]?.let(SettingsJsonCodec::decodeAdjustments) ?: d.lookAdjustments,
+            toneCurve = p[Keys.toneCurve]?.let(SettingsJsonCodec::decodeToneCurve) ?: d.toneCurve,
         )
     }
 
     override suspend fun update(transform: (AppSettings) -> AppSettings) {
+        var saved: AppSettings? = null
         context.dataStore.edit { p ->
-            val current = read(p)
+            val current = if (p.asMap().isEmpty()) readMirrorBackup() ?: AppSettings() else read(p)
             val n = transform(current)
-            val tier = n.tierOverride
-            if (tier == null) p.remove(Keys.tier) else p[Keys.tier] = tier.name
-            p[Keys.raw] = n.saveRawWithJpeg
-            p[Keys.geotag] = n.geotag
-            p[Keys.grid] = n.showGrid
-            p[Keys.level] = n.showLevel
-            p[Keys.stabilization] = n.stabilization.name
-            p[Keys.live] = n.livePhoto
-            p[Keys.videoRes] = n.videoResolution.name
-            p[Keys.videoFps] = n.videoFps
-            p[Keys.shutterSound] = n.shutterSound
-            p[Keys.shutterSoundStyle] = n.shutterSoundStyle.name
-            p[Keys.shutterVolume] = n.shutterVolume.coerceIn(0.10f, 1.0f)
-            p[Keys.haptics] = n.haptics
-            p[Keys.theme] = n.themeMode.name
-            p[Keys.hud] = n.showPerformanceHud
-            p[Keys.camera2] = n.preferCamera2
-            p[Keys.jpegQuality] = n.jpegQuality
-            p[Keys.aspect] = n.aspectRatio.name
-            p[Keys.filter] = n.lastFilterId
-            p[Keys.volumeKey] = n.volumeKeyShutter
-            p[Keys.mirror] = n.mirrorFrontPhotos
-            p[Keys.glassReflectivity] = n.glassReflectivity
+            writeToPrefs(p, n)
+            saved = n
         }
+        saved?.let(::writeMirrorBackup)
     }
 
-    private inline fun <reified T : Enum<T>> enumOrNull(name: String): T? =
-        runCatching { enumValueOf<T>(name) }.getOrNull()
+    private fun writeToPrefs(p: MutablePreferences, n: AppSettings) {
+        val tier = n.tierOverride
+        if (tier == null) p.remove(Keys.tier) else p[Keys.tier] = SettingsJsonCodec.encodeTier(tier)
+        p[Keys.raw] = n.saveRawWithJpeg
+        p[Keys.geotag] = n.geotag
+        p[Keys.grid] = n.showGrid
+        p[Keys.level] = n.showLevel
+        p[Keys.stabilization] = SettingsJsonCodec.encodeStabilization(n.stabilization)
+        p[Keys.live] = n.livePhoto
+        p[Keys.videoRes] = SettingsJsonCodec.encodeResolution(n.videoResolution)
+        p[Keys.videoFps] = n.videoFps
+        p[Keys.shutterSound] = n.shutterSound
+        p[Keys.shutterSoundStyle] = SettingsJsonCodec.encodeShutterStyle(n.shutterSoundStyle)
+        p[Keys.shutterVolume] = n.shutterVolume.coerceIn(0.10f, 1.0f)
+        p[Keys.haptics] = n.haptics
+        p[Keys.theme] = SettingsJsonCodec.encodeTheme(n.themeMode)
+        p[Keys.hud] = n.showPerformanceHud
+        p[Keys.camera2] = n.preferCamera2
+        p[Keys.jpegQuality] = n.jpegQuality
+        p[Keys.aspect] = SettingsJsonCodec.encodeAspect(n.aspectRatio)
+        p[Keys.filter] = n.lastFilterId
+        p[Keys.volumeKey] = n.volumeKeyShutter
+        p[Keys.mirror] = n.mirrorFrontPhotos
+        p[Keys.glassReflectivity] = n.glassReflectivity.coerceIn(0.15f, 0.85f)
+        p[Keys.captureMode] = SettingsJsonCodec.encodeCaptureMode(n.lastCaptureMode)
+        p[Keys.flashMode] = SettingsJsonCodec.encodeFlash(n.flashMode)
+        p[Keys.timerMode] = SettingsJsonCodec.encodeTimer(n.timerMode)
+        p[Keys.hdrEnabled] = n.hdrEnabled
+        p[Keys.focusPeaking] = n.focusPeaking
+        p[Keys.zebraStripes] = n.zebraStripes
+        p[Keys.histogramEnabled] = n.histogramEnabled
+        p[Keys.filterIntensity] = n.filterIntensity.coerceIn(0f, 1f)
+        p[Keys.portraitStrength] = n.portraitStrength.coerceIn(0f, 1f)
+        p[Keys.lookAdjustments] = SettingsJsonCodec.encodeAdjustments(n.lookAdjustments)
+        p[Keys.toneCurve] = SettingsJsonCodec.encodeToneCurve(n.toneCurve)
+    }
+
+    private fun readMirrorBackup(): AppSettings? {
+        runCatching {
+            if (backupFile.exists()) {
+                val decoded = SettingsJsonCodec.decode(backupFile.readText(Charsets.UTF_8))
+                if (decoded != null) return decoded
+            }
+        }
+        return runCatching {
+            mirrorPrefs.getString(MIRROR_KEY_JSON, null)?.let(SettingsJsonCodec::decode)
+        }.getOrNull()
+    }
+
+    private fun writeMirrorBackup(s: AppSettings) {
+        val json = SettingsJsonCodec.encode(s)
+        runCatching {
+            mirrorPrefs.edit().putString(MIRROR_KEY_JSON, json).apply()
+        }
+        runCatching {
+            val tmp = File(context.filesDir, "$BACKUP_FILE.tmp")
+            tmp.writeText(json, Charsets.UTF_8)
+            if (!tmp.renameTo(backupFile)) {
+                tmp.copyTo(backupFile, overwrite = true)
+                tmp.delete()
+            }
+        }
+    }
 }

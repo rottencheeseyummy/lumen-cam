@@ -458,6 +458,17 @@ class Camera2Controller(
         val ch = chars!!
         val cfg = config!!
 
+        val instantFlash = caps?.hasFlash == true && flash == FlashMode.ON
+        if (instantFlash) {
+            previewBuilder?.let { pb ->
+                runCatching {
+                    pb.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_TORCH)
+                    sess.setRepeatingRequest(pb.build(), previewCallback, h)
+                }
+            }
+            delay(180)
+        }
+
         val needsPrecapture = caps?.hasFlash == true && (flash == FlashMode.AUTO || flash == FlashMode.ON) &&
             !(caps?.supportsManualExposure == true && (manual.iso != null || manual.exposureTimeNs != null))
         if (needsPrecapture) runPrecapture(sess, h)
@@ -530,7 +541,7 @@ class Camera2Controller(
             rawFile?.delete()
             throw (t as? CameraOperationException) ?: CameraOperationException("Photo capture failed: ${t.message}", t)
         } finally {
-            if (needsPrecapture) {
+            if (needsPrecapture || instantFlash) {
                 previewBuilder?.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
                 refreshRepeating()
             }

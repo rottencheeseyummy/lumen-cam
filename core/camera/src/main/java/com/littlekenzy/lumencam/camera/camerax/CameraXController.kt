@@ -69,6 +69,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -375,7 +376,18 @@ class CameraXController(
     override suspend fun capturePhoto(request: PhotoRequest): CapturedPhoto = withContext(Dispatchers.Main.immediate) {
         val ic = imageCapture ?: throw CameraOperationException("Photo capture isn't available in this mode")
         val cfg = config ?: throw CameraOperationException("Camera not ready")
+        val cam = camera
         ic.targetRotation = CameraMath.surfaceRotationForOrientation(request.deviceOrientationDegrees)
+
+        // When Flash is ON, light the LED IMMEDIATELY on shutter press (<20 ms) instead of
+        // waiting through a dark 400-600 ms CameraX precapture lag, let AE settle briefly on
+        // the flash-lit scene, capture the flash-lit JPEG, then switch the LED cleanly off.
+        val instantFlash = flash == FlashMode.ON && cam?.cameraInfo?.hasFlashUnit() == true
+        if (instantFlash && cam != null) {
+            runCatching { withTimeoutOrNull(250) { cam.cameraControl.enableTorch(true).await() } }
+            delay(180)
+        }
+
         ic.flashMode = when (flash) {
             FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
             FlashMode.ON -> ImageCapture.FLASH_MODE_ON
@@ -386,17 +398,23 @@ class CameraXController(
         val options = ImageCapture.OutputFileOptions.Builder(file)
             .setMetadata(ImageCapture.Metadata().apply { isReversedHorizontal = false })
             .build()
-        suspendCancellableCoroutine { cont ->
-            ic.takePicture(options, captureExecutor, object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    cont.resume(Unit)
-                }
+        try {
+            suspendCancellableCoroutine { cont ->
+                ic.takePicture(options, captureExecutor, object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                        cont.resume(Unit)
+                    }
 
-                override fun onError(exception: ImageCaptureException) {
-                    file.delete()
-                    cont.resumeWithException(CameraOperationException(captureMessage(exception), exception))
-                }
-            })
+                    override fun onError(exception: ImageCaptureException) {
+                        file.delete()
+                        cont.resumeWithException(CameraOperationException(captureMessage(exception), exception))
+                    }
+                })
+            }
+        } finally {
+            if (instantFlash && cam != null && flash != FlashMode.TORCH) {
+                runCatching { cam.cameraControl.enableTorch(false) }
+            }
         }
         CapturedPhoto(jpegFile = file, rawFile = null, timestampMs = ts, facing = cfg.lens.facing)
     }

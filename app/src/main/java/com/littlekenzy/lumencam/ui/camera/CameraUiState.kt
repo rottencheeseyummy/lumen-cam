@@ -40,6 +40,7 @@ data class CameraUiState(
     val session: CameraSessionState = CameraSessionState.Idle,
     val recording: RecordingState = RecordingState.Idle,
     val capturing: Boolean = false,
+    val liveCapturing: Boolean = false,
     val burstCount: Int = 0,
     val countdown: Int? = null,
     val lastMedia: MediaItem? = null,

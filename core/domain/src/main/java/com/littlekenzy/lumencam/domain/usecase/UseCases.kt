@@ -8,6 +8,7 @@ import com.littlekenzy.lumencam.domain.model.CameraCapabilities
 import com.littlekenzy.lumencam.domain.model.CaptureMode
 import com.littlekenzy.lumencam.domain.model.DeviceProfile
 import com.littlekenzy.lumencam.domain.model.FeatureFlags
+import com.littlekenzy.lumencam.domain.model.FlashMode
 import com.littlekenzy.lumencam.domain.model.LensFacing
 import com.littlekenzy.lumencam.domain.model.LookState
 import com.littlekenzy.lumencam.domain.model.MediaItem
@@ -83,22 +84,45 @@ class CapturePhotoUseCase(
         mode: CaptureMode,
         nightExtensionActive: Boolean,
         liveRecorder: LivePhotoRecorder?,
+        flash: FlashMode = settings.flashMode,
     ): SavedMedia = coroutineScope {
-        // Start finishing the Live Photo clip immediately so its pre-roll is centred on the
-        // shutter press, not on the moment the JPEG arrives.
-        val liveJob = liveRecorder?.takeIf { it.isArmed.value }?.let { rec ->
+        val armedRecorder = liveRecorder?.takeIf { it.isArmed.value }
+        val usesFlashPulse = armedRecorder != null && (flash == FlashMode.ON || flash == FlashMode.AUTO)
+
+        // Without a flash pulse, start the 3 s Live Photo capture (1.5 s pre + 1.5 s post)
+        // right on shutter press so pre-roll is centred on the tap.
+        // With flash ON/AUTO, capture the flash-lit still FIRST so the LED fires immediately
+        // on press and the Live Photo continues recording ~1.8 s AFTER the flash finishes
+        // (~3 s total clip, primary still 100% flash-lit).
+        var liveJob = if (armedRecorder != null && !usesFlashPulse) {
             async {
                 val clip = File(cacheDir(), "live_${System.nanoTime()}.mp4")
-                val shutterUs = rec.capture(clip, request.renderedFrameRotation)
+                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 1_500L, preRollMs = 1_500L)
+                if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
+                    clip.delete()
+                    null
+                }
+            }
+        } else {
+            null
+        }
+
+        val photo = controller.capturePhoto(request)
+        val baseName = MediaNames.base(photo.timestampMs)
+
+        if (armedRecorder != null && usesFlashPulse) {
+            // Flash just finished & the flash-lit JPEG is secured: keep capturing ~1.8 s of
+            // smooth Live Photo post-roll (with ~1.2 s pre-roll leading into/through the flash
+            // -> ~3.0 s total Live Photo, never cut off when the flash turns off).
+            liveJob = async {
+                val clip = File(cacheDir(), "live_${System.nanoTime()}.mp4")
+                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 1_800L, preRollMs = 1_200L)
                 if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
                     clip.delete()
                     null
                 }
             }
         }
-
-        val photo = controller.capturePhoto(request)
-        val baseName = MediaNames.base(photo.timestampMs)
 
         val geo = if (settings.geotag) location.currentLocation() else null
         val nightBoost = mode == CaptureMode.NIGHT && !nightExtensionActive

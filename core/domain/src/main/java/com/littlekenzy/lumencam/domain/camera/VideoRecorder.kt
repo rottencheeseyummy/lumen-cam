@@ -60,5 +60,10 @@ interface LivePhotoRecorder {
      * written into the MP4. Returns the shutter presentation timestamp (µs) inside the clip,
      * or null if not armed / no frames.
      */
-    suspend fun capture(output: File, orientationHint: Int, postRollMs: Long = 1500L): Long?
+    suspend fun capture(
+        output: File,
+        orientationHint: Int,
+        postRollMs: Long = 1500L,
+        preRollMs: Long = 1500L,
+    ): Long?
 }

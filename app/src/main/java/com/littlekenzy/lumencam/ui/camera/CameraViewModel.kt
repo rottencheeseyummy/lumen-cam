@@ -673,7 +673,8 @@ class CameraViewModel @Inject constructor(
         val st = _state.value
         val c = controller ?: return
         if (st.capturing && !fromBurst) return
-        _state.update { it.copy(capturing = true) }
+        val liveActive = !fromBurst && live.isArmed.value
+        _state.update { it.copy(capturing = true, liveCapturing = liveActive) }
         _events.tryEmit(CameraEvent.ShutterFeedback)
         renderer.triggerShutterFlash()
         try {
@@ -691,12 +692,13 @@ class CameraViewModel @Inject constructor(
                 quality = st.quality,
                 mode = st.mode,
                 nightExtensionActive = st.activeExtension == "NIGHT",
-                liveRecorder = if (!fromBurst && live.isArmed.value) live else null,
+                liveRecorder = if (liveActive) live else null,
+                flash = st.flash,
             )
         } catch (t: Throwable) {
             showMessage(t.message ?: "Capture failed")
         } finally {
-            _state.update { it.copy(capturing = false) }
+            _state.update { it.copy(capturing = false, liveCapturing = false) }
         }
     }
 

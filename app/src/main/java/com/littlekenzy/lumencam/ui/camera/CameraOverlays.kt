@@ -353,6 +353,40 @@ fun AeAfLockBanner(
     }
 }
 
+/** Floating golden Crystal Liquid Glass LIVE badge shown while Live Photo post-roll finishes. */
+@Composable
+fun LiveCaptureBanner(
+    active: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val reduceMotion = rememberReduceMotion()
+    AnimatedVisibility(
+        visible = active,
+        modifier = modifier,
+        enter = if (reduceMotion) fadeIn(tween(120)) else fadeIn(tween(140)) + scaleIn(liquidJellySpring(), initialScale = 0.84f),
+        exit = if (reduceMotion) fadeOut(tween(120)) else fadeOut(tween(140)) + scaleOut(targetScale = 0.88f),
+    ) {
+        Row(
+            modifier = Modifier
+                .liquidGlass(CircleShape, overGpuGlass = false, rimWidth = 1.2.dp)
+                .background(LumenColors.Gold.copy(alpha = 0.90f), CircleShape)
+                .padding(horizontal = 12.dp, vertical = 5.dp)
+                .semantics { contentDescription = "Capturing Live Photo" },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(Modifier.size(7.dp).background(Color.Black, CircleShape))
+            Text(
+                text = "LIVE",
+                color = Color.Black,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.0.sp,
+            )
+        }
+    }
+}
+
 @Composable
 fun CountdownOverlay(seconds: Int?, modifier: Modifier = Modifier) {
     AnimatedVisibility(seconds != null, modifier = modifier, enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut()) {

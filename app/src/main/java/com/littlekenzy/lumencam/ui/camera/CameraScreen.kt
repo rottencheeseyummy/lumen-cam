@@ -322,11 +322,18 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
                     .padding(top = topInset + 72.dp),
             )
 
+            LiveCaptureBanner(
+                active = state.liveCapturing,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = topInset + if (state.aeAfLocked) 110.dp else 72.dp),
+            )
+
             MessageBanner(
                 state.message,
                 Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = topInset + if (state.aeAfLocked) 112.dp else 70.dp),
+                    .padding(top = topInset + if (state.aeAfLocked || state.liveCapturing) 114.dp else 70.dp),
             )
 
             val bottomModifier = Modifier

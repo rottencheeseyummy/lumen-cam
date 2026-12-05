@@ -42,6 +42,23 @@ object CameraMath {
         return ranges.filter { it.upper <= fps }.maxByOrNull { it.upper } ?: ranges.minByOrNull { it.upper }
     }
 
+    /**
+     * Picks a smooth AE FPS range for Live Photo capture in Photo mode:
+     *  - prefers variable [24..30, 60] (bright indoors at 30 fps, silky 60 fps in good light),
+     *  - else [30, 30] or [24, 30] so indoor exposure never drops Live Photo to 12–15 fps.
+     */
+    fun pickSmoothPhotoFpsRange(ranges: List<IntSpan>): IntSpan? {
+        if (ranges.isEmpty()) return null
+        ranges.filter { it.lower in 24..30 && it.upper >= 60 }
+            .maxByOrNull { it.lower }
+            ?.let { return it }
+        ranges.firstOrNull { it.lower == 30 && it.upper == 30 }?.let { return it }
+        ranges.filter { it.lower >= 20 && it.upper == 30 }
+            .maxByOrNull { it.lower }
+            ?.let { return it }
+        return pickFpsRange(ranges, 30)
+    }
+
     fun IntSpan.toRange(): Range<Int> = Range(lower, upper)
 
     /**

@@ -215,6 +215,7 @@ class CameraXController(
                 CaptureMode.NIGHT -> CameraMath.pickFpsRange(caps.aeFpsRanges, 30, lowLight = true)
                 CaptureMode.SLOW_MOTION -> CameraMath.pickFpsRange(caps.aeFpsRanges, caps.maxAeFps)
                 CaptureMode.VIDEO, CaptureMode.TIME_LAPSE -> CameraMath.pickFpsRange(caps.aeFpsRanges, config.targetFps)
+                CaptureMode.PHOTO -> if (config.livePhoto) CameraMath.pickSmoothPhotoFpsRange(caps.aeFpsRanges) else null
                 else -> null
             }
             fpsRange?.let { extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it.toRange()) }

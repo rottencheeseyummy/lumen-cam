@@ -177,7 +177,7 @@ class CameraViewModel @Inject constructor(
                 if (before.settings.aspectRatio != s.aspectRatio || before.quality != after.quality ||
                     before.settings.saveRawWithJpeg != s.saveRawWithJpeg || before.settings.preferCamera2 != s.preferCamera2 ||
                     before.settings.videoResolution != s.videoResolution || before.settings.videoFps != s.videoFps ||
-                    before.settings.stabilization != s.stabilization
+                    before.settings.stabilization != s.stabilization || before.settings.livePhoto != s.livePhoto
                 ) requestBind()
                 updateLivePhoto()
             }
@@ -278,6 +278,7 @@ class CameraViewModel @Inject constructor(
             videoResolution = st.settings.videoResolution,
             useExtensions = flags.cameraXExtensions,
             hdr = st.hdr,
+            livePhoto = st.mode == CaptureMode.PHOTO && st.settings.livePhoto && st.quality.livePhoto,
         )
     }
 

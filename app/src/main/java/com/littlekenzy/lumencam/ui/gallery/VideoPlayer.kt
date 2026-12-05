@@ -29,6 +29,7 @@ import androidx.media3.ui.PlayerView
 import com.littlekenzy.lumencam.domain.media.MotionPhotoCodec
 import com.littlekenzy.lumencam.domain.model.MediaItem as GalleryMediaItem
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -153,13 +154,15 @@ private fun LiveTexturePlayer(
 
     LaunchedEffect(player, playing) {
         if (playing) {
-            player.seekTo(0)
+            if (player.currentPosition > 50L) player.seekTo(0)
             player.playWhenReady = true
             player.play()
         } else {
+            // Let the 120 ms cross-fade dissolve back to the still before pausing & rewinding.
+            if (player.isPlaying) delay(130L)
             player.playWhenReady = false
             player.pause()
-            player.seekTo(0)
+            if (player.currentPosition > 0L) player.seekTo(0)
         }
     }
 

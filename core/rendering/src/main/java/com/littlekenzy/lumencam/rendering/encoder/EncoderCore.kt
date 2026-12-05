@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -26,6 +27,7 @@ class SurfaceVideoEncoder(
     preferHevc: Boolean,
     private val onFormat: (MediaFormat) -> Unit,
     private val onSample: (ByteBuffer, MediaCodec.BufferInfo) -> Unit,
+    realtime: Boolean = false,
 ) {
     private val codec: MediaCodec
     val inputSurface: Surface
@@ -39,6 +41,12 @@ class SurfaceVideoEncoder(
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec)
+            if (realtime) {
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+            }
         }
         codec = MediaCodec.createEncoderByType(mime)
         try {

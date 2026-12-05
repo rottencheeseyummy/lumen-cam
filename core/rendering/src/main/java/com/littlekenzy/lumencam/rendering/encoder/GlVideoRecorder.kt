@@ -82,7 +82,7 @@ class GlVideoRecorder(
 
         val minFrameIntervalNs = 1_000_000_000L / outputFps
         var lastOutPts = -1L
-        val sink = RenderSink(video.inputSurface, video.width, video.height) { _ ->
+        val sink = RenderSink(video.inputSurface, video.width, video.height) { _, _ ->
             val elapsed = clock.elapsedNs()
             if (elapsed < 0) return@RenderSink null
             val out = (elapsed / spec.speed.toDouble()).toLong()

@@ -80,6 +80,8 @@ data class SessionConfig(
     val useExtensions: Boolean = true,
     /** Request the OEM HDR extension in Photo mode when available. */
     val hdr: Boolean = false,
+    /** Keep a smooth 30–60 fps AE floor in Photo mode when Live Photo is armed. */
+    val livePhoto: Boolean = false,
 )
 
 data class PhotoRequest(

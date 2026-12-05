@@ -44,7 +44,6 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
     private var format: MediaFormat? = null
     private var encoder: SurfaceVideoEncoder? = null
     private var sink: RenderSink? = null
-    private val baseNs = System.nanoTime()
     @Volatile private var activeCaptures = 0
 
     override fun arm(width: Int, height: Int) {
@@ -53,7 +52,15 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
         val w = SurfaceVideoEncoder.align16((width * scale).toInt())
         val h = SurfaceVideoEncoder.align16((height * scale).toInt())
         val enc = try {
-            SurfaceVideoEncoder(w, h, 6_000_000, 30, 1, false,
+            // High bitrate + realtime priority + no B-frames (API 29+) for silky 30/60 fps motion.
+            SurfaceVideoEncoder(
+                width = w,
+                height = h,
+                bitrate = 10_000_000,
+                frameRate = 60,
+                iFrameIntervalSec = 1,
+                preferHevc = false,
+                realtime = true,
                 onFormat = { synchronized(lock) { format = it } },
                 onSample = { buf, info -> push(buf, info) },
             )
@@ -62,10 +69,21 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
             return
         }
         encoder = enc
-        var last = -1L
-        val s = RenderSink(enc.inputSurface, enc.width, enc.height) { now ->
-            val pts = now - baseNs
-            if (last >= 0 && pts - last < 33_000_000L) null else pts.also { last = it }
+        var lastRawNs = -1L
+        var accPtsNs = 0L
+        val s = RenderSink(enc.inputSurface, enc.width, enc.height) { frameTsNs, wallNowNs ->
+            // Delta-accumulate hardware camera sensor timestamps for jitter-free 30/60 fps pacing,
+            // while remaining immune to sensor-clock discontinuities on lens switches or HAL stalls.
+            val raw = if (frameTsNs > 0L) frameTsNs else wallNowNs
+            if (lastRawNs < 0L) {
+                lastRawNs = raw
+                return@RenderSink 0L
+            }
+            val delta = raw - lastRawNs
+            if (delta in 0L until 12_000_000L) return@RenderSink null
+            lastRawNs = raw
+            accPtsNs += if (delta in 12_000_000L..500_000_000L) delta else 33_333_333L
+            accPtsNs
         }
         sink = s
         renderer.addSink(s)

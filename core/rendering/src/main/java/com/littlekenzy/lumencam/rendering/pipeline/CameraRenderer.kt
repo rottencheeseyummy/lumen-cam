@@ -50,14 +50,14 @@ private const val TAG = "CameraRenderer"
  * An extra output the renderer draws the processed frame into (MediaCodec input surfaces
  * for video recording and the Live Photo ring buffer).
  *
- * @param ptsFor maps the render time (System.nanoTime) to a presentation time in ns, or
+ * @param ptsFor maps (cameraFrameTimestampNs, wallNowNs) to a presentation time in ns, or
  * returns null to skip the frame (time-lapse decimation, pause, frame-rate capping).
  */
 class RenderSink(
     val surface: Surface,
     val width: Int,
     val height: Int,
-    val ptsFor: (Long) -> Long?,
+    val ptsFor: (frameTimestampNs: Long, wallNowNs: Long) -> Long?,
 ) {
     internal var eglSurface: EGLSurface? = null
 }
@@ -300,7 +300,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     }
 
     fun requestRender() {
-        handler.post { drawFrame() }
+        handler.post { drawFrame(newCameraFrame = false) }
     }
 
     fun release() {
@@ -391,7 +391,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         frameTimestampNs = input.st.timestamp
         if (!hasFrame) Log.d(TAG, "first frame ${input.w}x${input.h}")
         hasFrame = true
-        drawFrame()
+        drawFrame(newCameraFrame = true)
     }
 
     /**
@@ -421,7 +421,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         out.copyInto(m)
     }
 
-    private fun drawFrame() {
+    private fun drawFrame(newCameraFrame: Boolean = false) {
         val core = egl ?: return
         val input = active ?: return
         if (!hasFrame) return
@@ -479,22 +479,13 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 scene = out
             }
 
-            // [3]+[4] frosted backdrop and on-screen composite
-            if (target != null && windowW > 0 && windowH > 0) {
-                val iterations = if (q.heavyShaders) 2 else 1
-                val backdrop = blur(scene, spread = 1.5f, iterations = iterations)
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                GLES30.glViewport(0, 0, windowW, windowH)
-                composite(scene, backdrop, rect, q)
-                core.swapBuffers(target)
-            }
-
-            // [5] encoder sinks
-            if (sinks.isNotEmpty()) {
+            // [3] encoder sinks: feed ONLY genuine new camera frames, BEFORE display swapBuffers
+            // so MediaCodec gets jitter-free hardware timestamps without waiting on display VSYNC.
+            if (newCameraFrame && sinks.isNotEmpty()) {
                 val now = System.nanoTime()
                 for (sink in sinks) {
                     val s = sink.eglSurface ?: continue
-                    val pts = sink.ptsFor(now) ?: continue
+                    val pts = sink.ptsFor(frameTimestampNs, now) ?: continue
                     core.makeCurrent(s)
                     GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                     GLES30.glViewport(0, 0, sink.width, sink.height)
@@ -502,6 +493,17 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                     core.setPresentationTime(s, pts)
                     core.swapBuffers(s)
                 }
+                core.makeCurrent(target ?: pbuffer!!)
+            }
+
+            // [4]+[5] frosted backdrop and on-screen composite
+            if (target != null && windowW > 0 && windowH > 0) {
+                val iterations = if (q.heavyShaders) 2 else 1
+                val backdrop = blur(scene, spread = 1.5f, iterations = iterations)
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                GLES30.glViewport(0, 0, windowW, windowH)
+                composite(scene, backdrop, rect, q)
+                core.swapBuffers(target)
             }
 
             // [6] histogram

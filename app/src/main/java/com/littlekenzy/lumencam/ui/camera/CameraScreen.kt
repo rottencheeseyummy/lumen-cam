@@ -616,15 +616,21 @@ private fun BottomControls(
             }
         }
 
-        // Mode switcher (metaball liquid picker)
+        // Mode switcher (metaball liquid picker with floating magnifying zoom-glass lens)
+        // Background track is a sibling so its CircleShape clip never cuts off the inflated zoom lens.
         if (!state.isRecording) {
             Box(
-                Modifier
+                modifier = Modifier
                     .padding(horizontal = 24.dp)
-                    .glassRegion("modes", 22.dp, order = 2)
-                    .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.25.dp)
                     .height(44.dp),
+                contentAlignment = Alignment.Center,
             ) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .glassRegion("modes", 22.dp, order = 2)
+                        .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.25.dp),
+                )
                 LiquidPicker(
                     items = state.modes.map { it.label },
                     selectedIndex = state.modes.indexOf(state.mode).coerceAtLeast(0),

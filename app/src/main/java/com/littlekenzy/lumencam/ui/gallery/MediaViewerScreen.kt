@@ -4,7 +4,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
@@ -37,15 +38,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -79,6 +83,7 @@ fun MediaViewerScreen(
     val start = items.indexOfFirst { it.id == mediaId }.coerceAtLeast(0)
     val pager = rememberPagerState(initialPage = start) { items.size }
     var chromeVisible by remember { mutableStateOf(true) }
+    var playingLive by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showInfo by remember { mutableStateOf(false) }
     val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { }
@@ -88,11 +93,21 @@ fun MediaViewerScreen(
 
     CameraGlassTheme {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), key = { items[it].id }) { page ->
+            HorizontalPager(
+                state = pager,
+                userScrollEnabled = !playingLive,
+                modifier = Modifier.fillMaxSize(),
+                key = { items[it].id },
+            ) { page ->
                 val item = items[page]
                 when (item.type) {
                     MediaType.VIDEO -> VideoPlayer(item.uri, Modifier.fillMaxSize(), autoPlay = page == pager.currentPage)
-                    MediaType.PHOTO -> ZoomablePhoto(item, onTap = { chromeVisible = !chromeVisible })
+                    MediaType.PHOTO -> ZoomablePhoto(
+                        item = item,
+                        isCurrentPage = page == pager.currentPage,
+                        onTap = { chromeVisible = !chromeVisible },
+                        onLivePlayingChanged = { if (page == pager.currentPage) playingLive = it },
+                    )
                 }
             }
 
@@ -105,7 +120,14 @@ fun MediaViewerScreen(
                 ) {
                     GlassIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onBack, overGpuGlass = false)
                     Spacer(Modifier.weight(1f))
-                    if (current.isLive) Badge("LIVE · hold to play", Modifier.padding(end = 6.dp))
+                    if (current.isLive) {
+                        Badge(
+                            text = if (playingLive) "LIVE" else "LIVE · hold to play",
+                            modifier = Modifier.padding(end = 6.dp),
+                            color = if (playingLive) LumenColors.Gold else Color.Black.copy(alpha = 0.55f),
+                            textColor = if (playingLive) Color.Black else Color.White,
+                        )
+                    }
                     if (current.isRaw) Badge("RAW", color = LumenColors.Gold, textColor = Color.Black)
                 }
                 Row(
@@ -155,34 +177,79 @@ fun MediaViewerScreen(
 }
 
 @Composable
-private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit) {
+private fun ZoomablePhoto(
+    item: MediaItem,
+    isCurrentPage: Boolean,
+    onTap: () -> Unit,
+    onLivePlayingChanged: (Boolean) -> Unit,
+) {
     var scale by remember(item.id) { mutableFloatStateOf(1f) }
     var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
     var playLive by remember(item.id) { mutableStateOf(false) }
+    val currentItem by rememberUpdatedState(item)
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnLiveChanged by rememberUpdatedState(onLivePlayingChanged)
+    val haptics = LocalHapticFeedback.current
     val transform = rememberTransformableState { zoom, pan, _ ->
         scale = (scale * zoom).coerceIn(1f, 6f)
         offset = if (scale > 1f) offset + pan else Offset.Zero
     }
+    LaunchedEffect(isCurrentPage) {
+        if (!isCurrentPage && playLive) playLive = false
+    }
+    LaunchedEffect(playLive) { currentOnLiveChanged(playLive) }
+
     Box(
         Modifier
             .fillMaxSize()
             .pointerInput(item.id) {
-                detectTapGestures(
-                    onTap = { onTap() },
-                    onDoubleTap = {
-                        if (scale > 1f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f
-                    },
-                    onPress = {
-                        if (item.isLive) {
-                            val released = kotlinx.coroutines.withTimeoutOrNull(300) { tryAwaitRelease() }
-                            if (released == null) {
-                                playLive = true
-                                tryAwaitRelease()
-                                playLive = false
+                val holdSlop = 28.dp.toPx()
+                val tapSlop = viewConfiguration.touchSlop
+                var lastTapTime = 0L
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    val downTime = System.currentTimeMillis()
+                    var moved = 0f
+                    var multi = false
+
+                    val endedEarly = withTimeoutOrNull(240L) {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.size >= 2) {
+                                multi = true
+                                return@withTimeoutOrNull true
                             }
+                            val c = event.changes.firstOrNull() ?: return@withTimeoutOrNull true
+                            moved = maxOf(moved, (c.position - downPos).getDistance())
+                            if (!c.pressed) return@withTimeoutOrNull true
+                            if (moved > holdSlop) return@withTimeoutOrNull true
                         }
-                    },
-                )
+                    }
+
+                    if (endedEarly == null && !multi && moved <= holdSlop && scale <= 1.05f && currentItem.isLive) {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        playLive = true
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                event.changes.forEach { it.consume() }
+                                if (event.changes.none { it.pressed }) break
+                            }
+                        } finally {
+                            playLive = false
+                        }
+                    } else if (!multi && moved <= tapSlop && System.currentTimeMillis() - downTime < 240L) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapTime < 280L) {
+                            lastTapTime = 0L
+                            if (scale > 1f) { scale = 1f; offset = Offset.Zero } else scale = 2.5f
+                        } else {
+                            lastTapTime = now
+                            currentOnTap()
+                        }
+                    }
+                }
             }
             .transformable(transform, canPan = { scale > 1f }),
         contentAlignment = Alignment.Center,
@@ -201,8 +268,19 @@ private fun ZoomablePhoto(item: MediaItem, onTap: () -> Unit) {
                 },
         )
         val liveUri = item.liveVideoUri
-        if (playLive && liveUri != null) {
-            VideoPlayer(liveUri, Modifier.fillMaxSize(), live = true)
+        if (liveUri != null && (isCurrentPage || playLive)) {
+            LivePhotoOverlay(
+                uri = liveUri,
+                playing = playLive,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
+            )
         }
         if (item.mimeType.contains("dng")) {
             Text(

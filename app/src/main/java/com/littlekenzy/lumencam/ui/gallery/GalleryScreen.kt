@@ -4,7 +4,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,15 +43,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -168,7 +172,12 @@ private fun GalleryCell(
     onClick: () -> Unit,
     onSelect: () -> Unit,
 ) {
-    var playingLive by remember { mutableStateOf(false) }
+    var playingLive by remember(item.id) { mutableStateOf(false) }
+    val currentItem by rememberUpdatedState(item)
+    val currentSelecting by rememberUpdatedState(selecting)
+    val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnSelect by rememberUpdatedState(onSelect)
+    val haptics = LocalHapticFeedback.current
     Box(
         Modifier
             .aspectRatio(1f)
@@ -182,23 +191,61 @@ private fun GalleryCell(
                 }
                 stateDescription = if (selected) "Selected" else ""
             }
-            .pointerInput(item.id, selecting) {
-                detectTapGestures(
-                    onTap = { onClick() },
-                    onDoubleTap = { onSelect() },
-                    onLongPress = { if (!item.isLive) onSelect() },
-                    onPress = {
-                        if (item.isLive && !selecting) {
-                            // Short press = tap; holding > 300 ms plays the motion clip.
-                            val released = kotlinx.coroutines.withTimeoutOrNull(300) { tryAwaitRelease() }
-                            if (released == null) {
-                                playingLive = true
-                                tryAwaitRelease()
+            .pointerInput(item.id) {
+                val holdSlop = 24.dp.toPx()
+                val tapSlop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    val downTime = System.currentTimeMillis()
+                    var moved = 0f
+
+                    val endedEarly = withTimeoutOrNull(240L) {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val c = event.changes.firstOrNull() ?: return@withTimeoutOrNull true
+                            moved = maxOf(moved, (c.position - downPos).getDistance())
+                            if (!c.pressed || moved > holdSlop) return@withTimeoutOrNull true
+                        }
+                    }
+
+                    if (endedEarly == null && moved <= holdSlop) {
+                        if (currentItem.isLive && !currentSelecting) {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            playingLive = true
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    event.changes.forEach { it.consume() }
+                                    if (event.changes.none { it.pressed }) break
+                                }
+                            } finally {
                                 playingLive = false
                             }
+                        } else {
+                            // Non-live item (or already selecting): long-press selects.
+                            val lifted = withTimeoutOrNull(200L) {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val c = event.changes.firstOrNull() ?: return@withTimeoutOrNull true
+                                    moved = maxOf(moved, (c.position - downPos).getDistance())
+                                    if (!c.pressed || moved > holdSlop) return@withTimeoutOrNull true
+                                }
+                            }
+                            if (lifted == null && moved <= holdSlop) {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                currentOnSelect()
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    event.changes.forEach { it.consume() }
+                                    if (event.changes.none { it.pressed }) break
+                                }
+                            }
                         }
-                    },
-                )
+                    } else if (moved <= tapSlop && System.currentTimeMillis() - downTime < 240L) {
+                        currentOnClick()
+                    }
+                }
             },
     ) {
         AsyncImage(
@@ -209,7 +256,7 @@ private fun GalleryCell(
         )
         val liveUri = item.liveVideoUri
         if (playingLive && liveUri != null) {
-            VideoPlayer(liveUri, Modifier.fillMaxSize(), live = true, fillCrop = true)
+            LivePhotoOverlay(liveUri, playing = true, modifier = Modifier.fillMaxSize(), fillCrop = true)
         }
         Box(
             Modifier
@@ -220,7 +267,13 @@ private fun GalleryCell(
             Modifier.align(Alignment.BottomStart).padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            if (item.isLive) Badge("LIVE")
+            if (item.isLive) {
+                Badge(
+                    "LIVE",
+                    color = if (playingLive) LumenColors.Gold else Color.Black.copy(alpha = 0.55f),
+                    textColor = if (playingLive) Color.Black else Color.White,
+                )
+            }
             if (item.isRaw) Badge("RAW", color = LumenColors.Gold.copy(alpha = 0.85f), textColor = Color.Black)
         }
         if (item.type == MediaType.VIDEO) {

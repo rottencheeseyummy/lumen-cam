@@ -45,6 +45,7 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
     private var encoder: SurfaceVideoEncoder? = null
     private var sink: RenderSink? = null
     private val baseNs = System.nanoTime()
+    @Volatile private var activeCaptures = 0
 
     override fun arm(width: Int, height: Int) {
         if (_armed.value) return
@@ -90,6 +91,12 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
     override fun disarm() {
         if (!_armed.value) return
         _armed.value = false
+        // Give any in-flight capture() a moment to snapshot the ring before we tear down
+        // (e.g. user shoots a Live Photo and taps the Gallery thumbnail within 1.5 s).
+        val deadline = System.currentTimeMillis() + 350
+        while (activeCaptures > 0 && System.currentTimeMillis() < deadline) {
+            runCatching { Thread.sleep(20) }
+        }
         val s = sink
         val e = encoder
         sink = null
@@ -103,24 +110,47 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
 
     override suspend fun capture(output: File, orientationHint: Int, postRollMs: Long): Boolean {
         if (!_armed.value) return false
-        val triggerUs = (System.nanoTime() - baseNs) / 1000
-        delay(postRollMs)
-        val endUs = triggerUs + postRollMs * 1000
-        // Encoders deliver output with some latency (large on software encoders): wait
-        // (bounded) until the ring actually contains the end of the post-roll window.
-        var waited = 0L
-        while (waited < 2000 && (synchronized(lock) { ring.lastOrNull()?.ptsUs } ?: 0L) < endUs - 40_000) {
-            delay(50)
-            waited += 50
+        activeCaptures++
+        val snapshot = try {
+            // Anchor in the encoder's own PTS domain so OEM encoders that offset or rebase
+            // presentationTimeUs never filter out all samples.
+            val anchorPtsUs = synchronized(lock) { ring.lastOrNull()?.ptsUs }
+            var waited = 0L
+            while (waited < postRollMs && _armed.value) {
+                delay(50)
+                waited += 50
+            }
+            // Wait (bounded) for software/hardware encoder pipeline latency to flush post-roll.
+            if (_armed.value && anchorPtsUs != null) {
+                val targetEndUs = anchorPtsUs + postRollMs * 1000
+                var extra = 0L
+                while (extra < 1500 && _armed.value &&
+                    (synchronized(lock) { ring.lastOrNull()?.ptsUs } ?: 0L) < targetEndUs - 40_000
+                ) {
+                    delay(50)
+                    extra += 50
+                }
+            }
+            synchronized(lock) {
+                val f = format ?: return false
+                if (ring.isEmpty()) return false
+                val newest = ring.last().ptsUs
+                val anchor = anchorPtsUs ?: (newest - postRollMs * 1000).coerceAtLeast(ring.first().ptsUs)
+                val endUs = (anchor + postRollMs * 1000).coerceAtMost(newest)
+                val startKey = ring.lastOrNull { it.isKey && it.ptsUs <= anchor - preRollUs }
+                    ?: ring.firstOrNull { it.isKey && it.ptsUs <= endUs }
+                    ?: ring.firstOrNull { it.isKey }
+                    ?: return false
+                val upper = if (endUs <= startKey.ptsUs) newest else endUs
+                val clip = ring.filter { it.ptsUs >= startKey.ptsUs && it.ptsUs <= upper }
+                    .ifEmpty { ring.filter { it.ptsUs >= startKey.ptsUs } }
+                if (clip.isEmpty()) return false
+                f to clip
+            }
+        } finally {
+            activeCaptures--
         }
-        val (fmt, clip) = synchronized(lock) {
-            val f = format ?: return false
-            val startKey = ring.lastOrNull { it.isKey && it.ptsUs <= triggerUs - preRollUs }
-                ?: ring.firstOrNull { it.isKey }
-                ?: return false
-            f to ring.filter { it.ptsUs >= startKey.ptsUs && it.ptsUs <= endUs }
-        }
-        if (clip.isEmpty()) return false
+        val (fmt, clip) = snapshot
         return withContext(Dispatchers.IO) {
             runCatching {
                 val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -128,9 +158,12 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
                 val track = muxer.addTrack(fmt)
                 muxer.start()
                 val base = clip.first().ptsUs
+                var lastPts = -1L
                 val info = MediaCodec.BufferInfo()
                 for (s in clip) {
-                    info.set(0, s.data.size, s.ptsUs - base, s.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                    val pts = (s.ptsUs - base).coerceAtLeast(lastPts + 1)
+                    lastPts = pts
+                    info.set(0, s.data.size, pts, s.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME)
                     muxer.writeSampleData(track, ByteBuffer.wrap(s.data), info)
                 }
                 muxer.stop()

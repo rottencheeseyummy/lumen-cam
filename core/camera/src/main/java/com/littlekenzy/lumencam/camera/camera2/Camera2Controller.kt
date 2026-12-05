@@ -435,6 +435,7 @@ class Camera2Controller(
                 exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
                 focusDistanceDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE),
                 afLocked = result.get(CaptureResult.CONTROL_AF_STATE) == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
+                rollingShutterSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
             )
         }
     }

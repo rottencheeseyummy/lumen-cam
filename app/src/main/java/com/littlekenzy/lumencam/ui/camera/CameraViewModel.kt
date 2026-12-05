@@ -340,11 +340,8 @@ class CameraViewModel @Inject constructor(
             controllerJobs += viewModelScope.launch {
                 c.exposureInfo.collect { info ->
                     _exposure.value = info
-                    val expNs = info?.exposureTimeNs
-                    if (expNs != null && expNs > 0L) {
-                        // Rolling-shutter center row (~6 ms readout) + half exposure time.
-                        stabilizer.exposureMidpointOffsetNs = (6_000_000L + expNs / 2L).coerceIn(8_000_000L, 26_000_000L)
-                    }
+                    // Exact per-frame EIS timing: live exposure time + rolling-shutter readout skew.
+                    if (info != null) stabilizer.updateFrameTiming(info.exposureTimeNs, info.rollingShutterSkewNs)
                 }
             }
         }

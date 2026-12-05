@@ -87,6 +87,8 @@ data class ExposureInfo(
     val exposureTimeNs: Long?,
     val focusDistanceDiopters: Float?,
     val afLocked: Boolean = false,
+    /** SENSOR_ROLLING_SHUTTER_SKEW: time between the first and last sensor row readout (ns). */
+    val rollingShutterSkewNs: Long? = null,
 )
 
 /**

@@ -128,6 +128,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     @Volatile private var previewRect: PreviewRect? = null
     @Volatile private var glassRegions: List<GlassRegion> = emptyList()
     @Volatile private var glassTint = GlassTint.DARK
+    @Volatile private var glassReflectivity = 0.45f
     @Volatile private var peaking = false
     @Volatile private var zebra = false
     @Volatile private var histogramEnabled = false
@@ -247,6 +248,12 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
 
     fun setGlassTint(tint: GlassTint) {
         glassTint = tint
+        requestRender()
+    }
+
+    /** Glass reflectivity / thickness (0.15..0.85, default 0.45 from ektogamat/apple-liquid-glass). */
+    fun setGlassReflectivity(reflectivity: Float) {
+        glassReflectivity = reflectivity.coerceIn(0.15f, 0.85f)
         requestRender()
     }
 
@@ -597,6 +604,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         GLES30.glUniform1f(u["uMerge"], 22f * context.resources.displayMetrics.density / 2.75f)
         val tint = glassTint
         GLES30.glUniform4f(u["uGlassTint"], tint.r, tint.g, tint.b, tint.amount)
+        GLES30.glUniform1f(u["uReflectivity"], glassReflectivity)
+        GLES30.glUniform1f(u["uDensity"], context.resources.displayMetrics.density)
         GLES30.glUniform1f(u["uAmbientDim"], 0.42f)
         GLES30.glUniform1f(u["uPeaking"], if (peaking && q.focusPeaking) 1f else 0f)
         GLES30.glUniform1f(u["uZebra"], if (zebra) 1f else 0f)

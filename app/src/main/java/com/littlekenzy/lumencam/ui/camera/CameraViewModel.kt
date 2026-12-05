@@ -174,6 +174,7 @@ class CameraViewModel @Inject constructor(
                 keyBus.isListening = started && s.volumeKeyShutter
                 val after = _state.value
                 renderer.setQuality(after.quality)
+                renderer.setGlassReflectivity(s.glassReflectivity)
                 if (before.settings.aspectRatio != s.aspectRatio || before.quality != after.quality ||
                     before.settings.saveRawWithJpeg != s.saveRawWithJpeg || before.settings.preferCamera2 != s.preferCamera2 ||
                     before.settings.videoResolution != s.videoResolution || before.settings.videoFps != s.videoFps ||

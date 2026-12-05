@@ -72,4 +72,6 @@ data class AppSettings(
     val lastFilterId: String = FilterPreset.ORIGINAL.id,
     val volumeKeyShutter: Boolean = true,
     val mirrorFrontPhotos: Boolean = true,
+    /** Liquid Glass reflectivity & optical thickness (0.15..0.85, default 0.45 from ektogamat/apple-liquid-glass). */
+    val glassReflectivity: Float = 0.45f,
 )

@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -46,6 +47,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         val filter = stringPreferencesKey("filter")
         val volumeKey = booleanPreferencesKey("volume_key")
         val mirror = booleanPreferencesKey("mirror_front")
+        val glassReflectivity = floatPreferencesKey("glass_reflectivity")
     }
 
     override val settings: Flow<AppSettings> = context.dataStore.data
@@ -75,6 +77,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             lastFilterId = p[Keys.filter] ?: d.lastFilterId,
             volumeKeyShutter = p[Keys.volumeKey] ?: d.volumeKeyShutter,
             mirrorFrontPhotos = p[Keys.mirror] ?: d.mirrorFrontPhotos,
+            glassReflectivity = (p[Keys.glassReflectivity] ?: d.glassReflectivity).coerceIn(0.15f, 0.85f),
         )
     }
 
@@ -102,6 +105,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             p[Keys.filter] = n.lastFilterId
             p[Keys.volumeKey] = n.volumeKeyShutter
             p[Keys.mirror] = n.mirrorFrontPhotos
+            p[Keys.glassReflectivity] = n.glassReflectivity
         }
     }
 

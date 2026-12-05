@@ -155,6 +155,19 @@ fun SettingsScreen(onBack: () -> Unit, vm: SettingsViewModel = hiltViewModel()) 
                     GlassChip(m.name.lowercase().replaceFirstChar { it.uppercase() }, s.themeMode == m, { vm.update { it.copy(themeMode = m) } }, overGpuGlass = false)
                 }
             }
+            LabeledSlider(
+                label = "Liquid Glass reflectivity",
+                value = s.glassReflectivity,
+                onValueChange = { v -> vm.update { it.copy(glassReflectivity = v) } },
+                valueText = "${(s.glassReflectivity * 100).toInt()}%",
+                range = 0.15f..0.85f,
+                onReset = { vm.update { it.copy(glassReflectivity = 0.45f) } },
+            )
+            Text(
+                "Controls optical thickness, IOR 1.8 refraction, prismatic dispersion and iridescence (inspired by ektogamat/apple-liquid-glass).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
 
         Section("Device capabilities") {

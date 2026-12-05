@@ -79,9 +79,10 @@ fun LiquidPicker(
             return@LaunchedEffect
         }
         val movingRight = tr > right.value
-        val stiff = spring<Float>(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)
-        val soft = spring<Float>(dampingRatio = 0.62f, stiffness = Spring.StiffnessMediumLow)
-        val lagSpec = spring<Float>(dampingRatio = 0.55f, stiffness = Spring.StiffnessLow)
+        // Elastic capsule morph physics inspired by ektogamat/apple-liquid-glass (CustomCursor.jsx)
+        val stiff = spring<Float>(dampingRatio = 0.58f, stiffness = Spring.StiffnessMedium)
+        val soft = spring<Float>(dampingRatio = 0.50f, stiffness = Spring.StiffnessMediumLow)
+        val lagSpec = spring<Float>(dampingRatio = 0.46f, stiffness = Spring.StiffnessLow)
         coroutineScope {
             launch { left.animateTo(tl, if (movingRight) soft else stiff) }
             launch { right.animateTo(tr, if (movingRight) stiff else soft) }
@@ -170,8 +171,9 @@ private fun createMetaball(): MetaballBrush {
 }
 
 /**
- * Capsule SDF ∪ droplet SDF via polynomial smooth-min (k = 14 px) → metaball.
- * A soft top highlight sells the "glass bead" look. Premultiplied output.
+ * Capsule SDF ∪ droplet SDF via polynomial smooth-min (k = 16 px) → liquid crystal bead.
+ * Adds 3D dome clearcoat specular + subtle thin-film iridescent Fresnel rim matching
+ * `ektogamat/apple-liquid-glass` (`CustomCursor.jsx` capsule). Premultiplied output.
  */
 private const val METABALL_AGSL = """
 uniform float2 size;
@@ -195,13 +197,17 @@ float smin(float a, float b, float k) {
 half4 main(float2 p) {
     float d = sdCapsule(p, capsule);
     if (drop.z > 0.5) {
-        d = smin(d, length(p - drop.xy) - drop.z, 14.0);
+        d = smin(d, length(p - drop.xy) - drop.z, 16.0);
     }
     float a = clamp(0.5 - d, 0.0, 1.0);
+    float edgeT = clamp(1.0 + d / max((capsule.w - capsule.y) * 0.42, 4.0), 0.0, 1.0);
+    float fresnel = pow(edgeT, 2.4);
     float hy = (p.y - capsule.y) / max(capsule.w - capsule.y, 1.0);
-    float highlight = smoothstep(0.55, 0.0, hy) * 0.22;
-    half3 c = half3(color.rgb) + half3(highlight);
+    float clearcoat = smoothstep(0.45, 0.0, hy) * 0.34;
+    // Subtle iridescent rim highlight
+    float3 irid = 0.5 + 0.5 * cos(float3(0.0, 2.0, 4.0) + (p.x * 0.035 + edgeT * 3.0));
+    float3 c = color.rgb + float3(clearcoat) + mix(float3(1.0), irid, 0.45) * fresnel * 0.30;
     half alpha = half(a * color.a);
-    return half4(c * alpha, alpha);
+    return half4(half3(clamp(c, 0.0, 1.0)) * alpha, alpha);
 }
 """

@@ -6,7 +6,7 @@
 
 Kotlin · Jetpack Compose · CameraX + Camera2 · OpenGL ES 3.0 · Hilt · Clean Architecture · min SDK 24
 
-[![Android CI](https://github.com/LittleKenzy/lumen-cam/actions/workflows/android.yml/badge.svg)](https://github.com/LittleKenzy/lumen-cam/actions/workflows/android.yml)
+[![Android CI](https://github.com/rottencheeseyummy/lumen-cam/actions/workflows/android.yml/badge.svg)](https://github.com/rottencheeseyummy/lumen-cam/actions/workflows/android.yml)
 ![minSdk](https://img.shields.io/badge/minSdk-24-3DDC84)
 ![targetSdk](https://img.shields.io/badge/targetSdk-36-3DDC84)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.3-7F52FF)
@@ -72,11 +72,11 @@ Legend: ✅ implemented & compiled · 🧪 verified on emulator (API 37) · ⚠�
 | Time-lapse | 15× with frame decimation | ✅ |
 | Live Photos | Rolling **encoded** ring buffer (1.5 s pre-roll) + 1.5 s post-roll embedded into a **single Android Motion Photo 1.0 `.jpg`** (XMP `GCamera:MotionPhoto` + appended MP4), hold to play in Lumen Cam & system galleries | ✅ 🧪 |
 
-### 4 · Liquid Glass UI
-* GPU glass over the camera: SDF rounded boxes → metaball smooth-min → refraction + dispersion + Fresnel rim (`composite.frag`). ✅ 🧪
+### 4 · Apple Liquid Glass UI (optical model from [`ektogamat/apple-liquid-glass`](https://github.com/ektogamat/apple-liquid-glass))
+* GPU glass over the camera: analytical SDF rounded boxes → metaball smooth-min → 3D hemispherical bevel normal → **Snell's Law refraction (`IOR = 1.8`)** through crystal-clear transmission + **5-band spectral chromatic dispersion** + **thin-film iridescence (`iridescence = 0.9`)** + **clearcoat specular (`clearcoat = 0.4`, `roughness = 0.05`)** + drifting studio key/rim lights (`composite.frag`) + user-tunable **Liquid Glass reflectivity** slider in Settings. ✅ 🧪
 * Ambient backdrop: letterbox areas show a dimmed, blurred cover-fit of the frame, so glass always has something to bend. ✅ 🧪
-* Compose glass elsewhere: AGSL `RuntimeShader` sheen on API 33+, gradient fallback below. ✅
-* **Metaball mode switcher** (`LiquidPicker`): spring-physics capsule with asymmetric edge springs + a lagging droplet merged with an AGSL smooth-min. ✅ 🧪
+* Compose glass elsewhere: AGSL `RuntimeShader` with 3D pillow bevel, Fresnel iridescence and clearcoat sheen on API 33+, iridescent rim gradient fallback below. ✅
+* **Metaball mode switcher** (`LiquidPicker`): elastic spring-physics liquid crystal capsule + lagging droplet merged with an AGSL smooth-min, 3D dome clearcoat and iridescent Fresnel rim. ✅ 🧪
 * Spring shutter morph (photo disc → red disc → recording square), press scaling, haptics, shutter sounds. ✅
 * Icons counter-rotate with device orientation (UI stays portrait-locked like iOS). ✅
 
@@ -173,7 +173,7 @@ lumen-cam/
 Requirements: **JDK 17+** (Android Studio's bundled JBR works), Android SDK with platform **36**.
 
 ```bash
-git clone https://github.com/LittleKenzy/lumen-cam.git
+git clone https://github.com/rottencheeseyummy/lumen-cam.git
 cd lumen-cam
 ./gradlew testDebugUnitTest      # domain unit tests (tone curve + tier classifier), < 1 min
 ./gradlew :app:assembleDebug     # app/build/outputs/apk/debug/app-debug.apk
@@ -197,4 +197,4 @@ Everything major can be switched off in `FeatureFlags` (`core/domain/.../Feature
 
 ## License
 
-MIT © LittleKenzy
+MIT © rottencheeseyummy

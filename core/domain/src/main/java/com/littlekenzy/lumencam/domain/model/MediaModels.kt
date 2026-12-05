@@ -42,6 +42,13 @@ data class GeoLocation(val latitude: Double, val longitude: Double, val altitude
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
+enum class ShutterSoundStyle(val label: String) {
+    CLASSIC("Classic"),
+    SOFT("Soft"),
+    CRISP("Crisp"),
+    SYSTEM("System"),
+}
+
 enum class ExportQuality(val label: String, val jpegQuality: Int, val maxLongEdge: Int) {
     MAXIMUM("Maximum", 100, Int.MAX_VALUE),
     HIGH("High", 92, Int.MAX_VALUE),
@@ -63,6 +70,9 @@ data class AppSettings(
     val videoResolution: VideoResolution = VideoResolution.FHD,
     val videoFps: Int = 30,
     val shutterSound: Boolean = true,
+    val shutterSoundStyle: ShutterSoundStyle = ShutterSoundStyle.CLASSIC,
+    /** Perceptual shutter volume (0.10..1.00, default 0.55 — balanced, neither harsh nor faint). */
+    val shutterVolume: Float = 0.55f,
     val haptics: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val showPerformanceHud: Boolean = false,

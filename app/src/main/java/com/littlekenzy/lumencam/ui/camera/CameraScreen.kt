@@ -1,7 +1,6 @@
 package com.littlekenzy.lumencam.ui.camera
 
 import android.content.Context
-import android.media.MediaActionSound
 import android.view.HapticFeedbackConstants
 import android.view.OrientationEventListener
 import android.view.Surface
@@ -120,6 +119,7 @@ import com.littlekenzy.lumencam.rendering.GlassTint
 import com.littlekenzy.lumencam.rendering.PreviewRect
 import com.littlekenzy.lumencam.ui.permissions.CameraPermissionGate
 import com.littlekenzy.lumencam.ui.permissions.Permissions
+import com.littlekenzy.lumencam.util.ShutterSoundEngine
 import com.littlekenzy.lumencam.ui.permissions.findActivity
 import kotlin.math.abs
 
@@ -183,8 +183,8 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
         onDispose { listener.disable() }
     }
 
-    // ---- feedback: shutter sound + haptics ---------------------------------------------
-    val sound = remember { MediaActionSound().apply { load(MediaActionSound.SHUTTER_CLICK) } }
+    // ---- feedback: customizable shutter sound + haptics ---------------------------------
+    val sound = remember { ShutterSoundEngine(context) }
     DisposableEffect(Unit) { onDispose { sound.release() } }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     val settingsState by rememberUpdatedState(state.settings)
@@ -193,11 +193,11 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
             val s = settingsState
             when (e) {
                 CameraEvent.ShutterFeedback -> {
-                    if (s.shutterSound) sound.play(MediaActionSound.SHUTTER_CLICK)
+                    if (s.shutterSound) sound.playShutter(s.shutterSoundStyle, s.shutterVolume)
                     if (s.haptics) view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 }
-                CameraEvent.RecordStartFeedback -> if (s.shutterSound) sound.play(MediaActionSound.START_VIDEO_RECORDING)
-                CameraEvent.RecordStopFeedback -> if (s.shutterSound) sound.play(MediaActionSound.STOP_VIDEO_RECORDING)
+                CameraEvent.RecordStartFeedback -> if (s.shutterSound) sound.playRecordStart(s.shutterSoundStyle, s.shutterVolume)
+                CameraEvent.RecordStopFeedback -> if (s.shutterSound) sound.playRecordStop(s.shutterSoundStyle, s.shutterVolume)
                 CameraEvent.RequestMicPermission -> if (!Permissions.granted(context, Permissions.MIC)) micLauncher.launch(Permissions.MIC)
                 is CameraEvent.LightHaptic -> if (s.haptics) view.performHapticFeedback(
                     if (e.strong) HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.CLOCK_TICK,

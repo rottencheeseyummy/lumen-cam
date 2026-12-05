@@ -13,6 +13,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.littlekenzy.lumencam.domain.model.AppSettings
 import com.littlekenzy.lumencam.domain.model.AspectRatioMode
 import com.littlekenzy.lumencam.domain.model.DeviceTier
+import com.littlekenzy.lumencam.domain.model.ShutterSoundStyle
 import com.littlekenzy.lumencam.domain.model.StabilizationMode
 import com.littlekenzy.lumencam.domain.model.ThemeMode
 import com.littlekenzy.lumencam.domain.model.VideoResolution
@@ -38,6 +39,8 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         val videoRes = stringPreferencesKey("video_res")
         val videoFps = intPreferencesKey("video_fps")
         val shutterSound = booleanPreferencesKey("shutter_sound")
+        val shutterSoundStyle = stringPreferencesKey("shutter_sound_style")
+        val shutterVolume = floatPreferencesKey("shutter_volume")
         val haptics = booleanPreferencesKey("haptics")
         val theme = stringPreferencesKey("theme")
         val hud = booleanPreferencesKey("perf_hud")
@@ -68,6 +71,8 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             videoResolution = p[Keys.videoRes]?.let { enumOrNull<VideoResolution>(it) } ?: d.videoResolution,
             videoFps = p[Keys.videoFps] ?: d.videoFps,
             shutterSound = p[Keys.shutterSound] ?: d.shutterSound,
+            shutterSoundStyle = p[Keys.shutterSoundStyle]?.let { enumOrNull<ShutterSoundStyle>(it) } ?: d.shutterSoundStyle,
+            shutterVolume = (p[Keys.shutterVolume] ?: d.shutterVolume).coerceIn(0.10f, 1.0f),
             haptics = p[Keys.haptics] ?: d.haptics,
             themeMode = p[Keys.theme]?.let { enumOrNull<ThemeMode>(it) } ?: d.themeMode,
             showPerformanceHud = p[Keys.hud] ?: d.showPerformanceHud,
@@ -96,6 +101,8 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             p[Keys.videoRes] = n.videoResolution.name
             p[Keys.videoFps] = n.videoFps
             p[Keys.shutterSound] = n.shutterSound
+            p[Keys.shutterSoundStyle] = n.shutterSoundStyle.name
+            p[Keys.shutterVolume] = n.shutterVolume.coerceIn(0.10f, 1.0f)
             p[Keys.haptics] = n.haptics
             p[Keys.theme] = n.themeMode.name
             p[Keys.hud] = n.showPerformanceHud

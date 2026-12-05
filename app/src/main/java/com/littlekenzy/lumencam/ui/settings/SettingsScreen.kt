@@ -25,8 +25,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -43,11 +45,13 @@ import com.littlekenzy.lumencam.designsystem.components.LabeledSlider
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
 import com.littlekenzy.lumencam.domain.model.CameraCapabilities
 import com.littlekenzy.lumencam.domain.model.DeviceTier
+import com.littlekenzy.lumencam.domain.model.ShutterSoundStyle
 import com.littlekenzy.lumencam.domain.model.StabilizationMode
 import com.littlekenzy.lumencam.domain.model.ThemeMode
 import com.littlekenzy.lumencam.domain.model.VideoResolution
 import com.littlekenzy.lumencam.rendering.vulkan.VulkanPreviewRenderer
 import com.littlekenzy.lumencam.ui.permissions.Permissions
+import com.littlekenzy.lumencam.util.ShutterSoundEngine
 import kotlin.math.roundToInt
 
 @Composable
@@ -60,6 +64,8 @@ fun SettingsScreen(
     val s by vm.settings.collectAsStateWithLifecycle()
     val profile by vm.profile.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val previewSound = remember { ShutterSoundEngine(context) }
+    DisposableEffect(Unit) { onDispose { previewSound.release() } }
     LaunchedEffect(Unit) { vm.loadProfile() }
     val locationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
         vm.update { it.copy(geotag = r.values.any { granted -> granted }) }
@@ -151,6 +157,63 @@ fun SettingsScreen(
             ToggleRow("Grid", s.showGrid) { v -> vm.update { it.copy(showGrid = v) } }
             ToggleRow("Level", s.showLevel) { v -> vm.update { it.copy(showLevel = v) } }
             ToggleRow("Shutter sound", s.shutterSound) { v -> vm.update { it.copy(shutterSound = v) } }
+            if (s.shutterSound) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ShutterSoundStyle.entries.forEach { style ->
+                        GlassChip(
+                            text = style.label,
+                            selected = s.shutterSoundStyle == style,
+                            onClick = {
+                                vm.update { it.copy(shutterSoundStyle = style) }
+                                previewSound.playShutter(style, s.shutterVolume)
+                            },
+                            overGpuGlass = false,
+                        )
+                    }
+                }
+                if (s.shutterSoundStyle != ShutterSoundStyle.SYSTEM) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            LabeledSlider(
+                                label = "Shutter volume",
+                                value = s.shutterVolume,
+                                onValueChange = { v -> vm.update { it.copy(shutterVolume = v) } },
+                                valueText = "${(s.shutterVolume * 100).roundToInt()}%",
+                                range = 0.10f..1.0f,
+                                onReset = {
+                                    vm.update { it.copy(shutterVolume = 0.55f) }
+                                    previewSound.playShutter(s.shutterSoundStyle, 0.55f)
+                                },
+                            )
+                        }
+                        GlassChip(
+                            text = "Test",
+                            selected = false,
+                            onClick = { previewSound.playShutter(s.shutterSoundStyle, s.shutterVolume) },
+                            overGpuGlass = false,
+                        )
+                    }
+                }
+                Text(
+                    when (s.shutterSoundStyle) {
+                        ShutterSoundStyle.CLASSIC -> "Balanced mirrorless mechanical click — clear without being harsh."
+                        ShutterSoundStyle.SOFT -> "Quiet rangefinder leaf click for discrete indoor or street shooting."
+                        ShutterSoundStyle.CRISP -> "Snappy DSLR mechanical shutter with tactile bite."
+                        ShutterSoundStyle.SYSTEM -> "Uses Android's built-in system camera sound (fixed device volume)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             ToggleRow("Haptics", s.haptics) { v -> vm.update { it.copy(haptics = v) } }
             ToggleRow("Volume keys take photos", s.volumeKeyShutter) { v -> vm.update { it.copy(volumeKeyShutter = v) } }
         }

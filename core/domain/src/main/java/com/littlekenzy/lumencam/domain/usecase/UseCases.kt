@@ -2,6 +2,7 @@ package com.littlekenzy.lumencam.domain.usecase
 
 import com.littlekenzy.lumencam.domain.camera.CameraController
 import com.littlekenzy.lumencam.domain.camera.LivePhotoRecorder
+import com.littlekenzy.lumencam.domain.media.MotionPhotoCodec
 import com.littlekenzy.lumencam.domain.model.AppSettings
 import com.littlekenzy.lumencam.domain.model.CameraCapabilities
 import com.littlekenzy.lumencam.domain.model.CaptureMode
@@ -88,7 +89,11 @@ class CapturePhotoUseCase(
         val liveJob = liveRecorder?.takeIf { it.isArmed.value }?.let { rec ->
             async {
                 val clip = File(cacheDir(), "live_${System.nanoTime()}.mp4")
-                if (rec.capture(clip, request.renderedFrameRotation)) clip else null
+                val shutterUs = rec.capture(clip, request.renderedFrameRotation)
+                if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
+                    clip.delete()
+                    null
+                }
             }
         }
 
@@ -128,7 +133,25 @@ class CapturePhotoUseCase(
             processor.stampExif(finalJpeg, geo)
         }
 
-        val saved = media.saveImage(finalJpeg, "$baseName.jpg", "image/jpeg", photo.timestampMs)
+        // Embed Live Photo MP4 inside the JPEG as a single Android Motion Photo 1.0 file
+        // (no separate .mp4 file polluting the gallery).
+        val liveClip = liveJob?.await()
+        val saved = if (liveClip != null) {
+            val (clipFile, shutterUs) = liveClip
+            val merged = File(cacheDir(), "${baseName}$MOTION_SUFFIX.jpg")
+            try {
+                MotionPhotoCodec.embed(finalJpeg, clipFile, merged, presentationTimestampUs = shutterUs)
+                media.saveImage(merged, "${baseName}$MOTION_SUFFIX.jpg", "image/jpeg", photo.timestampMs)
+            } catch (_: Throwable) {
+                // Fall back to saving the plain JPEG if embedding fails for any reason.
+                media.saveImage(finalJpeg, "$baseName.jpg", "image/jpeg", photo.timestampMs)
+            } finally {
+                clipFile.delete()
+                merged.delete()
+            }
+        } else {
+            media.saveImage(finalJpeg, "$baseName.jpg", "image/jpeg", photo.timestampMs)
+        }
         finalJpeg.delete()
 
         val rawUri = photo.rawFile?.let { raw ->
@@ -137,16 +160,11 @@ class CapturePhotoUseCase(
                 .getOrNull()
         }
 
-        val liveUri = liveJob?.await()?.let { clip ->
-            runCatching { media.saveVideo(clip, "$baseName$LIVE_SUFFIX.mp4", photo.timestampMs).uri }
-                .also { clip.delete() }
-                .getOrNull()
-        }
-
-        saved.copy(rawUri = rawUri, liveVideoUri = liveUri)
+        saved.copy(rawUri = rawUri)
     }
 
     companion object {
+        const val MOTION_SUFFIX = "_MP"
         const val LIVE_SUFFIX = "_LIVE"
     }
 }

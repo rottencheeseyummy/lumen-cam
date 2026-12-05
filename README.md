@@ -70,7 +70,7 @@ Legend: ✅ implemented & compiled · 🧪 verified on emulator (API 37) · ⚠�
 | Video | GPU-recorded H.264 + AAC (MediaCodec + MediaMuxer), pause/resume, 30/60 fps | ✅ 🧪 |
 | Slow motion | Max AE frame rate, timestamps stretched to 30 fps playback (2×/4×) | ✅ ⚠️ |
 | Time-lapse | 15× with frame decimation | ✅ |
-| Live Photos | Rolling **encoded** ring buffer (1.5 s pre-roll) + 1.5 s post-roll muxed next to the JPEG, long-press to play | ✅ 🧪 (clip + badge) ⚠️ (device fps) |
+| Live Photos | Rolling **encoded** ring buffer (1.5 s pre-roll) + 1.5 s post-roll embedded into a **single Android Motion Photo 1.0 `.jpg`** (XMP `GCamera:MotionPhoto` + appended MP4), hold to play in Lumen Cam & system galleries | ✅ 🧪 |
 
 ### 4 · Liquid Glass UI
 * GPU glass over the camera: SDF rounded boxes → metaball smooth-min → refraction + dispersion + Fresnel rim (`composite.frag`). ✅ 🧪

@@ -1,5 +1,6 @@
 package com.littlekenzy.lumencam.ui.gallery
 
+import android.content.Context
 import android.graphics.Matrix
 import android.net.Uri
 import android.view.TextureView
@@ -25,6 +26,13 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.littlekenzy.lumencam.domain.media.MotionPhotoCodec
+import com.littlekenzy.lumencam.domain.model.MediaItem as GalleryMediaItem
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 
 /**
  * Full video player with transport controls for [MediaType.VIDEO] items.
@@ -66,20 +74,45 @@ fun VideoPlayer(
 }
 
 /**
- * TextureView-backed Live Photo motion player.
+ * TextureView-backed Live Photo / Android Motion Photo motion player.
  *
- * Uses [TextureView] instead of [PlayerView]'s default SurfaceView so it composites
- * cleanly inside HorizontalPager / LazyVerticalGrid without Z-order punch-holes,
- * clipping artefacts or touch interception. When mounted on the active viewer page
- * with [playing] toggled from false -> true, ExoPlayer is already prepared and starts
- * moving immediately with a smooth cross-fade once the first frame renders.
+ * Accepts either a single-file Android Motion Photo ([GalleryMediaItem.isMotionPhoto], where
+ * the MP4 is embedded inside the JPEG after EOI) or a legacy companion clip URI. Embedded
+ * clips are extracted lazily into private app cache (never creating a separate MediaStore
+ * video) and pre-buffered on the active viewer page so holding starts motion immediately.
  */
 @Composable
 fun LivePhotoOverlay(
-    uri: String,
+    item: GalleryMediaItem,
     playing: Boolean,
     modifier: Modifier = Modifier,
     fillCrop: Boolean = false,
+) {
+    val context = LocalContext.current
+    var resolvedUri by remember(item.id, item.sizeBytes, item.liveVideoUri) {
+        mutableStateOf(item.liveVideoUri?.let(Uri::parse))
+    }
+
+    LaunchedEffect(item.id, item.sizeBytes, item.isMotionPhoto, item.liveVideoUri) {
+        if (resolvedUri == null && item.isMotionPhoto) {
+            resolvedUri = withContext(Dispatchers.IO) {
+                runCatching {
+                    extractMotionMp4(context, item.uri, "${item.id}_${item.sizeBytes}")
+                }.getOrNull()
+            }
+        }
+    }
+
+    val uri = resolvedUri ?: return
+    LiveTexturePlayer(uri = uri, playing = playing, modifier = modifier, fillCrop = fillCrop)
+}
+
+@Composable
+private fun LiveTexturePlayer(
+    uri: Uri,
+    playing: Boolean,
+    modifier: Modifier,
+    fillCrop: Boolean,
 ) {
     val context = LocalContext.current
     var hasRenderedFrame by remember(uri) { mutableStateOf(false) }
@@ -89,7 +122,7 @@ fun LivePhotoOverlay(
 
     val player = remember(uri) {
         ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(Uri.parse(uri)))
+            setMediaItem(MediaItem.fromUri(uri))
             repeatMode = Player.REPEAT_MODE_ONE
             volume = 0f
             playWhenReady = playing
@@ -158,6 +191,57 @@ fun LivePhotoOverlay(
             if (videoW > 0 && videoH > 0) applyTextureTransform(tv, videoW, videoH, fillCrop)
         },
     )
+}
+
+/** Extracts the appended MP4 from an Android Motion Photo into private app cache. */
+private fun extractMotionMp4(context: Context, contentUri: String, cacheKey: String): Uri? {
+    val dir = File(context.cacheDir, "motion_cache").apply { mkdirs() }
+    val out = File(dir, "mp_$cacheKey.mp4")
+    if (out.isFile && out.length() > 1024L) {
+        out.setLastModified(System.currentTimeMillis())
+        return Uri.fromFile(out)
+    }
+    val parsed = Uri.parse(contentUri)
+    val head = ByteArray(128 * 1024)
+    val headLen = context.contentResolver.openInputStream(parsed)?.use { input ->
+        var total = 0
+        while (total < head.size) {
+            val n = input.read(head, total, head.size - total)
+            if (n <= 0) break
+            total += n
+        }
+        total
+    } ?: return null
+    val mp4Len = MotionPhotoCodec.findMp4Length(if (headLen == head.size) head else head.copyOf(headLen)) ?: return null
+
+    val ok = context.contentResolver.openFileDescriptor(parsed, "r")?.use { pfd ->
+        FileInputStream(pfd.fileDescriptor).use { fis ->
+            val totalSize = pfd.statSize.takeIf { it > 0L } ?: fis.channel.size()
+            if (totalSize <= mp4Len) return@use false
+            fis.channel.position(totalSize - mp4Len)
+            val tmp = File(dir, "mp_$cacheKey.tmp")
+            try {
+                FileOutputStream(tmp).use { fos ->
+                    val buf = ByteArray(64 * 1024)
+                    var remaining = mp4Len
+                    while (remaining > 0L) {
+                        val n = fis.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                        if (n <= 0) break
+                        fos.write(buf, 0, n)
+                        remaining -= n
+                    }
+                    if (remaining != 0L) return@use false
+                }
+                if (out.exists()) out.delete()
+                tmp.renameTo(out)
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
+        }
+    } ?: false
+    if (!ok) return null
+    dir.listFiles()?.filter { it.extension == "mp4" }?.sortedByDescending { it.lastModified() }?.drop(12)?.forEach { it.delete() }
+    return Uri.fromFile(out)
 }
 
 private fun applyTextureTransform(view: TextureView, videoW: Int, videoH: Int, fillCrop: Boolean) {

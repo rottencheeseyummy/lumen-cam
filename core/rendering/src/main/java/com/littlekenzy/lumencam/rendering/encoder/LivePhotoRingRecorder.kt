@@ -108,8 +108,8 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
         }
     }
 
-    override suspend fun capture(output: File, orientationHint: Int, postRollMs: Long): Boolean {
-        if (!_armed.value) return false
+    override suspend fun capture(output: File, orientationHint: Int, postRollMs: Long): Long? {
+        if (!_armed.value) return null
         activeCaptures++
         val snapshot = try {
             // Anchor in the encoder's own PTS domain so OEM encoders that offset or rebase
@@ -132,32 +132,33 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
                 }
             }
             synchronized(lock) {
-                val f = format ?: return false
-                if (ring.isEmpty()) return false
+                val f = format ?: return null
+                if (ring.isEmpty()) return null
                 val newest = ring.last().ptsUs
                 val anchor = anchorPtsUs ?: (newest - postRollMs * 1000).coerceAtLeast(ring.first().ptsUs)
                 val endUs = (anchor + postRollMs * 1000).coerceAtMost(newest)
                 val startKey = ring.lastOrNull { it.isKey && it.ptsUs <= anchor - preRollUs }
                     ?: ring.firstOrNull { it.isKey && it.ptsUs <= endUs }
                     ?: ring.firstOrNull { it.isKey }
-                    ?: return false
+                    ?: return null
                 val upper = if (endUs <= startKey.ptsUs) newest else endUs
                 val clip = ring.filter { it.ptsUs >= startKey.ptsUs && it.ptsUs <= upper }
                     .ifEmpty { ring.filter { it.ptsUs >= startKey.ptsUs } }
-                if (clip.isEmpty()) return false
-                f to clip
+                if (clip.isEmpty()) return null
+                Triple(f, clip, anchor)
             }
         } finally {
             activeCaptures--
         }
-        val (fmt, clip) = snapshot
+        val (fmt, clip, anchor) = snapshot
+        val base = clip.first().ptsUs
+        val shutterOffsetUs = (anchor - base).coerceAtLeast(0L)
         return withContext(Dispatchers.IO) {
             runCatching {
                 val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                 muxer.setOrientationHint(((orientationHint % 360) + 360) % 360)
                 val track = muxer.addTrack(fmt)
                 muxer.start()
-                val base = clip.first().ptsUs
                 var lastPts = -1L
                 val info = MediaCodec.BufferInfo()
                 for (s in clip) {
@@ -168,8 +169,8 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
                 }
                 muxer.stop()
                 muxer.release()
-                true
-            }.onFailure { Log.w("LivePhoto", "mux failed", it); output.delete() }.getOrDefault(false)
+                shutterOffsetUs
+            }.onFailure { Log.w("LivePhoto", "mux failed", it); output.delete() }.getOrNull()
         }
     }
 }

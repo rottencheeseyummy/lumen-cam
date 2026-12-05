@@ -254,9 +254,8 @@ private fun GalleryCell(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
         )
-        val liveUri = item.liveVideoUri
-        if (playingLive && liveUri != null) {
-            LivePhotoOverlay(liveUri, playing = true, modifier = Modifier.fillMaxSize(), fillCrop = true)
+        if (playingLive && item.isLive) {
+            LivePhotoOverlay(item = item, playing = true, modifier = Modifier.fillMaxSize(), fillCrop = true)
         }
         Box(
             Modifier

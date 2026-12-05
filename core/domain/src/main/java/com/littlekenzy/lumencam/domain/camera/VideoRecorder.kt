@@ -57,7 +57,8 @@ interface LivePhotoRecorder {
 
     /**
      * Writes pre-roll + post-roll to [output]. [orientationHint] is the clockwise rotation
-     * written into the MP4. Returns false if not armed / no frames.
+     * written into the MP4. Returns the shutter presentation timestamp (µs) inside the clip,
+     * or null if not armed / no frames.
      */
-    suspend fun capture(output: File, orientationHint: Int, postRollMs: Long = 1500L): Boolean
+    suspend fun capture(output: File, orientationHint: Int, postRollMs: Long = 1500L): Long?
 }

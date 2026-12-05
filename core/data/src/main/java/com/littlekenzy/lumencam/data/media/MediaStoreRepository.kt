@@ -159,7 +159,7 @@ class MediaStoreRepository(private val context: Context) : MediaRepository {
         return out
     }
 
-    /** Attaches Live Photo clips and DNG twins to their JPEG and hides them from the grid. */
+    /** Attaches legacy Live Photo clips and DNG twins to their JPEG and flags Motion Photos. */
     private fun pair(all: List<MediaItem>): List<MediaItem> {
         fun base(name: String) = name.substringBeforeLast('.')
         val live = all.filter { it.type == MediaType.VIDEO && base(it.displayName).endsWith(LIVE_SUFFIX) }
@@ -172,10 +172,14 @@ class MediaStoreRepository(private val context: Context) : MediaRepository {
             .map { item ->
                 if (item.type == MediaType.PHOTO && !item.isRaw) {
                     val b = base(item.displayName)
+                    val rawBase = b.removeSuffix(MOTION_SUFFIX)
+                    val motion = b.endsWith(MOTION_SUFFIX, ignoreCase = true) ||
+                        item.displayName.startsWith("MVIMG_", ignoreCase = true)
                     item.copy(
+                        isMotionPhoto = motion,
                         liveVideoUri = live[b]?.uri,
-                        rawCompanionUri = raws[b]?.uri,
-                        isRaw = raws.containsKey(b),
+                        rawCompanionUri = raws[b]?.uri ?: raws[rawBase]?.uri,
+                        isRaw = raws.containsKey(b) || raws.containsKey(rawBase),
                     )
                 } else item
             }
@@ -221,6 +225,7 @@ class MediaStoreRepository(private val context: Context) : MediaRepository {
     companion object {
         const val ALBUM = "Lumen Cam"
         val RELATIVE_PATH = "${Environment.DIRECTORY_DCIM}/$ALBUM/"
+        const val MOTION_SUFFIX = "_MP"
         const val LIVE_SUFFIX = "_LIVE"
     }
 }

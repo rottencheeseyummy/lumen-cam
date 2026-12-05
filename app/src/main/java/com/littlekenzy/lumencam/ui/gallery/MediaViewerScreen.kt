@@ -168,7 +168,7 @@ fun MediaViewerScreen(
                     Text("%.1f MB · %s".format(current.sizeBytes / 1_048_576f, current.mimeType))
                     if (current.type == MediaType.VIDEO) Text("Duration ${formatDuration(current.durationMs)}")
                     if (current.rawCompanionUri != null) Text("RAW (DNG) companion saved")
-                    if (current.isLive) Text("Live Photo motion clip attached")
+                    if (current.isLive) Text("Motion Photo (embedded video)")
                 }
             },
             confirmButton = { TextButton(onClick = { showInfo = false }) { Text("OK") } },
@@ -267,10 +267,9 @@ private fun ZoomablePhoto(
                     translationY = offset.y
                 },
         )
-        val liveUri = item.liveVideoUri
-        if (liveUri != null && (isCurrentPage || playLive)) {
+        if (item.isLive && (isCurrentPage || playLive)) {
             LivePhotoOverlay(
-                uri = liveUri,
+                item = item,
                 playing = playLive,
                 modifier = Modifier
                     .fillMaxSize()

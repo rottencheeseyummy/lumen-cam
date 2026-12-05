@@ -20,10 +20,12 @@ data class MediaItem(
     /** True when this entry is a DNG, or a JPEG that has a sibling DNG. */
     val isRaw: Boolean = false,
     val rawCompanionUri: String? = null,
-    /** Motion clip of a Live Photo (hidden from the grid, attached to its still). */
+    /** True when this JPEG is an Android Motion Photo (MP4 embedded after JPEG EOI). */
+    val isMotionPhoto: Boolean = false,
+    /** Legacy companion motion clip URI (if an older split _LIVE.mp4 exists). */
     val liveVideoUri: String? = null,
 ) {
-    val isLive: Boolean get() = liveVideoUri != null
+    val isLive: Boolean get() = isMotionPhoto || liveVideoUri != null
 }
 
 /** Result of a saved capture. */

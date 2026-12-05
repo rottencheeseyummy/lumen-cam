@@ -37,6 +37,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -111,6 +112,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private val inputs = HashMap<Long, Input>()
     private var active: Input? = null
     private val nextId = AtomicLong(1)
+    private val uiRenderPending = AtomicBoolean(false)
+    @Volatile private var lastCameraDrawNs = 0L
     private var hasFrame = false
     private val texMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val uvMatrix = FloatArray(16)
@@ -191,6 +194,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
 
     fun attachWindow(surface: Surface, width: Int, height: Int) = handler.post {
         val core = egl ?: return@post
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            runCatching { surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+        }
         window?.let { core.releaseSurface(it) }
         window = runCatching { core.createWindowSurface(surface) }.getOrNull()
         windowW = width
@@ -242,7 +248,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     }
 
     fun setGlassRegions(regions: List<GlassRegion>) {
-        glassRegions = regions.take(8)
+        val clamped = regions.take(8)
+        if (clamped == glassRegions) return
+        glassRegions = clamped
         requestRender()
     }
 
@@ -307,7 +315,15 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     }
 
     fun requestRender() {
-        handler.post { drawFrame(newCameraFrame = false) }
+        // When the camera stream is actively delivering 30/60 fps frames, the next camera frame
+        // will pick up any UI/glass/look changes within < 33 ms — avoid extra back-to-back
+        // eglSwapBuffers calls that stall onFrameAvailable and cause preview stutter.
+        if (hasFrame && System.nanoTime() - lastCameraDrawNs < 45_000_000L) return
+        if (!uiRenderPending.compareAndSet(false, true)) return
+        handler.post {
+            uiRenderPending.set(false)
+            drawFrame(newCameraFrame = false)
+        }
     }
 
     fun release() {
@@ -398,6 +414,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         frameTimestampNs = input.st.timestamp
         if (!hasFrame) Log.d(TAG, "first frame ${input.w}x${input.h}")
         hasFrame = true
+        lastCameraDrawNs = System.nanoTime()
         drawFrame(newCameraFrame = true)
     }
 
@@ -503,10 +520,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 core.makeCurrent(target ?: pbuffer!!)
             }
 
-            // [4]+[5] frosted backdrop and on-screen composite
+            // [4]+[5] backdrop blur (1 fast 1/4-res pass — optical glass samples sharp uScene) + composite
             if (target != null && windowW > 0 && windowH > 0) {
-                val iterations = if (q.heavyShaders) 2 else 1
-                val backdrop = blur(scene, spread = 1.5f, iterations = iterations)
+                val backdrop = blur(scene, spread = 1.6f, iterations = 1)
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                 GLES30.glViewport(0, 0, windowW, windowH)
                 composite(scene, backdrop, rect, q)

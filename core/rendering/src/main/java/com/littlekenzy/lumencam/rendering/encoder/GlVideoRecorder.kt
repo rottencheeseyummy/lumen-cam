@@ -95,9 +95,18 @@ class GlVideoRecorder(
         audio?.start(muxer)
         renderer.addSink(sink)
         val ticker = scope.launch {
+            var lastSec = -1L
+            var lastPaused = false
             while (isActive) {
-                _state.value = RecordingState.Recording(clock.elapsedMsForUi(), clock.paused)
-                delay(200)
+                val ms = clock.elapsedMsForUi()
+                val sec = ms / 1000L
+                val paused = clock.paused
+                if (sec != lastSec || paused != lastPaused) {
+                    lastSec = sec
+                    lastPaused = paused
+                    _state.value = RecordingState.Recording(ms, paused)
+                }
+                delay(250)
             }
         }
         session = Session(spec, muxer, video, audio, clock, sink, ticker)

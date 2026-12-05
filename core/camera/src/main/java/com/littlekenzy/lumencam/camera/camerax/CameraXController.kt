@@ -218,7 +218,20 @@ class CameraXController(
                 CaptureMode.PHOTO -> if (config.livePhoto) CameraMath.pickSmoothPhotoFpsRange(caps.aeFpsRanges) else null
                 else -> null
             }
-            fpsRange?.let { extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it.toRange()) }
+            fpsRange?.let {
+                val range = it.toRange()
+                // Set BOTH CameraX's target frame rate and Camera2 AE range so OEM HALs
+                // don't override our 30/60 fps floor with a variable 7-30 fps preview range.
+                previewBuilder.setTargetFrameRate(range)
+                extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+            }
+            if (config.mode.isVideo) {
+                // Switch the hardware ISP to its low-latency video pipeline (avoids heavy still-ISP stalls).
+                extender.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_CAPTURE_INTENT,
+                    CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD,
+                )
+            }
             // Hardware EIS only for STANDARD; our gyro EIS replaces it (never double-stabilise).
             if (config.mode.isVideo && caps.supportsVideoStabilization) {
                 extender.setCaptureRequestOption(

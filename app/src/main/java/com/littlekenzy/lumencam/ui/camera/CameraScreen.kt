@@ -287,6 +287,7 @@ private fun CameraScreen(vm: CameraViewModel, onOpenGallery: () -> Unit, onOpenS
                 onFlash = vm::onCycleFlash,
                 onHdr = vm::onToggleHdr,
                 onLive = vm::onToggleLivePhoto,
+                onVideoFps = vm::onToggleVideoFps,
                 onTimer = vm::onCycleTimer,
                 onAspect = vm::onCycleAspect,
                 onSettings = onOpenSettings,
@@ -419,6 +420,7 @@ private fun TopBar(
     onFlash: () -> Unit,
     onHdr: () -> Unit,
     onLive: () -> Unit,
+    onVideoFps: () -> Unit,
     onTimer: () -> Unit,
     onAspect: () -> Unit,
     onSettings: () -> Unit,
@@ -454,6 +456,16 @@ private fun TopBar(
                 if (state.settings.livePhoto) Icons.Rounded.MotionPhotosOn else Icons.Rounded.MotionPhotosOff,
                 if (state.settings.livePhoto) "Live Photo on" else "Live Photo off",
                 onLive, size = 40.dp, iconRotation = iconRotation, active = state.liveArmed,
+            )
+        }
+        if (state.mode == CaptureMode.VIDEO && state.caps?.supports60Fps == true && state.quality.allow60FpsVideo) {
+            val fps = if (state.settings.videoFps >= 60) 60 else 30
+            GlassChip(
+                text = "$fps fps",
+                selected = fps >= 60,
+                onClick = onVideoFps,
+                contentDescription = "Video frame rate $fps fps",
+                textRotation = iconRotation,
             )
         }
         if (!state.mode.isVideo) {

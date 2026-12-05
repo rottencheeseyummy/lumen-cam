@@ -58,7 +58,7 @@ data class AppSettings(
     val geotag: Boolean = false,
     val showGrid: Boolean = true,
     val showLevel: Boolean = true,
-    val stabilization: StabilizationMode = StabilizationMode.GYRO_EIS,
+    val stabilization: StabilizationMode = StabilizationMode.STANDARD,
     val livePhoto: Boolean = false,
     val videoResolution: VideoResolution = VideoResolution.FHD,
     val videoFps: Int = 30,

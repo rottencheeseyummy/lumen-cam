@@ -61,6 +61,8 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     // Integrated orientation and smoothed path, radians.
     private val angle = DoubleArray(3)
     private val smooth = DoubleArray(3)
+    private val scratchCorr = FloatArray(3)
+    private val dampedOut = FloatArray(3)
     private var lastTs = 0L
 
     fun start() {
@@ -86,7 +88,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     }
 
     private fun reset() = synchronized(lock) {
-        angle.fill(0.0); smooth.fill(0.0); lastTs = 0L; head = 0; count = 0
+        angle.fill(0.0); smooth.fill(0.0); dampedOut.fill(0f); lastTs = 0L; head = 0; count = 0
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -125,24 +127,39 @@ class GyroStabilizer(context: Context) : SensorEventListener {
      * @param displayRotationDeg display rotation (0/90/180/270) so device axes map to screen axes.
      */
     fun correctionAt(frameTimestampNs: Long, displayRotationDeg: Int, out: FloatArray) {
-        val c = FloatArray(3)
+        val c = scratchCorr
         synchronized(lock) {
             if (count == 0) {
                 out[0] = 0f; out[1] = 0f; out[2] = 0f
                 return
             }
-            var best = (head - 1 + historySize) % historySize
-            val newest = tsHistory[best]
-            if (abs(frameTimestampNs - newest) < 200_000_000L) {
-                // Walk back to the sample closest to the frame timestamp.
-                var bestDiff = abs(newest - frameTimestampNs)
+            val latestIdx = (head - 1 + historySize) % historySize
+            val newest = tsHistory[latestIdx]
+            if (abs(frameTimestampNs - newest) < 200_000_000L && count >= 2) {
+                // Find the two samples bracketing frameTimestampNs and linearly interpolate
+                // so fast pans & hand tremors stay silky smooth without discrete sample stepping.
+                var hi = latestIdx
+                var lo = latestIdx
                 for (k in 1 until count) {
                     val idx = (head - 1 - k + historySize * 2) % historySize
-                    val diff = abs(tsHistory[idx] - frameTimestampNs)
-                    if (diff < bestDiff) { bestDiff = diff; best = idx } else if (tsHistory[idx] < frameTimestampNs) break
+                    if (tsHistory[idx] <= frameTimestampNs) {
+                        lo = idx
+                        break
+                    }
+                    hi = idx
+                    lo = idx
                 }
+                val tLo = tsHistory[lo]
+                val tHi = tsHistory[hi]
+                val frac = if (tHi > tLo) ((frameTimestampNs - tLo).toFloat() / (tHi - tLo).toFloat()).coerceIn(0f, 1f) else 1f
+                val a = corrHistory[lo]
+                val b = corrHistory[hi]
+                c[0] = a[0] + (b[0] - a[0]) * frac
+                c[1] = a[1] + (b[1] - a[1]) * frac
+                c[2] = a[2] + (b[2] - a[2]) * frac
+            } else {
+                corrHistory[latestIdx].copyInto(c)
             }
-            corrHistory[best].copyInto(c)
         }
         // Pinhole projection: yaw (about y) -> horizontal shift, pitch (about x) -> vertical.
         var dx = c[1] * focalOverWidth
@@ -155,8 +172,14 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             270 -> { val t = dx; dx = dy; dy = -t }
         }
         val limit = (1f - 1f / cropMargin) / 2f
-        out[0] = dx.coerceIn(-limit, limit)
-        out[1] = dy.coerceIn(-limit, limit)
-        out[2] = rot
+        val tx = dx.coerceIn(-limit, limit)
+        val ty = dy.coerceIn(-limit, limit)
+        // Light temporal smoothing prevents micro-jitter when gyro and camera clocks drift.
+        dampedOut[0] += (tx - dampedOut[0]) * 0.65f
+        dampedOut[1] += (ty - dampedOut[1]) * 0.65f
+        dampedOut[2] += (rot - dampedOut[2]) * 0.65f
+        out[0] = dampedOut[0]
+        out[1] = dampedOut[1]
+        out[2] = dampedOut[2]
     }
 }

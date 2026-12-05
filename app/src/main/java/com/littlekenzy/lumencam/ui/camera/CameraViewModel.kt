@@ -446,6 +446,12 @@ class CameraViewModel @Inject constructor(
         viewModelScope.launch { settingsRepo.update { it.copy(livePhoto = !it.livePhoto) } }
     }
 
+    fun onToggleVideoFps() {
+        val next = if (_state.value.settings.videoFps >= 60) 30 else 60
+        viewModelScope.launch { settingsRepo.update { it.copy(videoFps = next) } }
+        _events.tryEmit(CameraEvent.LightHaptic())
+    }
+
     fun onTogglePanel(panel: CameraPanel) {
         _state.update { it.copy(panel = if (it.panel == panel) CameraPanel.NONE else panel) }
     }

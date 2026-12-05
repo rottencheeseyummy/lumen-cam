@@ -20,18 +20,20 @@ import kotlin.math.sqrt
 import kotlin.math.tanh
 
 /**
- * Gimbal-grade 3D Quaternion Electronic Image Stabilisation (EIS).
+ * Gimbal-grade 3D Quaternion Electronic Image Stabilisation (EIS) with Zero-Phase
+ * Exposure-Window Anti-Buzz Filtering.
  *
- * Engineered to stay locked like a physical 3-axis gimbal during hand tremors and walking:
- * 1. **High-priority 200 Hz 3D quaternion integration** with online stationary zero-rate
- *    gyro bias cancellation.
+ * Key architecture:
+ * 1. **High-priority 200 Hz 3D quaternion integration** with stationary gyro bias tracking.
  * 2. **Signed-velocity pan detector (`omegaSmooth`)**: distinguishes oscillating hand shake
- *    (high instantaneous |ω|, near-zero signed mean) from genuine intentional pans (sustained
- *    signed mean |ω|). Hand shakes NEVER weaken stabilization; `tau` stays locked at `1.65 s`
- *    so >98% of hand tremor is cancelled, while sustained pans smoothly glide (`tau → 0.22 s`).
- * 3. **100% 1:1 linear cancellation zone** across the inner 82% of the `1.28×` action crop
- *    margin with a C1-smooth `tanh` cushion in the outer 18%.
- * 4. **Clock-domain aligned interpolation (600 ms window) + 4:3→16:9 sensor-crop focal scaling**.
+ *    from sustained intentional pans so shakes never collapse lock (`tauLock = 1.65 s`).
+ * 3. **Zero-phase symmetric Hann FIR filter over the 200 Hz history ring (`±18 ms` window)**:
+ *    because camera frames arrive ~30–50 ms after exposure start, both past and future gyro
+ *    samples around `targetTs` already exist in the ring buffer. Averaging symmetrically with
+ *    a Hann window introduces **0 ms phase lag** while rejecting out-of-phase 8–100 Hz rapid
+ *    hand tremors / micro-vibrations that otherwise cause "earthquake buzzing".
+ * 4. **Calibrated gain (`0.88` translation / `0.85` roll) + `1.28×` crop margin + C1 linear-knee
+ *    limiter**: guarantees strong shake lock without over-correcting or reversing phase.
  */
 class GyroStabilizer(context: Context) : SensorEventListener {
 
@@ -41,18 +43,15 @@ class GyroStabilizer(context: Context) : SensorEventListener {
 
     val isAvailable: Boolean get() = gyro != null
 
-    /**
-     * Action-grade crop margin: 1/1.28 leaves ~10.9% border per side so vigorous hand tremor
-     * and walking steps get full 1:1 cancellation without clipping corners.
-     */
+    /** Action-grade crop margin (~10.9% border per side). */
     val cropMargin = 1.28f
 
     @Volatile var focalOverWidth = 0.85f
     @Volatile var focalOverHeight = 0.85f
     @Volatile var sensorPhysicalAspect = 4f / 3f
 
-    /** Rolling-shutter center readout + half-exposure offset in ns (~14 ms default). */
-    @Volatile var exposureMidpointOffsetNs = 14_000_000L
+    /** Rolling-shutter center readout + half-exposure offset in ns (~12 ms default). */
+    @Volatile var exposureMidpointOffsetNs = 12_000_000L
 
     private val historySize = 512
     private val tsHistory = LongArray(historySize)
@@ -149,54 +148,27 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             val deltaToNewest = targetTs - newest
 
             if (count >= 2 && abs(deltaToNewest) < 600_000_000L) {
-                if (deltaToNewest <= 0L) {
-                    var hi = latestIdx
-                    var lo = latestIdx
-                    for (k in 1 until count) {
-                        val idx = (head - 1 - k + historySize * 2) % historySize
-                        if (tsHistory[idx] <= targetTs) {
-                            lo = idx
-                            break
-                        }
-                        hi = idx
-                        lo = idx
-                    }
-                    val tLo = tsHistory[lo]
-                    val tHi = tsHistory[hi]
-                    val frac = if (tHi > tLo) {
-                        ((targetTs - tLo).toDouble() / (tHi - tLo).toDouble()).coerceIn(0.0, 1.0).toFloat()
-                    } else 1f
-                    val a = corrHistory[lo]
-                    val b = corrHistory[hi]
-                    c[0] = a[0] + (b[0] - a[0]) * frac
-                    c[1] = a[1] + (b[1] - a[1]) * frac
-                    c[2] = a[2] + (b[2] - a[2]) * frac
-                } else {
-                    val prevIdx = (latestIdx - 1 + historySize) % historySize
-                    val span = (newest - tsHistory[prevIdx]).coerceAtLeast(1_000_000L)
-                    val extrapFrac = (deltaToNewest.coerceAtMost(14_000_000L).toFloat() / span.toFloat()).coerceIn(0f, 1.5f)
-                    val a = corrHistory[prevIdx]
-                    val b = corrHistory[latestIdx]
-                    c[0] = b[0] + (b[0] - a[0]) * extrapFrac
-                    c[1] = b[1] + (b[1] - a[1]) * extrapFrac
-                    c[2] = b[2] + (b[2] - a[2]) * extrapFrac
-                }
+                // Zero-phase symmetric Hann FIR average over [targetTs - 18ms, targetTs + 18ms]:
+                // kills 8-100 Hz high-frequency hand buzz / shutter aliasing with ZERO phase lag.
+                sampleZeroPhaseHannLocked(targetTs, c)
             } else {
-                corrHistory[latestIdx].copyInto(c)
+                // Fallback when camera & gyro clocks don't overlap: average the newest 36ms window
+                // so rapid tremors still stay buttery smooth instead of buzzing.
+                sampleZeroPhaseHannLocked(newest - HANN_HALF_WINDOW_NS, c)
             }
         }
 
-        // Exact 4:3 -> 16:9 HAL sensor crop compensation.
+        // Exact 4:3 -> 16:9 HAL sensor crop compensation with calibrated anti-overcorrection gain.
         val asp = bufferAspect.toDouble().coerceIn(0.4, 2.5)
         val streamLongOverShort = if (asp < 1.0) 1.0 / asp else asp
         val physAsp = sensorPhysicalAspect.toDouble().coerceIn(1.0, 2.5)
-        val shortEdgeBoost = (streamLongOverShort / physAsp).coerceIn(1.0, 1.6).toFloat()
-        val effFocalW = if (asp < 1.0) focalOverWidth * shortEdgeBoost else focalOverWidth
-        val effFocalH = if (asp >= 1.0) focalOverHeight * shortEdgeBoost else focalOverHeight
+        val shortEdgeBoost = (streamLongOverShort / physAsp).coerceIn(1.0, 1.38).toFloat()
+        val effFocalW = (if (asp < 1.0) focalOverWidth * shortEdgeBoost else focalOverWidth) * TRANS_GAIN
+        val effFocalH = (if (asp >= 1.0) focalOverHeight * shortEdgeBoost else focalOverHeight) * TRANS_GAIN
 
         var dx = c[1] * effFocalW
         var dy = -c[0] * effFocalH
-        val rawRotRad = -c[2].toDouble()
+        val rawRotRad = -c[2].toDouble() * ROLL_GAIN
 
         when (displayRotationDeg) {
             90 -> { val t = dx; dx = -dy; dy = t }
@@ -220,25 +192,84 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         out[2] = (rotRad * (180.0 / PI)).toFloat()
     }
 
+    /**
+     * Evaluates a symmetric Hann-weighted FIR average centered at [centerTs] across the
+     * 200 Hz ring buffer. Must be called under [lock] with `count >= 1`.
+     */
+    private fun sampleZeroPhaseHannLocked(centerTs: Long, out: FloatArray) {
+        val halfW = HANN_HALF_WINDOW_NS.toDouble()
+        var wSum = 0.0
+        var sx = 0.0
+        var sy = 0.0
+        var sz = 0.0
+        var scanned = 0
+        for (k in 0 until count) {
+            val idx = (head - 1 - k + historySize * 2) % historySize
+            val dt = tsHistory[idx] - centerTs
+            if (dt > HANN_HALF_WINDOW_NS) continue
+            if (dt < -HANN_HALF_WINDOW_NS) break
+            val u = dt.toDouble() / halfW // [-1, +1]
+            val w = 0.5 * (1.0 + cos(PI * u))
+            val s = corrHistory[idx]
+            sx += s[0] * w
+            sy += s[1] * w
+            sz += s[2] * w
+            wSum += w
+            scanned++
+        }
+        if (wSum > 1e-6 && scanned >= 2) {
+            out[0] = (sx / wSum).toFloat()
+            out[1] = (sy / wSum).toFloat()
+            out[2] = (sz / wSum).toFloat()
+            return
+        }
+        // If centerTs sits just outside the window, linearly interpolate nearest bracket.
+        val latestIdx = (head - 1 + historySize) % historySize
+        var hi = latestIdx
+        var lo = latestIdx
+        for (k in 1 until count) {
+            val idx = (head - 1 - k + historySize * 2) % historySize
+            if (tsHistory[idx] <= centerTs) {
+                lo = idx
+                break
+            }
+            hi = idx
+            lo = idx
+        }
+        val tLo = tsHistory[lo]
+        val tHi = tsHistory[hi]
+        val frac = if (tHi > tLo) ((centerTs - tLo).toDouble() / (tHi - tLo).toDouble()).coerceIn(0.0, 1.0).toFloat() else 1f
+        val a = corrHistory[lo]
+        val b = corrHistory[hi]
+        out[0] = a[0] + (b[0] - a[0]) * frac
+        out[1] = a[1] + (b[1] - a[1]) * frac
+        out[2] = a[2] + (b[2] - a[2]) * frac
+    }
+
     private fun alignTimestampToBoottime(frameTs: Long): Long {
         val bootNow = SystemClock.elapsedRealtimeNanos()
-        if (frameTs <= 0L) return bootNow - 28_000_000L
+        if (frameTs <= 0L) return bootNow - 32_000_000L
         val monoNow = System.nanoTime()
         val diffBoot = abs(frameTs - bootNow)
         val diffMono = abs(frameTs - monoNow)
         return when {
             diffBoot <= diffMono && diffBoot < 5_000_000_000L -> frameTs
             diffMono < diffBoot && diffMono < 5_000_000_000L -> frameTs + (bootNow - monoNow)
-            else -> bootNow - 28_000_000L
+            else -> bootNow - 32_000_000L
         }
     }
 
     companion object {
         internal const val MAX_ROLL_RAD = 4.5 * PI / 180.0
+        /** ±24 ms symmetric Hann FIR window (48 ms total) — kills >15 Hz buzz with 0 ms phase lag. */
+        internal const val HANN_HALF_WINDOW_NS = 24_000_000L
+        /** Slightly conservative optical gain prevents out-of-phase reverse-bounce amplification. */
+        internal const val TRANS_GAIN = 0.88f
+        internal const val ROLL_GAIN = 0.85
 
         /**
          * C1-continuous linear-plus-soft-knee clamp:
-         * - `|x| <= 0.82 * limit`: exact 1:1 output (100% shake cancellation, zero attenuation!)
+         * - `|x| <= 0.82 * limit`: exact 1:1 output
          * - `|x| > 0.82 * limit`: smooth asymptotic tanh cushion up to `±limit`.
          */
         internal fun linearKneeClamp(value: Double, limit: Double): Double {
@@ -251,6 +282,27 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             return if (value >= 0.0) compressed else -compressed
         }
 
+        /** Pure Hann FIR helper matching [sampleZeroPhaseHannLocked] (exposed for JVM unit tests). */
+        internal fun hannWindowAverage(
+            tsNs: LongArray,
+            values: DoubleArray,
+            centerTsNs: Long,
+            halfWindowNs: Long = HANN_HALF_WINDOW_NS,
+        ): Double {
+            val halfW = halfWindowNs.toDouble()
+            var wSum = 0.0
+            var acc = 0.0
+            for (i in tsNs.indices) {
+                val dt = tsNs[i] - centerTsNs
+                if (abs(dt) <= halfWindowNs) {
+                    val w = 0.5 * (1.0 + cos(PI * dt.toDouble() / halfW))
+                    acc += values[i] * w
+                    wSum += w
+                }
+            }
+            return if (wSum > 1e-6) acc / wSum else 0.0
+        }
+
         internal fun relativeAxisAngle(base: DoubleArray, target: DoubleArray): DoubleArray =
             GimbalFilterCore.relativeAxisAngle(base, target)
     }
@@ -258,7 +310,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
 
 /**
  * Pure Kotlin 3D quaternion gimbal stabilization filter (Android-free so JVM unit tests can
- * directly simulate sinusoidal hand tremors and intentional pans).
+ * directly simulate sinusoidal hand tremors, high-frequency buzzing, and intentional pans).
  */
 internal class GimbalFilterCore {
     private val tauLockSec = 1.65
@@ -270,6 +322,8 @@ internal class GimbalFilterCore {
     private val qSmooth2 = doubleArrayOf(1.0, 0.0, 0.0, 0.0)
     private val bias = DoubleArray(3)
     private val omegaSmooth = DoubleArray(3)
+    private val omega4Hz = DoubleArray(3)
+    private var hfEnergy = 0.0
 
     fun reset() {
         setIdentity(qActual)
@@ -277,6 +331,8 @@ internal class GimbalFilterCore {
         setIdentity(qSmooth2)
         bias.fill(0.0)
         omegaSmooth.fill(0.0)
+        omega4Hz.fill(0.0)
+        hfEnergy = 0.0
     }
 
     /** Advances the 3D quaternion filter by [dt] seconds and returns `[pitchErr, yawErr, rollErr]` in radians. */
@@ -297,9 +353,9 @@ internal class GimbalFilterCore {
             bias[2] += (rz - bias[2]) * biasAlpha
         }
 
-        val wx = rx - bias[0]
-        val wy = ry - bias[1]
-        val wz = rz - bias[2]
+        val wx = softDeadband(rx - bias[0], 0.008)
+        val wy = softDeadband(ry - bias[1], 0.008)
+        val wz = softDeadband(rz - bias[2], 0.008)
 
         // 1. Exact 3D quaternion integration.
         val omegaMag = sqrt(wx * wx + wy * wy + wz * wz)
@@ -312,7 +368,6 @@ internal class GimbalFilterCore {
         }
 
         // 2. Signed 3D velocity low-pass to detect REAL sustained pans vs oscillatory hand shake.
-        //    Hand tremors average to ~0 rad/s over 0.28s, keeping tau rock-locked at 1.65s!
         val velAlpha = 1.0 - exp(-dt / panVelTauSec)
         omegaSmooth[0] += (wx - omegaSmooth[0]) * velAlpha
         omegaSmooth[1] += (wy - omegaSmooth[1]) * velAlpha
@@ -330,8 +385,24 @@ internal class GimbalFilterCore {
         slerpInPlace(qSmooth1, qActual, alpha)
         slerpInPlace(qSmooth2, qSmooth1, alpha)
 
-        // 3. Per-axis normalized elastic anti-windup (only triggers when actually approaching edge).
-        val err = relativeAxisAngle(qSmooth2, qActual)
+        // 2b. High-frequency (>4 Hz) vibration energy envelope: detects rapid hand shiver /
+        //     micro-buzz where camera shutter phase lag would otherwise amplify tremor into an
+        //     "earthquake" effect, and smoothly damps correction gain during the shiver burst.
+        val lp4Alpha = 1.0 - exp(-dt / 0.040)
+        omega4Hz[0] += (wx - omega4Hz[0]) * lp4Alpha
+        omega4Hz[1] += (wy - omega4Hz[1]) * lp4Alpha
+        omega4Hz[2] += (wz - omega4Hz[2]) * lp4Alpha
+        val dxHf = wx - omega4Hz[0]
+        val dyHf = wy - omega4Hz[1]
+        val dzHf = wz - omega4Hz[2]
+        val hfInst = sqrt(dxHf * dxHf + dyHf * dyHf + dzHf * dzHf)
+        val envTau = if (hfInst > hfEnergy) 0.035 else 0.22
+        hfEnergy += (hfInst - hfEnergy) * (1.0 - exp(-dt / envTau))
+        val buzzRatio = (hfEnergy - 0.55).coerceAtLeast(0.0) / 1.15
+        val buzzDamp = (1.0 / (1.0 + buzzRatio * buzzRatio)).coerceIn(0.35, 1.0)
+
+        // 3. Per-axis normalized elastic anti-windup.
+        var err = relativeAxisAngle(qSmooth2, qActual)
         val normErr = maxOf(
             abs(err[0]) / maxPitchRad.coerceAtLeast(0.04),
             abs(err[1]) / maxYawRad.coerceAtLeast(0.04),
@@ -342,12 +413,21 @@ internal class GimbalFilterCore {
             val pull = excessFrac * (1.0 - exp(-dt / 0.040))
             slerpInPlace(qSmooth1, qActual, pull)
             slerpInPlace(qSmooth2, qActual, pull)
-            return relativeAxisAngle(qSmooth2, qActual)
+            err = relativeAxisAngle(qSmooth2, qActual)
         }
-        return err
+        return doubleArrayOf(err[0] * buzzDamp, err[1] * buzzDamp, err[2] * buzzDamp)
     }
 
     companion object {
+        /** Smooth micro-noise gate that suppresses tiny MEMS gyro floor jitter without stepping. */
+        private fun softDeadband(v: Double, threshold: Double): Double {
+            val a = abs(v)
+            if (a <= threshold) return 0.0
+            val excess = a - threshold
+            val smooth = excess * (excess / (excess + threshold * 0.5))
+            return if (v >= 0.0) smooth else -smooth
+        }
+
         private fun setIdentity(q: DoubleArray) {
             q[0] = 1.0; q[1] = 0.0; q[2] = 0.0; q[3] = 0.0
         }

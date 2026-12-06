@@ -130,7 +130,7 @@ data class AppSettings(
     val ltvDefaultAspect: String = "RATIO_9_16",
     val ltvAllowSlowMotion: Boolean = true,
     val ltvAllowStillHold: Boolean = true,
-    val ltvAllowBounce: Boolean = true,
+    val ltvAllowBounce: Boolean = false,
     val ltvAllowLoop: Boolean = true,
     val ltvInterpolation: String = "AUTO",
     val ltvBackgroundExport: Boolean = true,

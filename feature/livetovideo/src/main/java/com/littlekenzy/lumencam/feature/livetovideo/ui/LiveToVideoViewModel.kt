@@ -595,6 +595,7 @@ class LiveToVideoViewModel @Inject constructor(
         playbackJob = viewModelScope.launch {
             var lastWallMs = System.currentTimeMillis()
             var lastSegIndex = -1
+            var lastInHold = false
             while (isActive && _state.value.playing) {
                 val now = System.currentTimeMillis()
                 val dtUs = ((now - lastWallMs).coerceIn(16L, 100L)) * 1000L
@@ -618,14 +619,17 @@ class LiveToVideoViewModel @Inject constructor(
                     val videoPath = seg.source.videoFilePath.takeIf { !seg.source.stillOnlyFallback }
                     val stillUri = seg.source.stillUri ?: seg.source.sourceUri.takeIf { seg.source.stillOnlyFallback }
                     val inHold = sample.inStillHoldA || seg.source.stillOnlyFallback
+                    val resumedFromShutterHold = lastInHold && !inHold
+                    lastInHold = inHold
                     val prev = st.previewFrame
                     if (prev != null && lastSegIndex == seg.index && !wrapped) {
                         // Never block the 33ms play loop on MediaMetadataRetriever bitmap decodes!
-                        // Hardware ExoPlayer renders live video at full native 30/60 fps; still holds
-                        // & Photos render via Coil with smooth Ken Burns zoom.
+                        // Hardware ExoPlayer pauses cleanly during shutter-photo hold ("diem dulu")
+                        // and resumes forward once on exit — never boomerang/stutter!
                         _state.update {
                             it.copy(
                                 playheadUs = nextUs,
+                                scrubToken = if (resumedFromShutterHold) it.scrubToken + 1 else it.scrubToken,
                                 previewFrame = prev.copy(
                                     transition = sample.transition,
                                     transitionT = sample.transitionT,
@@ -634,6 +638,7 @@ class LiveToVideoViewModel @Inject constructor(
                                     activeVideoPath = videoPath,
                                     activeStillUri = stillUri,
                                     inStillHold = inHold,
+                                    activeLoopClip = seg.loopCount > 1,
                                     activeSourceTimeMs = sample.sourceTimeAUs / 1000L,
                                     activeSpeed = seg.speed,
                                     activeMuted = seg.overrides.muted,
@@ -646,7 +651,7 @@ class LiveToVideoViewModel @Inject constructor(
                         _state.update {
                             it.copy(
                                 playheadUs = nextUs,
-                                scrubToken = if (wrapped) it.scrubToken + 1 else it.scrubToken,
+                                scrubToken = it.scrubToken + 1,
                             )
                         }
                         renderPreviewFrameNow(nextUs)

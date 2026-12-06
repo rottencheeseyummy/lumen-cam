@@ -58,6 +58,7 @@ class RenderPreviewUseCase @Inject constructor(
         val activeVideoPath: String? = null,
         val activeStillUri: String? = null,
         val inStillHold: Boolean = false,
+        val activeLoopClip: Boolean = false,
         val activeSourceTimeMs: Long = 0L,
         val activeSpeed: Float = 1f,
         val activeMuted: Boolean = false,
@@ -203,16 +204,14 @@ class RenderPreviewUseCase @Inject constructor(
             return MappedTime(0L, null, 0f, kb, inStillHold = true)
         }
 
-        // Still-hold region centred around key frame -> showcase the crisp still photo!
+        // Shutter photo freeze ("cekrek -> diem dulu"): pause completely still on the crisp shutter photo!
         if (seg.holdDurationUs > 0L) {
             val motionDurUs = (seg.outputDurationUs - seg.holdDurationUs).coerceAtLeast(1L)
             val keyFraction = ((keyUs - seg.inPointUs).toDouble() / spanUs.toDouble()).coerceIn(0.15, 0.85)
             val holdStartLocal = (motionDurUs * keyFraction).toLong()
             val holdEndLocal = holdStartLocal + seg.holdDurationUs
             if (clampedLocal in holdStartLocal..holdEndLocal) {
-                val hp = ((clampedLocal - holdStartLocal).toFloat() / seg.holdDurationUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
-                val kb = if (settings.kenBurnsOnHold) 1f + settings.kenBurnsStrength * hp else 1f
-                return MappedTime(keyUs, null, 0f, kb, inStillHold = true)
+                return MappedTime(keyUs, null, 0f, 1.0f, inStillHold = true)
             }
             val effectiveLocal = if (clampedLocal > holdEndLocal) clampedLocal - seg.holdDurationUs else clampedLocal
             return computePlayhead(seg, effectiveLocal, spanUs, keyUs)
@@ -284,6 +283,7 @@ class RenderPreviewUseCase @Inject constructor(
             activeVideoPath = sample.segmentA.source.videoFilePath.takeIf { !sample.segmentA.source.stillOnlyFallback },
             activeStillUri = sample.segmentA.source.stillUri ?: sample.segmentA.source.sourceUri.takeIf { sample.segmentA.source.stillOnlyFallback },
             inStillHold = sample.inStillHoldA || sample.segmentA.source.stillOnlyFallback,
+            activeLoopClip = sample.segmentA.loopCount > 1,
             activeSourceTimeMs = sample.sourceTimeAUs / 1000L,
             activeSpeed = sample.segmentA.speed,
             activeMuted = sample.segmentA.overrides.muted,

@@ -264,4 +264,19 @@ class TimelinePlannerTest {
         assertTrue("Smart default must stay >= 0.75x smooth speed (got ${plan.segments.map { it.speed }})",
             plan.segments.all { it.speed >= 0.74f })
     }
+
+    @Test
+    fun defaultLivePhotoPausesOnShutterPhotoWithZeroBoomerang() {
+        val defaultSettings = ExportSettings(targetDurationSec = 15.0, fps = 30)
+        assertTrue("Bounce (IG Boomerang) must be OFF by default", FillMethod.BOUNCE !in defaultSettings.allowedFillMethods)
+
+        val clips = (1..3).map { fakeClip(it, durationSec = 3.0) }
+        val plan = TimelinePlanner.plan(clips, defaultSettings)
+        assertExactWithinOneFrame(15.0, plan.actualDurationUs, 30)
+        assertTrue("No segment should bounce like an IG Boomerang by default", plan.segments.none { it.bounce })
+        assertTrue(
+            "Every Live Photo should pause cleanly on its shutter photo (got ${plan.segments.map { it.holdDurationUs }})",
+            plan.segments.all { it.holdDurationUs >= 800_000L && it.speed == 1f },
+        )
+    }
 }

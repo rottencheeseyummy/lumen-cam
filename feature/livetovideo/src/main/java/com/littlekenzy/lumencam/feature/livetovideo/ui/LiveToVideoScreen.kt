@@ -318,12 +318,14 @@ fun LiveToVideoScreen(
                                 )
                             }
 
-                            // Single reused hardware ExoPlayer TextureView — plays 100% freely at smooth
-                            // native 30/60 fps with ZERO periodic seekTo interrupts!
+                            // Single reused hardware ExoPlayer TextureView — plays forward smoothly at 1.0x,
+                            // pauses cleanly during the shutter-photo freeze ("cekrek -> diem dulu"),
+                            // and NEVER loops back-and-forth like an IG Boomerang!
                             LiveSegmentVideoPreview(
                                 videoPath = videoPath,
                                 visible = showVideoLayer,
                                 playing = state.playing && showVideoLayer,
+                                loopVideo = frame.activeLoopClip,
                                 scrubToken = state.scrubToken,
                                 sourceTimeMs = frame.activeSourceTimeMs,
                                 speed = frame.activeSpeed,
@@ -555,6 +557,7 @@ private fun LiveSegmentVideoPreview(
     videoPath: String?,
     visible: Boolean,
     playing: Boolean,
+    loopVideo: Boolean,
     scrubToken: Int,
     sourceTimeMs: Long,
     speed: Float,
@@ -570,7 +573,7 @@ private fun LiveSegmentVideoPreview(
 
     val player = remember {
         ExoPlayer.Builder(context).build().apply {
-            repeatMode = Player.REPEAT_MODE_ONE
+            repeatMode = Player.REPEAT_MODE_OFF
         }
     }
 
@@ -611,8 +614,9 @@ private fun LiveSegmentVideoPreview(
         }
     }
 
-    // Update speed/volume/play state without interrupting decoder buffer
-    LaunchedEffect(player, playing, speed, muted) {
+    // Update speed/volume/repeat/play state without interrupting decoder buffer
+    LaunchedEffect(player, playing, loopVideo, speed, muted) {
+        player.repeatMode = if (loopVideo) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         player.volume = if (muted) 0f else 1f
         player.playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4f))
         player.playWhenReady = playing && videoPath != null

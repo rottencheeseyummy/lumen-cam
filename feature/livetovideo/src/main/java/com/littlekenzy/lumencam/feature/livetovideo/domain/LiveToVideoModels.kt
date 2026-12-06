@@ -237,11 +237,10 @@ data class ExportSettings(
     val targetDurationSec: Double = 15.0,
     val durationLocked: Boolean = true,
     val strategy: TimelineStrategy = TimelineStrategy.SMART,
-    val keyFrameHoldSec: Double = 0.8,
+    val keyFrameHoldSec: Double = 1.0,
     val allowedFillMethods: Set<FillMethod> = setOf(
-        FillMethod.SLOW_MOTION,
         FillMethod.STILL_HOLD,
-        FillMethod.BOUNCE,
+        FillMethod.SLOW_MOTION,
         FillMethod.LOOP,
     ),
     val resolution: OutputResolution = OutputResolution.FHD_1080P,

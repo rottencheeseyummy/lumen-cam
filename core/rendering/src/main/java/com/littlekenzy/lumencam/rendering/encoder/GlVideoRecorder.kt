@@ -108,7 +108,50 @@ class GlVideoRecorder(
             height = video.height,
             rotate90 = rotated90,
             forcedCfrFps = if (forceCfr60) outputFps else 0,
-            duePtsFor = pacer?.let { p -> { nowNs -> p.drainDuePtsNs(clock.elapsedNs(nowNs)) } },
+            slotsFor = pacer?.let { p ->
+                { frameTs, nowNs ->
+                    val wallElapsed = clock.elapsedNs(nowNs)
+                    if (wallElapsed < 0L) {
+                        wasPaused = true
+                        emptyList()
+                    } else {
+                        // Track exact hardware camera timestamp elapsed (immune to GL scheduling jitter)
+                        // anchored cleanly to RecordingClock for perfect audio sync.
+                        val elapsed = if (frameTs > 0L) {
+                            if (baseSensorTs < 0L) {
+                                baseSensorTs = frameTs - wallElapsed
+                                lastSensorTs = frameTs
+                                wallElapsed
+                            } else {
+                                if (wasPaused && lastSensorTs > 0L) {
+                                    val gap = frameTs - lastSensorTs
+                                    if (gap > minFrameIntervalNs) sensorPausedNs += (gap - minFrameIntervalNs)
+                                    wasPaused = false
+                                }
+                                val dt = frameTs - lastSensorTs
+                                if (dt <= 0L || dt > 500_000_000L) {
+                                    baseSensorTs = frameTs - wallElapsed - sensorPausedNs
+                                    lastSensorTs = frameTs
+                                    wallElapsed
+                                } else {
+                                    lastSensorTs = frameTs
+                                    val sensorElapsed = frameTs - baseSensorTs - sensorPausedNs
+                                    if (kotlin.math.abs(sensorElapsed - wallElapsed) > 40_000_000L) {
+                                        baseSensorTs += (sensorElapsed - wallElapsed) / 4L
+                                        frameTs - baseSensorTs - sensorPausedNs
+                                    } else {
+                                        sensorElapsed
+                                    }
+                                }
+                            }
+                        } else {
+                            wasPaused = false
+                            wallElapsed
+                        }
+                        p.onCameraFrame(elapsed)
+                    }
+                }
+            },
         ) { frameTs, _ ->
             val wallElapsed = clock.elapsedNs()
             if (wallElapsed < 0) {

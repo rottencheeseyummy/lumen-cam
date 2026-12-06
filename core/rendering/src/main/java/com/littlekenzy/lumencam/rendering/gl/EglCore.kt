@@ -75,6 +75,11 @@ class EglCore(sharedContext: EGLContext = EGL14.EGL_NO_CONTEXT) {
 
     fun swapBuffers(surface: EGLSurface): Boolean = EGL14.eglSwapBuffers(display, surface)
 
+    /** Controls VSYNC blocking for the current EGL surface (0 = non-blocking for 60 fps recording). */
+    fun setSwapInterval(interval: Int) {
+        EGL14.eglSwapInterval(display, interval)
+    }
+
     /** Sets the presentation timestamp sent to MediaCodec for encoder surfaces. */
     fun setPresentationTime(surface: EGLSurface, nanos: Long) {
         EGLExt.eglPresentationTimeANDROID(display, surface, nanos)

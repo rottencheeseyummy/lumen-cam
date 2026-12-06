@@ -20,6 +20,7 @@ import com.littlekenzy.lumencam.rendering.GlassRegion
 import com.littlekenzy.lumencam.rendering.GlassTint
 import com.littlekenzy.lumencam.rendering.PreviewRect
 import com.littlekenzy.lumencam.rendering.RenderStats
+import com.littlekenzy.lumencam.rendering.encoder.PacedSlot
 import com.littlekenzy.lumencam.rendering.gl.EglCore
 import com.littlekenzy.lumencam.rendering.gl.GlFramebuffer
 import com.littlekenzy.lumencam.rendering.gl.GlUtil
@@ -60,12 +61,12 @@ class RenderSink(
     val height: Int,
     val rotate90: Boolean = false,
     /**
-     * When > 0 (e.g. 60 for forced 60 fps CFR video), the GL thread runs a high-precision pacer
-     * timer at this cadence and invokes [duePtsFor] so output MP4 frame rate stays locked even if
-     * low-light camera HAL drops below target fps.
+     * When > 0 (e.g. 60 for forced 60 fps CFR video), [slotsFor] schedules exact rational CFR slots
+     * (with smooth GPU temporal interpolation when the camera sensor temporarily runs < target fps)
+     * and the renderer disables VSYNC blocking & adapts preview cadence so the encoder never stalls.
      */
     val forcedCfrFps: Int = 0,
-    val duePtsFor: ((wallNowNs: Long) -> List<Long>)? = null,
+    val slotsFor: ((frameTimestampNs: Long, wallNowNs: Long) -> List<PacedSlot>)? = null,
     val ptsFor: (frameTimestampNs: Long, wallNowNs: Long) -> Long?,
 ) {
     internal var eglSurface: EGLSurface? = null
@@ -152,6 +153,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private var sceneW = 0
     private var sceneH = 0
     private var gradedFbo: GlFramebuffer? = null
+    private var prevGradedFbo: GlFramebuffer? = null
+    private var hasPrevGraded = false
     private var portraitFbo: GlFramebuffer? = null
     private var blurA: GlFramebuffer? = null
     private var blurB: GlFramebuffer? = null
@@ -167,20 +170,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private val histBuffer: ByteBuffer = ByteBuffer.allocateDirect(64 * 64 * 4).order(ByteOrder.nativeOrder())
 
     private val sinks = ArrayList<RenderSink>()
-    private var cfrPacerActive = false
-    private val cfrPacerTick = object : Runnable {
-        override fun run() {
-            if (!cfrPacerActive) return
-            val maxFps = sinks.maxOfOrNull { it.forcedCfrFps } ?: 0
-            if (maxFps <= 0) {
-                cfrPacerActive = false
-                return
-            }
-            pumpCfrSinks()
-            val delayMs = (1000L / maxFps).coerceIn(8L, 33L)
-            handler.postDelayed(this, delayMs)
-        }
-    }
+    private var highFpsRecording = false
+    private var avgFrameGpuMs = 6f
+    private var previewSkipToggle = false
 
     private val _stats = MutableStateFlow(RenderStats())
     val stats: StateFlow<RenderStats> = _stats.asStateFlow()
@@ -330,9 +322,12 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             .getOrNull()
         if (sink.eglSurface != null) {
             sinks.add(sink)
-            if (sink.forcedCfrFps > 0 && !cfrPacerActive) {
-                cfrPacerActive = true
-                handler.postDelayed(cfrPacerTick, (1000L / sink.forcedCfrFps).coerceIn(8L, 33L))
+            highFpsRecording = sinks.any { it.forcedCfrFps >= 60 }
+            if (highFpsRecording) {
+                window?.let { w ->
+                    core.makeCurrent(w)
+                    core.setSwapInterval(0) // Never let display VSYNC stall 60 fps video encoding!
+                }
             }
         }
     }
@@ -342,11 +337,15 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         val done = CompletableDeferred<Unit>()
         handler.post {
             sinks.remove(sink)
-            if (sinks.none { it.forcedCfrFps > 0 }) {
-                cfrPacerActive = false
-                handler.removeCallbacks(cfrPacerTick)
-            }
+            val wasHighFps = highFpsRecording
+            highFpsRecording = sinks.any { it.forcedCfrFps >= 60 }
             val core = egl
+            if (wasHighFps && !highFpsRecording && core != null) {
+                window?.let { w ->
+                    core.makeCurrent(w)
+                    core.setSwapInterval(1)
+                }
+            }
             sink.eglSurface?.let { s ->
                 core?.let { c ->
                     pbuffer?.let { c.makeCurrent(it) }
@@ -373,8 +372,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
 
     fun release() {
         handler.post {
-            cfrPacerActive = false
-            handler.removeCallbacks(cfrPacerTick)
+            highFpsRecording = false
             val core = egl
             if (core != null) {
                 runCatching { pbuffer?.let { core.makeCurrent(it) } }
@@ -554,22 +552,23 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 scene = out
             }
 
-            // [3] encoder sinks: feed ONLY genuine new camera frames (or exact CFR slots), BEFORE display
-            // swapBuffers so MediaCodec gets jitter-free timestamps without waiting on display VSYNC.
+            // [3] encoder sinks: feed ONLY genuine new camera frames (with smooth GPU temporal
+            // interpolation when a 30 fps sensor bridges 60 fps CFR slots), BEFORE display swapBuffers.
             if (newCameraFrame && sinks.isNotEmpty()) {
                 val now = System.nanoTime()
+                val prevTex = if (hasPrevGraded) prevGradedFbo?.texture ?: scene.texture else scene.texture
                 for (sink in sinks) {
                     val s = sink.eglSurface ?: continue
-                    val cfrDrain = sink.duePtsFor
-                    if (sink.forcedCfrFps > 0 && cfrDrain != null) {
-                        val ptsList = cfrDrain(now)
-                        if (ptsList.isEmpty()) continue
+                    val slotFn = sink.slotsFor
+                    if (sink.forcedCfrFps > 0 && slotFn != null) {
+                        val slots = slotFn(frameTimestampNs, now)
+                        if (slots.isEmpty()) continue
                         core.makeCurrent(s)
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                         GLES30.glViewport(0, 0, sink.width, sink.height)
-                        for (pts in ptsList) {
-                            copy(scene.texture, rotated90 = sink.rotate90)
-                            core.setPresentationTime(s, pts)
+                        for (slot in slots) {
+                            copy(scene.texture, rotated90 = sink.rotate90, prevTexture = prevTex, blend = slot.blendAlpha)
+                            core.setPresentationTime(s, slot.ptsNs)
                             core.swapBuffers(s)
                         }
                     } else {
@@ -585,8 +584,13 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 core.makeCurrent(target ?: pbuffer!!)
             }
 
-            // [4]+[5] backdrop blur (1 fast 1/4-res pass — optical glass samples sharp uScene) + composite
-            if (target != null && windowW > 0 && windowH > 0) {
+            // [4]+[5] backdrop blur + liquid glass composite to screen.
+            // During forced 60 fps recording on slower GPUs (> 11 ms/frame), adaptively display
+            // every 2nd viewfinder frame (30 Hz preview) so 100% of camera frames hit the 60 fps
+            // encoder without missing deadlines or stalling on display composite!
+            val skipDisplayThisFrame = highFpsRecording && newCameraFrame && avgFrameGpuMs > 11f && previewSkipToggle
+            previewSkipToggle = !previewSkipToggle
+            if (!skipDisplayThisFrame && target != null && windowW > 0 && windowH > 0) {
                 val backdrop = blur(scene, spread = 1.6f, iterations = 1)
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                 GLES30.glViewport(0, 0, windowW, windowH)
@@ -594,45 +598,24 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 core.swapBuffers(target)
             }
 
+            // Zero-copy ping-pong swap so prevGradedFbo always holds the previous graded frame
+            // for smooth 60 fps temporal bridge blending when needed.
+            if (newCameraFrame && gradedFbo != null && prevGradedFbo != null && scene === gradedFbo) {
+                val tmp = prevGradedFbo
+                prevGradedFbo = gradedFbo
+                gradedFbo = tmp
+                hasPrevGraded = true
+            }
+
             // [6] histogram (skip glReadPixels flush during forced 60 fps recording so GPU never stalls!)
             frameCount++
-            if (histogramEnabled && !cfrPacerActive && frameCount % 6 == 0) readHistogram(scene)
+            if (histogramEnabled && !highFpsRecording && frameCount % 6 == 0) readHistogram(scene)
         } catch (t: Throwable) {
             Log.e(TAG, "drawFrame failed", t)
         }
-        updateStats(System.nanoTime() - t0, input)
-    }
-
-    /**
-     * Submits any due CFR slots from the latest graded [gradedFbo] texture when camera frames
-     * temporarily arrive slower than [RenderSink.forcedCfrFps] (e.g. 30 fps indoor exposure while
-     * recording forced 60 fps video). Costs < 0.2 ms (single textured quad copy, zero re-grading).
-     */
-    private fun pumpCfrSinks() {
-        val core = egl ?: return
-        val scene = gradedFbo ?: return
-        if (!hasFrame || sinks.isEmpty()) return
-        val now = System.nanoTime()
-        var drew = false
-        for (sink in sinks) {
-            if (sink.forcedCfrFps <= 0) continue
-            val s = sink.eglSurface ?: continue
-            val drain = sink.duePtsFor ?: continue
-            val ptsList = drain(now)
-            if (ptsList.isEmpty()) continue
-            core.makeCurrent(s)
-            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-            GLES30.glViewport(0, 0, sink.width, sink.height)
-            for (pts in ptsList) {
-                copy(scene.texture, rotated90 = sink.rotate90)
-                core.setPresentationTime(s, pts)
-                core.swapBuffers(s)
-            }
-            drew = true
-        }
-        if (drew) {
-            core.makeCurrent(window ?: pbuffer ?: return)
-        }
+        val frameNs = System.nanoTime() - t0
+        avgFrameGpuMs += (frameNs / 1e6f - avgFrameGpuMs) * 0.15f
+        updateStats(frameNs, input)
     }
 
     /**
@@ -765,13 +748,18 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
     }
 
-    private fun copy(texture: Int, rotated90: Boolean = false) {
+    private fun copy(texture: Int, rotated90: Boolean = false, prevTexture: Int = texture, blend: Float = 1f) {
         GLES30.glUseProgram(copyProgram)
         GLES30.glUniformMatrix4fv(copyU["uUvMatrix"], 1, false, if (rotated90) ROTATE_90_UV else GradeBinder.IDENTITY, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
         GLES30.glUniform1i(copyU["uInput"], 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, prevTexture)
+        GLES30.glUniform1i(copyU["uPrev"], 1)
+        GLES30.glUniform1f(copyU["uBlend"], blend)
         GlUtil.drawQuad()
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
     }
 
     private fun readHistogram(scene: GlFramebuffer) {
@@ -847,6 +835,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         sceneH = newH
         blurDs = q.blurDownsample
         gradedFbo = GlFramebuffer(sceneW, sceneH)
+        prevGradedFbo = GlFramebuffer(sceneW, sceneH)
+        hasPrevGraded = false
         portraitFbo = GlFramebuffer(sceneW, sceneH)
         val bw = (sceneW / blurDs).coerceAtLeast(8)
         val bh = (sceneH / blurDs).coerceAtLeast(8)
@@ -856,8 +846,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     }
 
     private fun releaseFbos() {
-        listOfNotNull(gradedFbo, portraitFbo, blurA, blurB, histFbo).forEach { it.release() }
-        gradedFbo = null; portraitFbo = null; blurA = null; blurB = null; histFbo = null
+        listOfNotNull(gradedFbo, prevGradedFbo, portraitFbo, blurA, blurB, histFbo).forEach { it.release() }
+        gradedFbo = null; prevGradedFbo = null; hasPrevGraded = false; portraitFbo = null; blurA = null; blurB = null; histFbo = null
     }
 
     private fun uploadLook() {

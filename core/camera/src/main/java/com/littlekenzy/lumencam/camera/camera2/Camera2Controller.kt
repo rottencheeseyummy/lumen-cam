@@ -151,8 +151,10 @@ class Camera2Controller(
             }
             val surfaceSizes = map.getOutputSizes(SurfaceTexture::class.java)
             val want60Fps = config.mode == CaptureMode.VIDEO && config.targetFps >= 60
-            val hasStandardFixed60 = caps?.aeFpsRanges?.any { it.lower >= 55 && it.upper >= 60 } == true
-            val highSpeedCandidate = if (want60Fps && !hasStandardFixed60) {
+            // Prefer smooth single-frame TEMPLATE_RECORD whenever standard AE ranges support 60 fps
+            // (ConstrainedHighSpeed batches 2 frames at a time and makes live preview jerky on many OEMs).
+            val hasStandard60 = caps?.aeFpsRanges?.any { it.upper >= 60 } == true
+            val highSpeedCandidate = if (want60Fps && !hasStandard60) {
                 findHighSpeed60Config(map, aspect, requestedMaxLong)
             } else null
 

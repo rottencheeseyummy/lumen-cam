@@ -158,6 +158,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private var portraitFbo: GlFramebuffer? = null
     private var blurA: GlFramebuffer? = null
     private var blurB: GlFramebuffer? = null
+    private var cachedBackdropTex = 0
+    private var blurFrameCounter = 0
     private var histFbo: GlFramebuffer? = null
     private var blurDs = 0
     private var curveTex = 0
@@ -171,8 +173,6 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
 
     private val sinks = ArrayList<RenderSink>()
     private var highFpsRecording = false
-    private var avgFrameGpuMs = 6f
-    private var previewSkipToggle = false
 
     private val _stats = MutableStateFlow(RenderStats())
     val stats: StateFlow<RenderStats> = _stats.asStateFlow()
@@ -214,7 +214,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     fun attachWindow(surface: Surface, width: Int, height: Int) = handler.post {
         val core = egl ?: return@post
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            runCatching { surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+            runCatching { surface.setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE) }
         }
         window?.let { core.releaseSurface(it) }
         window = runCatching { core.createWindowSurface(surface) }.getOrNull()
@@ -323,12 +323,6 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         if (sink.eglSurface != null) {
             sinks.add(sink)
             highFpsRecording = sinks.any { it.forcedCfrFps >= 60 }
-            if (highFpsRecording) {
-                window?.let { w ->
-                    core.makeCurrent(w)
-                    core.setSwapInterval(0) // Never let display VSYNC stall 60 fps video encoding!
-                }
-            }
         }
     }
 
@@ -337,15 +331,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         val done = CompletableDeferred<Unit>()
         handler.post {
             sinks.remove(sink)
-            val wasHighFps = highFpsRecording
             highFpsRecording = sinks.any { it.forcedCfrFps >= 60 }
             val core = egl
-            if (wasHighFps && !highFpsRecording && core != null) {
-                window?.let { w ->
-                    core.makeCurrent(w)
-                    core.setSwapInterval(1)
-                }
-            }
             sink.eglSurface?.let { s ->
                 core?.let { c ->
                     pbuffer?.let { c.makeCurrent(it) }
@@ -584,14 +571,18 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 core.makeCurrent(target ?: pbuffer!!)
             }
 
-            // [4]+[5] backdrop blur + liquid glass composite to screen.
-            // During forced 60 fps recording, consistently pace the heavy viewfinder Liquid Glass
-            // composite at steady 30 Hz (every 2nd camera frame) so the MediaCodec 60 fps encoder
-            // gets 100% dedicated GPU headroom with zero frame-time oscillations or missed deadlines!
-            val skipDisplayThisFrame = highFpsRecording && newCameraFrame && previewSkipToggle
-            previewSkipToggle = !previewSkipToggle
-            if (!skipDisplayThisFrame && target != null && windowW > 0 && windowH > 0) {
-                val backdrop = blur(scene, spread = 1.6f, iterations = 1)
+            // [4]+[5] backdrop blur + liquid glass composite to screen on EVERY camera frame (full 60 fps
+            // smooth viewfinder!). While recording 60 fps, update the frosted 1/4-res blur backdrop every
+            // 3rd frame (visually identical behind the 2 small recording pills) so we save 2 FBO passes/frame
+            // while keeping the live uScene viewfinder & MediaCodec encoder both rock-solid at 60 fps.
+            if (target != null && windowW > 0 && windowH > 0) {
+                val needBlur = !highFpsRecording || cachedBackdropTex == 0 || (blurFrameCounter % 3 == 0)
+                blurFrameCounter++
+                val backdrop = if (needBlur) {
+                    blur(scene, spread = 1.6f, iterations = 1).also { cachedBackdropTex = it }
+                } else {
+                    cachedBackdropTex
+                }
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                 GLES30.glViewport(0, 0, windowW, windowH)
                 composite(scene, backdrop, rect, q)
@@ -613,9 +604,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         } catch (t: Throwable) {
             Log.e(TAG, "drawFrame failed", t)
         }
-        val frameNs = System.nanoTime() - t0
-        avgFrameGpuMs += (frameNs / 1e6f - avgFrameGpuMs) * 0.15f
-        updateStats(frameNs, input)
+        updateStats(System.nanoTime() - t0, input)
     }
 
     /**
@@ -847,7 +836,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
 
     private fun releaseFbos() {
         listOfNotNull(gradedFbo, prevGradedFbo, portraitFbo, blurA, blurB, histFbo).forEach { it.release() }
-        gradedFbo = null; prevGradedFbo = null; hasPrevGraded = false; portraitFbo = null; blurA = null; blurB = null; histFbo = null
+        gradedFbo = null; prevGradedFbo = null; hasPrevGraded = false; portraitFbo = null; blurA = null; blurB = null; cachedBackdropTex = 0; histFbo = null
     }
 
     private fun uploadLook() {

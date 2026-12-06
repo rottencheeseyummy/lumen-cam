@@ -585,10 +585,10 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             }
 
             // [4]+[5] backdrop blur + liquid glass composite to screen.
-            // During forced 60 fps recording on slower GPUs (> 11 ms/frame), adaptively display
-            // every 2nd viewfinder frame (30 Hz preview) so 100% of camera frames hit the 60 fps
-            // encoder without missing deadlines or stalling on display composite!
-            val skipDisplayThisFrame = highFpsRecording && newCameraFrame && avgFrameGpuMs > 11f && previewSkipToggle
+            // During forced 60 fps recording, consistently pace the heavy viewfinder Liquid Glass
+            // composite at steady 30 Hz (every 2nd camera frame) so the MediaCodec 60 fps encoder
+            // gets 100% dedicated GPU headroom with zero frame-time oscillations or missed deadlines!
+            val skipDisplayThisFrame = highFpsRecording && newCameraFrame && previewSkipToggle
             previewSkipToggle = !previewSkipToggle
             if (!skipDisplayThisFrame && target != null && windowW > 0 && windowH > 0) {
                 val backdrop = blur(scene, spread = 1.6f, iterations = 1)

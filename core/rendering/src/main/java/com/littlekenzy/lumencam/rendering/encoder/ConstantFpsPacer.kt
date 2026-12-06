@@ -8,7 +8,7 @@ import kotlin.math.roundToLong
  * @property ptsNs Exact rational presentation timestamp (`slotIndex * 1e9 / targetFps`).
  * @property blendAlpha `1.0f` = 100% crisp current camera frame (zero blending);
  *           values in `(0, 1)` = smooth intermediate temporal blend `mix(prev, curr, blendAlpha)`
- *           used only when the camera sensor temporarily delivers fewer than [ConstantFpsPacer.targetFps].
+ *           used only when the camera sensor genuinely dips below ~36 fps.
  */
 data class PacedSlot(
     val ptsNs: Long,
@@ -18,13 +18,12 @@ data class PacedSlot(
 /**
  * Camera-driven Constant Frame Rate (CFR) pacer for buttery-smooth forced 60.00 fps video.
  *
- * Unlike timer-driven pacers (which steal slots milliseconds before a real camera frame arrives
- * and drop real frames -> severe judder), this pacer runs strictly on real camera frame arrivals:
- *  - At genuine 55–62 fps sensor cadence: emits **exactly 1 crisp unblended frame (`blendAlpha = 1f`)**
- *    per camera frame — **zero real frames dropped, zero duplicates**.
- *  - When low light or an OEM HAL runs at 30–48 fps: inserts evenly spaced temporal-blend
- *    bridge frame(s) (`blendAlpha = 0.5f`, etc.) before the crisp new frame so the output MP4
- *    stays strictly `60.00 fps`, locked to audio, with smooth motion instead of choppy stutter.
+ *  - At genuine ~50–62 fps sensor cadence (including `59.94 fps` crystal oscillators): emits
+ *    **100% crisp unblended 1:1 frames (`blendAlpha = 1f`)** with ZERO dropped real frames and
+ *    ZERO false double-frame hitches!
+ *  - Only when an actual multi-frame gap occurs (`elapsed - lastPts >= 1.65 * frameInterval`, e.g.
+ *    30 fps sensor fallback in low light): inserts evenly spaced temporal-blend bridge frame(s)
+ *    before the crisp new frame so the final MP4 remains strictly `60.00 fps` and locked to audio.
  */
 class ConstantFpsPacer(
     val targetFps: Int,
@@ -51,20 +50,27 @@ class ConstantFpsPacer(
             return listOf(PacedSlot(0L, 1f))
         }
 
-        // Desired slot index for the newly arrived camera frame (nearest 1/60s grid point)
-        val desiredSlot = ((elapsedNs.toDouble() * targetFps) / 1_000_000_000.0).roundToLong()
+        val gapFromLastPts = elapsedNs - lastPtsNs
 
-        // If a frame arrived slightly ahead of grid (e.g. 15.2 ms instead of 16.67 ms due to
-        // camera jitter), NEVER drop it unless it's way ahead (> 1.4 frames ahead of wall clock).
-        val targetEndSlot = when {
-            desiredSlot >= emittedFrames -> desiredSlot
-            emittedFrames - desiredSlot <= 1L -> emittedFrames // keep crisp 1:1 camera frame!
-            else -> return emptyList() // genuine duplicate burst too close to previous frame
+        // Genuine duplicate burst arriving way too fast (< 40% of one frame interval) -> skip
+        if (gapFromLastPts < (frameIntervalNs * 0.40).toLong()) {
+            return emptyList()
         }
 
-        var count = (targetEndSlot - emittedFrames + 1L).toInt().coerceAtLeast(1)
+        // Hysteresis zone [0.40 .. 1.65] frame intervals (~6.7 ms .. 27.5 ms at 60 fps):
+        // Covers normal 50–60 fps sensors & 59.94 fps crystal drift with ZERO false blend frames!
+        if (gapFromLastPts < (frameIntervalNs * 1.65).toLong()) {
+            val pts = (emittedFrames * 1_000_000_000L) / targetFps
+            emittedFrames++
+            lastPtsNs = pts
+            return listOf(PacedSlot(pts, 1f))
+        }
+
+        // Genuine multi-frame gap (e.g. 30 fps sensor = 33.3 ms -> 2 slots): bridge smoothly!
+        val desiredSlot = ((elapsedNs.toDouble() * targetFps) / 1_000_000_000.0).roundToLong()
+        val targetEndSlot = maxOf(emittedFrames + 1L, desiredSlot)
+        var count = (targetEndSlot - emittedFrames + 1L).toInt().coerceAtLeast(2)
         if (count > maxBridgeFrames + 1) {
-            // Huge stall (> ~67 ms): snap emittedFrames forward smoothly rather than flooding encoder
             emittedFrames = targetEndSlot - maxBridgeFrames
             count = maxBridgeFrames + 1
         }

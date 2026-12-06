@@ -28,6 +28,18 @@ class ConstantFpsPacerTest {
     }
 
     @Test
+    fun ntsc5994FpsCrystal_emitsZeroFalseBlendFramesOver10Seconds() {
+        val pacer = ConstantFpsPacer(60)
+        val slots = ArrayList<PacedSlot>()
+        for (i in 0 until 600) {
+            val elapsedNs = (i * 1_000_000_000.0 / 59.94).toLong()
+            slots += pacer.onCameraFrame(elapsedNs)
+        }
+        assertEquals(600, slots.size)
+        assertTrue("59.94 fps crystal drift must never trigger false blend hitches", slots.all { it.blendAlpha == 1f })
+    }
+
+    @Test
     fun sensorAt30Fps_bridgesWithSmoothHalfwayTemporalBlendToExact60Fps() {
         val pacer = ConstantFpsPacer(60)
         val slots = ArrayList<PacedSlot>()

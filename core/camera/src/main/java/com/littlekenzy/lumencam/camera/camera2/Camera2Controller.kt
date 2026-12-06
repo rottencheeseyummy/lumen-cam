@@ -8,6 +8,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
@@ -96,6 +97,8 @@ class Camera2Controller(
     private var handler: Handler? = null
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
+    private var highSpeedSession: CameraConstrainedHighSpeedCaptureSession? = null
+    private var highSpeedRange: android.util.Range<Int>? = null
     private var jpegReader: ImageReader? = null
     private var rawReader: ImageReader? = null
     private var input: PreviewInput? = null
@@ -147,12 +150,18 @@ class Camera2Controller(
                 config.quality.previewMaxLongEdge
             }
             val surfaceSizes = map.getOutputSizes(SurfaceTexture::class.java)
-            var previewSize = chooseSize(
+            val want60Fps = config.mode == CaptureMode.VIDEO && config.targetFps >= 60
+            val hasStandardFixed60 = caps?.aeFpsRanges?.any { it.lower >= 55 && it.upper >= 60 } == true
+            val highSpeedCandidate = if (want60Fps && !hasStandardFixed60) {
+                findHighSpeed60Config(map, aspect, requestedMaxLong)
+            } else null
+
+            var previewSize = highSpeedCandidate?.first ?: chooseSize(
                 sizes = surfaceSizes,
                 aspect = aspect,
                 maxLong = requestedMaxLong,
                 map = map,
-                prefer60Fps = config.mode == CaptureMode.VIDEO && config.targetFps >= 60,
+                prefer60Fps = want60Fps,
             )
 
             if (!config.mode.isVideo) {
@@ -170,43 +179,59 @@ class Camera2Controller(
             val dev = openCamera(id, h)
             device = dev
 
-            // Try requested resolution first; if a device HAL rejects 4K on SurfaceTexture,
-            // gracefully fall back to 1080p instead of failing the camera session.
+            // Try requested resolution first (using ConstrainedHighSpeed when needed for true 60 fps
+            // on phones whose standard AE ranges omit fixed [60, 60]); fall back cleanly if rejected.
             var inp = target.acquireInput(previewSize.width, previewSize.height)
             input = inp
             pushStreamTransform()
 
-            val sess = try {
-                val surfaces = listOfNotNull(inp.surface, jpegReader?.surface, rawReader?.surface)
-                createSession(dev, surfaces, h)
-            } catch (t: Throwable) {
-                if (config.mode.isVideo && maxOf(previewSize.width, previewSize.height) > 1920) {
-                    Log.w(TAG, "4K SurfaceTexture session rejected (${previewSize.width}x${previewSize.height}), falling back to 1080p", t)
-                    target.releaseInput(inp)
-                    previewSize = chooseSize(
-                        sizes = surfaceSizes,
-                        aspect = aspect,
-                        maxLong = 1920,
-                        map = map,
-                        prefer60Fps = config.mode == CaptureMode.VIDEO && config.targetFps >= 60,
-                    )
-                    effectiveTargetFps = resolveEffectiveFps(map, previewSize, config.targetFps)
-                    inp = target.acquireInput(previewSize.width, previewSize.height)
-                    input = inp
-                    pushStreamTransform()
+            var usedHighSpeed: CameraConstrainedHighSpeedCaptureSession? = null
+            var usedHsRange: android.util.Range<Int>? = null
+            val sess: CameraCaptureSession = if (highSpeedCandidate != null && jpegReader == null && rawReader == null) {
+                try {
+                    val hs = createHighSpeedSession(dev, listOf(inp.surface), h)
+                    usedHighSpeed = hs
+                    usedHsRange = highSpeedCandidate.second
+                    hs
+                } catch (t: Throwable) {
+                    Log.w(TAG, "High-speed 60fps session rejected, falling back to standard TEMPLATE_RECORD", t)
                     createSession(dev, listOf(inp.surface), h)
-                } else {
-                    throw t
+                }
+            } else {
+                try {
+                    val surfaces = listOfNotNull(inp.surface, jpegReader?.surface, rawReader?.surface)
+                    createSession(dev, surfaces, h)
+                } catch (t: Throwable) {
+                    if (config.mode.isVideo && maxOf(previewSize.width, previewSize.height) > 1920) {
+                        Log.w(TAG, "4K SurfaceTexture session rejected (${previewSize.width}x${previewSize.height}), falling back to 1080p", t)
+                        target.releaseInput(inp)
+                        previewSize = chooseSize(
+                            sizes = surfaceSizes,
+                            aspect = aspect,
+                            maxLong = 1920,
+                            map = map,
+                            prefer60Fps = want60Fps,
+                        )
+                        effectiveTargetFps = resolveEffectiveFps(map, previewSize, config.targetFps)
+                        inp = target.acquireInput(previewSize.width, previewSize.height)
+                        input = inp
+                        pushStreamTransform()
+                        createSession(dev, listOf(inp.surface), h)
+                    } else {
+                        throw t
+                    }
                 }
             }
             session = sess
+            highSpeedSession = usedHighSpeed
+            highSpeedRange = usedHsRange
 
             val template = if (config.mode.isVideo) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             previewBuilder = dev.createCaptureRequest(template).apply {
                 addTarget(inp.surface)
                 applyCommon(this, still = false)
             }
-            sess.setRepeatingRequest(previewBuilder!!.build(), previewCallback, h)
+            setRepeatingInternal(sess, previewBuilder!!, h)
 
             _state.value = CameraSessionState.Ready(
                 cameraId = id,
@@ -243,7 +268,7 @@ class Camera2Controller(
         runCatching { rawReader?.close() }
         input?.let { target?.releaseInput(it) }
         thread?.quitSafely()
-        session = null; device = null; jpegReader = null; rawReader = null
+        session = null; highSpeedSession = null; highSpeedRange = null; device = null; jpegReader = null; rawReader = null
         input = null; previewBuilder = null; thread = null; handler = null
         meteringRegion = null
     }
@@ -290,6 +315,64 @@ class Camera2Controller(
                 }
             }, h)
         }
+
+    @Suppress("DEPRECATION")
+    private suspend fun createHighSpeedSession(
+        dev: CameraDevice,
+        surfaces: List<Surface>,
+        h: Handler,
+    ): CameraConstrainedHighSpeedCaptureSession = suspendCancellableCoroutine { cont ->
+        dev.createConstrainedHighSpeedCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                val hs = session as? CameraConstrainedHighSpeedCaptureSession
+                if (hs != null) cont.resume(hs)
+                else cont.resumeWithException(CameraOperationException("High-speed session unavailable"))
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                cont.resumeWithException(CameraOperationException("High-speed 60fps session rejected"))
+            }
+        }, h)
+    }
+
+    /** Finds a fixed [60, 60] (or [>=55, 60]) high-speed video size+fps config matching requested resolution. */
+    private fun findHighSpeed60Config(
+        map: android.hardware.camera2.params.StreamConfigurationMap,
+        aspect: Float,
+        maxLong: Int,
+    ): Pair<Size, android.util.Range<Int>>? = runCatching {
+        val sizes = map.highSpeedVideoSizes?.toList().orEmpty()
+        fun ratio(s: Size) = maxOf(s.width, s.height).toFloat() / minOf(s.width, s.height)
+        val candidates = sizes
+            .filter { maxOf(it.width, it.height) <= maxLong && abs(ratio(it) - aspect) < 0.05f }
+            .sortedByDescending { it.width.toLong() * it.height }
+        for (sz in candidates) {
+            val ranges = map.getHighSpeedVideoFpsRangesFor(sz)?.toList().orEmpty()
+            val fixed60 = ranges.firstOrNull { it.lower == 60 && it.upper == 60 }
+            if (fixed60 != null) return@runCatching sz to fixed60
+        }
+        null
+    }.getOrNull()
+
+    private fun setRepeatingInternal(sess: CameraCaptureSession, b: CaptureRequest.Builder, h: Handler) {
+        val hs = highSpeedSession
+        if (hs != null && hs === sess) {
+            val burst = hs.createHighSpeedRequestList(b.build())
+            hs.setRepeatingBurst(burst, previewCallback, h)
+        } else {
+            sess.setRepeatingRequest(b.build(), previewCallback, h)
+        }
+    }
+
+    private fun captureTriggerInternal(sess: CameraCaptureSession, b: CaptureRequest.Builder, h: Handler) {
+        val hs = highSpeedSession
+        if (hs != null && hs === sess) {
+            val burst = hs.createHighSpeedRequestList(b.build())
+            hs.captureBurst(burst, previewCallback, h)
+        } else {
+            sess.capture(b.build(), previewCallback, h)
+        }
+    }
 
     private fun resolveEffectiveFps(
         map: android.hardware.camera2.params.StreamConfigurationMap,
@@ -404,13 +487,18 @@ class Camera2Controller(
         applyZoom(b, ch, c)
 
         if (!still && c != null) {
-            val range = when (cfg.mode) {
-                CaptureMode.NIGHT -> CameraMath.pickFpsRange(c.aeFpsRanges, 30, lowLight = true)
-                CaptureMode.SLOW_MOTION -> CameraMath.pickFpsRange(c.aeFpsRanges, c.maxAeFps)
-                CaptureMode.VIDEO, CaptureMode.TIME_LAPSE -> CameraMath.pickFpsRange(c.aeFpsRanges, effectiveTargetFps)
-                else -> null
+            val hsRange = highSpeedRange
+            if (hsRange != null) {
+                b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, hsRange)
+            } else {
+                val range = when (cfg.mode) {
+                    CaptureMode.NIGHT -> CameraMath.pickFpsRange(c.aeFpsRanges, 30, lowLight = true)
+                    CaptureMode.SLOW_MOTION -> CameraMath.pickFpsRange(c.aeFpsRanges, c.maxAeFps)
+                    CaptureMode.VIDEO, CaptureMode.TIME_LAPSE -> CameraMath.pickFpsRange(c.aeFpsRanges, effectiveTargetFps)
+                    else -> null
+                }
+                range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it.toRange()) }
             }
-            range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it.toRange()) }
             if (cfg.mode == CaptureMode.VIDEO) {
                 b.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
                 if (effectiveTargetFps >= 60) {
@@ -437,11 +525,14 @@ class Camera2Controller(
             )
         }
         if (cfg.mode.isVideo && (c?.supportsPreviewStabilization == true || c?.supportsVideoStabilization == true)) {
-            val wantStandard = cfg.stabilization == StabilizationMode.STANDARD
+            // Many Qualcomm/MediaTek/Samsung HALs hard-cap sensor output to 30 fps whenever
+            // HAL software EIS is turned on. Disable HAL EIS at 60 fps (OIS stays active for
+            // STANDARD; GPU Gyro EIS stays active at full 60 fps for GYRO_EIS).
+            val allowHalEis = cfg.stabilization == StabilizationMode.STANDARD && effectiveTargetFps < 60
             val hwMode = when {
-                wantStandard && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && c.supportsPreviewStabilization ->
+                allowHalEis && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && c.supportsPreviewStabilization ->
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
-                wantStandard && c.supportsVideoStabilization ->
+                allowHalEis && c.supportsVideoStabilization ->
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 else -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
             }
@@ -486,7 +577,7 @@ class Camera2Controller(
         val h = handler ?: return
         runCatching {
             applyCommon(b, still = false)
-            sess.setRepeatingRequest(b.build(), previewCallback, h)
+            setRepeatingInternal(sess, b, h)
         }.onFailure { Log.w(TAG, "repeating request failed", it) }
     }
 
@@ -646,9 +737,9 @@ class Camera2Controller(
             runCatching {
                 applyCommon(b, still = false)
                 b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-                sess.capture(b.build(), previewCallback, h)
+                captureTriggerInternal(sess, b, h)
                 b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-                sess.setRepeatingRequest(b.build(), previewCallback, h)
+                setRepeatingInternal(sess, b, h)
             }
 
             if (lock) {
@@ -697,7 +788,7 @@ class Camera2Controller(
         meteringRegion = null
         runCatching {
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
-            session?.capture(b.build(), previewCallback, h)
+            session?.let { captureTriggerInternal(it, b, h) }
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
             b.set(CaptureRequest.CONTROL_AF_REGIONS, null)
             b.set(CaptureRequest.CONTROL_AE_REGIONS, null)

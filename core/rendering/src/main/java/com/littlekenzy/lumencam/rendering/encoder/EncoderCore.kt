@@ -36,12 +36,12 @@ class SurfaceVideoEncoder(
 
     init {
         val mime = if (preferHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+        fun buildFormat(withOperatingRate: Boolean): MediaFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
             setInteger(MediaFormat.KEY_CAPTURE_RATE, frameRate)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && frameRate >= 60) {
+            if (withOperatingRate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && frameRate >= 60) {
                 setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
             }
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec)
@@ -54,7 +54,14 @@ class SurfaceVideoEncoder(
         }
         codec = MediaCodec.createEncoderByType(mime)
         try {
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                codec.configure(buildFormat(withOperatingRate = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (opErr: Throwable) {
+                if (frameRate >= 60) {
+                    Log.w(TAG, "Codec rejected KEY_OPERATING_RATE=$frameRate, retrying same 60fps format without operating-rate", opErr)
+                    codec.configure(buildFormat(withOperatingRate = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } else throw opErr
+            }
             inputSurface = codec.createInputSurface()
             codec.start()
         } catch (t: Throwable) {

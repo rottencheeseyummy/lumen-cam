@@ -13,6 +13,8 @@ import android.util.Log
 import android.view.Surface
 import com.littlekenzy.lumencam.domain.camera.PreviewInput
 import com.littlekenzy.lumencam.domain.camera.PreviewTarget
+import com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry
+import com.littlekenzy.lumencam.domain.model.CustomLut3DPayload
 import com.littlekenzy.lumencam.domain.model.DeviceTier
 import com.littlekenzy.lumencam.domain.model.LookState
 import com.littlekenzy.lumencam.domain.model.QualityProfile
@@ -25,6 +27,7 @@ import com.littlekenzy.lumencam.rendering.gl.EglCore
 import com.littlekenzy.lumencam.rendering.gl.GlFramebuffer
 import com.littlekenzy.lumencam.rendering.gl.GlUtil
 import com.littlekenzy.lumencam.rendering.gl.GradeBinder
+import com.littlekenzy.lumencam.rendering.gl.Lut3DTextureCache
 import com.littlekenzy.lumencam.rendering.gl.LutTextureCache
 import com.littlekenzy.lumencam.rendering.gl.ShaderLibrary
 import com.littlekenzy.lumencam.rendering.gl.Uniforms
@@ -103,6 +106,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
 
     private lateinit var shaders: ShaderLibrary
     private lateinit var luts: LutTextureCache
+    private val luts3D = Lut3DTextureCache(maxEntries = 8)
+    private var sinkRawFbo: GlFramebuffer? = null
 
     private var programsHeavy: Boolean? = null
     private var gradeProgram = 0
@@ -202,6 +207,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 core.makeCurrent(pbuffer!!)
                 shaders = ShaderLibrary(context)
                 luts = LutTextureCache(context)
+                luts3D.probeCapabilities()
                 ensurePrograms(quality.heavyShaders)
             } catch (t: Throwable) {
                 Log.e(TAG, "GL init failed", t)
@@ -371,6 +377,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 inputs.clear()
                 releaseFbos()
                 if (::luts.isInitialized) luts.release()
+                luts3D.release()
                 GlUtil.deleteTexture(curveTex)
                 deletePrograms()
                 sinks.forEach { s -> s.eglSurface?.let { core.releaseSurface(it) } }
@@ -505,6 +512,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             if (newCameraFrame) sampleStabilization()
             buildUvMatrix(uvMatrix, withStabilization = true, s = stab)
             buildUvMatrix(uvMatrixB, withStabilization = true, s = stabB)
+            val customLut = ActiveLut3DRegistry.current
+            val lut3DTex = luts3D.getOrUpload(customLut)
+            val frameTimeSec = ((t0 - startNs) / 1e9f) % 1000f
             GLES30.glUseProgram(gradeProgram)
             GLES30.glUniformMatrix4fv(gradeU["uTexMatrix"], 1, false, texMatrix, 0)
             GLES30.glUniformMatrix4fv(gradeU["uUvMatrix"], 1, false, uvMatrix, 0)
@@ -512,12 +522,37 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             GLES30.glUniform1f(gradeU["uRsBlend"], if (rsActive) 1f else 0f)
             GradeBinder.bind(
                 gradeU, currentLook, input.tex, oes = true, lutTex = lutTex, curveTex = curveTex,
-                timeSec = ((t0 - startNs) / 1e9f) % 1000f,
+                timeSec = frameTimeSec,
                 inputTexelX = 1f / input.w, inputTexelY = 1f / input.h,
                 outputAspect = sceneW.toFloat() / sceneH,
+                lut3DTex = lut3DTex,
+                lut3D = customLut,
             )
             GlUtil.drawQuad()
             var scene = graded
+
+            // Preview-only LUT mode: when recording video with bakeIntoVideo == false, render a
+            // flat/un-LUT'd scene copy for encoder sinks while keeping the LUT visible in viewfinder.
+            var sinkScene = scene
+            if (newCameraFrame && sinks.isNotEmpty() && customLut != null && !customLut.bakeIntoVideo) {
+                val rawFbo = sinkRawFbo ?: GlFramebuffer(sceneW, sceneH).also { sinkRawFbo = it }
+                rawFbo.bind()
+                GLES30.glUseProgram(gradeProgram)
+                GLES30.glUniformMatrix4fv(gradeU["uTexMatrix"], 1, false, texMatrix, 0)
+                GLES30.glUniformMatrix4fv(gradeU["uUvMatrix"], 1, false, uvMatrix, 0)
+                GLES30.glUniformMatrix4fv(gradeU["uUvMatrixB"], 1, false, uvMatrixB, 0)
+                GLES30.glUniform1f(gradeU["uRsBlend"], if (rsActive) 1f else 0f)
+                GradeBinder.bind(
+                    gradeU, currentLook, input.tex, oes = true, lutTex = 0, curveTex = curveTex,
+                    timeSec = frameTimeSec,
+                    inputTexelX = 1f / input.w, inputTexelY = 1f / input.h,
+                    outputAspect = sceneW.toFloat() / sceneH,
+                    lut3DTex = luts3D.dummyTexture(),
+                    lut3D = null,
+                )
+                GlUtil.drawQuad()
+                sinkScene = rawFbo
+            }
 
             // [2] synthetic bokeh
             if (currentLook.portrait.enabled && q.portraitBlur) {
@@ -547,7 +582,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             // interpolation when a 30 fps sensor bridges 60 fps CFR slots), BEFORE display swapBuffers.
             if (newCameraFrame && sinks.isNotEmpty()) {
                 val now = System.nanoTime()
-                val prevTex = if (hasPrevGraded) prevGradedFbo?.texture ?: scene.texture else scene.texture
+                val prevTex = if (hasPrevGraded && sinkScene === scene) prevGradedFbo?.texture ?: sinkScene.texture else sinkScene.texture
                 for (sink in sinks) {
                     val s = sink.eglSurface ?: continue
                     val slotFn = sink.slotsFor
@@ -558,7 +593,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                         GLES30.glViewport(0, 0, sink.width, sink.height)
                         for (slot in slots) {
-                            copy(scene.texture, rotated90 = sink.rotate90, prevTexture = prevTex, blend = slot.blendAlpha)
+                            copy(sinkScene.texture, rotated90 = sink.rotate90, prevTexture = prevTex, blend = slot.blendAlpha)
                             core.setPresentationTime(s, slot.ptsNs)
                             core.swapBuffers(s)
                         }
@@ -567,7 +602,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                         core.makeCurrent(s)
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                         GLES30.glViewport(0, 0, sink.width, sink.height)
-                        copy(scene.texture, rotated90 = sink.rotate90)
+                        copy(sinkScene.texture, rotated90 = sink.rotate90)
                         core.setPresentationTime(s, pts)
                         core.swapBuffers(s)
                     }
@@ -839,8 +874,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     }
 
     private fun releaseFbos() {
-        listOfNotNull(gradedFbo, prevGradedFbo, portraitFbo, blurA, blurB, histFbo).forEach { it.release() }
-        gradedFbo = null; prevGradedFbo = null; hasPrevGraded = false; portraitFbo = null; blurA = null; blurB = null; cachedBackdropTex = 0; histFbo = null
+        listOfNotNull(gradedFbo, prevGradedFbo, sinkRawFbo, portraitFbo, blurA, blurB, histFbo).forEach { it.release() }
+        gradedFbo = null; prevGradedFbo = null; sinkRawFbo = null; hasPrevGraded = false; portraitFbo = null; blurA = null; blurB = null; cachedBackdropTex = 0; histFbo = null
     }
 
     private fun uploadLook() {

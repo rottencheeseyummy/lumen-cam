@@ -35,7 +35,9 @@ class GpuImageProcessor(
     override suspend fun process(input: File, output: File, look: LookState, options: ProcessOptions) {
         val maxGpu = gpu.queryMaxSize()
         val bitmap = decodeUpright(input, minOf(options.maxLongEdge, maxGpu), options)
-        val processed = if (look.isIdentity) bitmap else gpu.render(bitmap, look, heavyShaders())
+        val hasCustom3DLut = com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry.current
+            ?.let { it.isValid && it.intensity > 0.001f } == true
+        val processed = if (look.isIdentity && !hasCustom3DLut) bitmap else gpu.render(bitmap, look, heavyShaders())
         if (processed !== bitmap) bitmap.recycle()
         withContext(Dispatchers.IO) {
             output.outputStream().use { processed.compress(Bitmap.CompressFormat.JPEG, options.jpegQuality.coerceIn(1, 100), it) }
@@ -46,7 +48,9 @@ class GpuImageProcessor(
 
     override suspend fun renderPreview(input: File, look: LookState, options: ProcessOptions, maxEdge: Int): Bitmap {
         val bitmap = decodeUpright(input, maxEdge, options)
-        if (look.isIdentity) return bitmap
+        val hasCustom3DLut = com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry.current
+            ?.let { it.isValid && it.intensity > 0.001f } == true
+        if (look.isIdentity && !hasCustom3DLut) return bitmap
         val out = gpu.render(bitmap, look, heavyShaders())
         bitmap.recycle()
         return out
@@ -139,6 +143,12 @@ class GpuImageProcessor(
 
     private fun writeCommonTags(exif: ExifInterface, location: GeoLocation?) {
         exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lumen Cam")
+        com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry.current?.takeIf { it.isValid && it.intensity > 0.001f }?.let { activeLut ->
+            exif.setAttribute(
+                ExifInterface.TAG_USER_COMMENT,
+                "LumenCam LUT: ${activeLut.title} (${(activeLut.intensity * 100).toInt()}%, ${activeLut.size}^3, ${activeLut.contentHash.take(12)})",
+            )
+        }
         if (exif.getAttribute(ExifInterface.TAG_MAKE) == null) exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
         if (exif.getAttribute(ExifInterface.TAG_MODEL) == null) exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
         if (exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL) == null) {

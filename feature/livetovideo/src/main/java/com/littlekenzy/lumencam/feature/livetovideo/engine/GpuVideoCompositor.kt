@@ -10,6 +10,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES30
 import android.opengl.GLUtils
 import android.view.Surface
+import com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry
 import com.littlekenzy.lumencam.domain.model.FilterPreset
 import com.littlekenzy.lumencam.domain.model.LookAdjustments
 import com.littlekenzy.lumencam.domain.model.ToneCurve
@@ -20,6 +21,7 @@ import com.littlekenzy.lumencam.feature.livetovideo.domain.WatermarkPosition
 import com.littlekenzy.lumencam.rendering.gl.EglCore
 import com.littlekenzy.lumencam.rendering.gl.GlFramebuffer
 import com.littlekenzy.lumencam.rendering.gl.GlUtil
+import com.littlekenzy.lumencam.rendering.gl.Lut3DTextureCache
 import com.littlekenzy.lumencam.rendering.gl.LutTextureCache
 import com.littlekenzy.lumencam.rendering.gl.Uniforms
 import java.nio.ByteBuffer
@@ -54,6 +56,7 @@ class GpuVideoCompositor(
     private val composeU: Uniforms
     private val optFlowU: Uniforms
     private val luts = LutTextureCache(context)
+    private val luts3D = Lut3DTextureCache(maxEntries = 4)
 
     private var texAPrev = 0
     private var texANext = 0
@@ -104,6 +107,7 @@ class GpuVideoCompositor(
         texB = create2dTexture()
         curveTex = create2dTexture()
         overlayTex = create2dTexture()
+        luts3D.probeCapabilities()
     }
 
     /** Uploads an optional watermark / date-time overlay rendered once per export. */
@@ -229,6 +233,18 @@ class GpuVideoCompositor(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, overlayTex)
         GLES30.glUniform1i(composeU["uOverlay"], 4)
+
+        val customLut = ActiveLut3DRegistry.current
+        val lut3DTex = luts3D.getOrUpload(customLut)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE5)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lut3DTex)
+        GLES30.glUniform1i(composeU["uLut3D"], 5)
+        val useCustom3D = customLut != null && customLut.isValid && customLut.intensity > 0.001f && !params.bypassLook
+        GLES30.glUniform1f(composeU["uLut3DMix"], if (useCustom3D) customLut!!.intensity.coerceIn(0f, 1f) else 0f)
+        GLES30.glUniform1f(composeU["uLut3DSize"], if (useCustom3D) customLut!!.size.toFloat() else 2f)
+        GLES30.glUniform1i(composeU["uLut3DTetra"], if (useCustom3D && customLut!!.preferTetrahedral) 1 else 0)
+        GLES30.glUniform1f(composeU["uDither8Bit"], if (useCustom3D && customLut!!.dither8Bit) 1f else 0f)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
         GLES30.glUniform4fv(composeU["uUvRectA"], 1, params.uvRectA, 0)
         GLES30.glUniform4fv(composeU["uUvRectB"], 1, params.uvRectB, 0)
@@ -367,6 +383,7 @@ class GpuVideoCompositor(
         runCatching { egl.makeCurrent(surface) }
         interpFbo?.release()
         luts.release()
+        luts3D.release()
         GlUtil.deleteTexture(texAPrev)
         GlUtil.deleteTexture(texANext)
         GlUtil.deleteTexture(texB)

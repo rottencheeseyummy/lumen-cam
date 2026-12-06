@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -68,6 +69,7 @@ fun SettingsScreen(
     onBack: () -> Unit,
     checkingUpdate: Boolean = false,
     onCheckUpdate: () -> Unit = {},
+    onOpenLutStudio: () -> Unit = {},
     vm: SettingsViewModel = hiltViewModel(),
 ) {
     val s by vm.settings.collectAsStateWithLifecycle()
@@ -75,7 +77,10 @@ fun SettingsScreen(
     val modelStates by vm.modelStates.collectAsStateWithLifecycle()
     val ltvPresets by vm.ltvPresets.collectAsStateWithLifecycle()
     val ltvCacheBytes by vm.ltvCacheBytes.collectAsStateWithLifecycle()
+    val lutCacheBytes by vm.lutCacheBytes.collectAsStateWithLifecycle()
+    val hasGitHubToken by vm.hasGitHubToken.collectAsStateWithLifecycle()
     var showCloudConsent by remember { mutableStateOf(false) }
+    var showGitHubTokenDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val previewSound = remember { ShutterSoundEngine(context) }
     DisposableEffect(Unit) { onDispose { previewSound.release() } }
@@ -378,6 +383,95 @@ fun SettingsScreen(
             ToggleRow("Volume keys take photos", s.volumeKeyShutter) { v -> vm.update { it.copy(volumeKeyShutter = v) } }
         }
 
+        Section("LUT Studio") {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("Custom 3D LUTs, Look Builder & GitHub Packs", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                GlassChip("Open Studio", true, onOpenLutStudio, overGpuGlass = false)
+            }
+            LabeledSlider(
+                label = "Default LUT intensity",
+                value = s.lutDefaultIntensity,
+                onValueChange = { v -> vm.update { it.copy(lutDefaultIntensity = v) } },
+                valueText = "${(s.lutDefaultIntensity * 100).roundToInt()}%",
+                range = 0f..1f,
+                onReset = { vm.update { it.copy(lutDefaultIntensity = 1f) } },
+            )
+            Text("3D LUT interpolation", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("AUTO" to "Auto", "TETRAHEDRAL" to "Tetrahedral", "TRILINEAR" to "Trilinear").forEach { (tok, label) ->
+                    GlassChip(label, s.lutInterpolationMode == tok, { vm.update { it.copy(lutInterpolationMode = tok) } }, overGpuGlass = false)
+                }
+            }
+            Text("3D LUT precision", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("AUTO" to "Auto", "FLOAT16" to "16-bit float", "UINT8_DITHER" to "8-bit + dither").forEach { (tok, label) ->
+                    GlassChip(label, s.lutPrecisionMode == tok, { vm.update { it.copy(lutPrecisionMode = tok) } }, overGpuGlass = false)
+                }
+            }
+            Text("HDR LUT handling", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    "SDR_THEN_EXPAND" to "SDR then expand",
+                    "HLG_WORKING_SPACE" to "HLG space",
+                    "OFF_IN_HDR" to "Off in HDR",
+                ).forEach { (tok, label) ->
+                    GlassChip(label, s.lutHdrMode == tok, { vm.update { it.copy(lutHdrMode = tok) } }, overGpuGlass = false)
+                }
+            }
+            ToggleRow("Auto-import watch folder (Pictures/LumenCam/LUTs)", s.lutWatchFolderEnabled) { v ->
+                vm.update { it.copy(lutWatchFolderEnabled = v) }
+            }
+            ToggleRow("Write LUT name to photo EXIF metadata", s.lutWriteExifTag) { v ->
+                vm.update { it.copy(lutWriteExifTag = v) }
+            }
+            ToggleRow("Track Most Used templates locally", s.lutMostUsedEnabled) { v ->
+                vm.update { it.copy(lutMostUsedEnabled = v) }
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Most Used shelf size: ${s.lutMostUsedShelfSize}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                listOf(4, 6, 8).forEach { n ->
+                    GlassChip("$n", s.lutMostUsedShelfSize == n, { vm.update { it.copy(lutMostUsedShelfSize = n) } }, overGpuGlass = false)
+                }
+            }
+            ToggleRow("Smart scene template suggestions", s.lutSmartSuggestions) { v ->
+                vm.update { it.copy(lutSmartSuggestions = v) }
+            }
+            ToggleRow("Community LUTs (GitHub browser)", s.lutCommunityEnabled) { v ->
+                vm.update { it.copy(lutCommunityEnabled = v) }
+            }
+            ToggleRow("Community downloads Wi-Fi only", s.lutCommunityWifiOnly) { v ->
+                vm.update { it.copy(lutCommunityWifiOnly = v) }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("CUBE" to ".cube", "LUSTRE_3DL" to ".3dl", "HALD_PNG" to "HALD .png", "LUMEN_PACKAGE" to ".lmlut").forEach { (tok, lbl) ->
+                    GlassChip("Export $lbl", s.lutDefaultExportFormat == tok, { vm.update { it.copy(lutDefaultExportFormat = tok) } }, overGpuGlass = false)
+                }
+                listOf(17, 33, 65).forEach { sz ->
+                    GlassChip("${sz}³", s.lutDefaultExportCubeSize == sz, { vm.update { it.copy(lutDefaultExportCubeSize = sz) } }, overGpuGlass = false)
+                }
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassChip(
+                    text = if (hasGitHubToken) "GitHub Token: Set" else "Add GitHub Token",
+                    selected = hasGitHubToken,
+                    onClick = { showGitHubTokenDialog = true },
+                    overGpuGlass = false,
+                )
+                GlassChip(
+                    text = "Reset Most Used",
+                    selected = false,
+                    onClick = vm::resetLutMostUsedStats,
+                    overGpuGlass = false,
+                )
+                GlassChip(
+                    text = "Clear LUT Cache (${"%.1f".format(lutCacheBytes / (1024f * 1024f))} MB)",
+                    selected = false,
+                    onClick = vm::clearLutStudioCache,
+                    overGpuGlass = false,
+                )
+            }
+        }
+
         Section("Appearance") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ThemeMode.entries.forEach { m ->
@@ -456,6 +550,37 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showCloudConsent = false }) { Text("Keep On-Device Only") }
+            },
+        )
+    }
+
+    if (showGitHubTokenDialog) {
+        var tokenDraft by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showGitHubTokenDialog = false },
+            title = { Text("Personal GitHub Token") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Optional: raises GitHub Community LUT rate limit from 60 to 5,000 requests/hour. Stored locally using Android EncryptedSharedPreferences (AES-256-GCM) and only sent to api.github.com.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = tokenDraft,
+                        onValueChange = { tokenDraft = it },
+                        singleLine = true,
+                        label = { Text("ghp_… (leave blank to clear)") },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.saveGitHubToken(tokenDraft)
+                    showGitHubTokenDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGitHubTokenDialog = false }) { Text("Cancel") }
             },
         )
     }

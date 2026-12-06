@@ -138,9 +138,11 @@ class CapturePhotoUseCase(
             )
         }
 
+        val hasCustom3DLut = com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry.current
+            ?.let { it.isValid && it.intensity > 0.001f } == true
         val needsCrop = processor.needsAspectCrop(photo.jpegFile, settings.aspectRatio)
         val finalJpeg: File
-        if (!effectiveLook.isIdentity || mirror || needsCrop) {
+        if (!effectiveLook.isIdentity || hasCustom3DLut || mirror || needsCrop) {
             finalJpeg = File(cacheDir(), "$baseName.jpg")
             processor.process(
                 input = photo.jpegFile,

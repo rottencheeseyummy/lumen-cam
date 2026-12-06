@@ -74,4 +74,27 @@ class LumenCamPerformanceBenchmark {
         device.findObject(By.text("Export"))?.click()
         device.wait(Until.hasObject(By.text("Export Summary")), 2_000)
     }
+
+    @Test
+    fun openLutStudioScrollLibraryAndSwitchLookBuilderTabs() = benchmarkRule.measureRepeated(
+        packageName = "com.littlekenzy.lumencam",
+        metrics = listOf(FrameTimingMetric()),
+        compilationMode = CompilationMode.Partial(),
+        iterations = 3,
+        startupMode = StartupMode.WARM,
+    ) {
+        startActivityAndWait()
+        val lutBtn = device.wait(Until.findObject(By.desc("Open LUT Studio")), 5_000)
+        lutBtn?.click()
+        device.wait(Until.hasObject(By.text("LUT Studio")), 4_000)
+        // Scroll library and exercise Look Builder + Community tabs for 60 fps verification
+        device.swipe(500, 1500, 500, 400, 20)
+        device.findObject(By.text("Look Builder"))?.click()
+        device.wait(Until.hasObject(By.text("Colour")), 3_000)
+        device.findObject(By.text("Quality"))?.click()
+        device.findObject(By.text("HDR"))?.click()
+        device.findObject(By.text("Cinematic"))?.click()
+        device.findObject(By.text("Community"))?.click()
+        device.wait(Until.hasObject(By.text("Community LUTs (GitHub)")), 3_000)
+    }
 }

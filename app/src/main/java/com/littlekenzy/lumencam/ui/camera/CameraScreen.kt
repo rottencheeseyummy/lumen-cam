@@ -18,8 +18,12 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
@@ -137,11 +141,12 @@ fun CameraRoute(
     onOpenSettings: () -> Unit,
     onOpenMagicEraser: (String) -> Unit = {},
     onOpenCleanShotReview: () -> Unit = {},
+    onOpenLutStudio: () -> Unit = {},
     viewModel: CameraViewModel = hiltViewModel(),
 ) {
     CameraPermissionGate {
         CameraGlassTheme {
-            CameraScreen(viewModel, onOpenGallery, onOpenSettings, onOpenMagicEraser, onOpenCleanShotReview)
+            CameraScreen(viewModel, onOpenGallery, onOpenSettings, onOpenMagicEraser, onOpenCleanShotReview, onOpenLutStudio)
         }
     }
 }
@@ -153,6 +158,7 @@ private fun CameraScreen(
     onOpenSettings: () -> Unit,
     onOpenMagicEraser: (String) -> Unit,
     onOpenCleanShotReview: () -> Unit,
+    onOpenLutStudio: () -> Unit,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val stats by vm.renderStats.collectAsStateWithLifecycle()
@@ -319,6 +325,7 @@ private fun CameraScreen(
                 onHdr = vm::onToggleHdr,
                 onLive = vm::onToggleLivePhoto,
                 onVideoFps = vm::onToggleVideoFps,
+                onToggleBakeLut = vm::onToggleBakeLutIntoVideo,
                 onTimer = vm::onCycleTimer,
                 onAspect = vm::onCycleAspect,
                 onSettings = onOpenSettings,
@@ -395,6 +402,7 @@ private fun CameraScreen(
                 landscape = landscape,
                 maxPanelHeight = maxHeight * 0.42f,
                 onOpenGallery = onOpenGallery,
+                onOpenLutStudio = onOpenLutStudio,
                 modifier = bottomModifier,
             )
 
@@ -526,6 +534,7 @@ private fun TopBar(
     onHdr: () -> Unit,
     onLive: () -> Unit,
     onVideoFps: () -> Unit,
+    onToggleBakeLut: () -> Unit,
     onTimer: () -> Unit,
     onAspect: () -> Unit,
     onSettings: () -> Unit,
@@ -581,6 +590,15 @@ private fun TopBar(
                 contentDescription = "Video frame rate $fps fps",
                 textRotation = iconRotation,
             )
+            if (state.activeCustomLutName != null || !state.settings.lutBakeIntoVideo) {
+                GlassChip(
+                    text = if (state.settings.lutBakeIntoVideo) "LUT Baked" else "Preview Only",
+                    selected = !state.settings.lutBakeIntoVideo,
+                    onClick = onToggleBakeLut,
+                    contentDescription = if (state.settings.lutBakeIntoVideo) "LUT baked in" else "Preview only keep flat log",
+                    textRotation = iconRotation,
+                )
+            }
         }
         if (!state.mode.isVideo) {
             GlassIconButton(
@@ -594,6 +612,7 @@ private fun TopBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BottomControls(
     vm: CameraViewModel,
@@ -604,6 +623,7 @@ private fun BottomControls(
     landscape: Boolean,
     maxPanelHeight: Dp,
     onOpenGallery: () -> Unit,
+    onOpenLutStudio: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -638,6 +658,14 @@ private fun BottomControls(
                     onStylePad = { tone, color ->
                         vm.onAdjustments(state.look.adjustments.copy(styleTone = tone, styleColor = color))
                     },
+                    mostUsedTemplates = state.mostUsedTemplates,
+                    studioTemplates = state.studioTemplates,
+                    importedLuts = state.importedLuts,
+                    smartSuggestions = state.smartSuggestions,
+                    activeCustomLutName = state.activeCustomLutName,
+                    onApplyTemplate = vm::onApplyStudioTemplate,
+                    onApplyLut = vm::onApplyImportedLut,
+                    onOpenLutStudio = onOpenLutStudio,
                     modifier = panelModifier,
                 )
                 CameraPanel.ADJUST -> AdjustPanel(
@@ -667,7 +695,32 @@ private fun BottomControls(
             }
         }
 
-        // Look toolbar
+        // Quick-switch Liquid Glass wheel for Most Used templates (triggered by long-pressing Filters button)
+        if (state.showQuickSwitchWheel && state.mostUsedTemplates.isNotEmpty()) {
+            GlassPanel(
+                modifier = Modifier.padding(horizontal = 12.dp).fillMaxWidth(),
+                glassKey = "quickwheel",
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(10.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Quick Switch · Most Used", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                        GlassChip("LUT Studio", false, { vm.onShowQuickSwitchWheel(false); onOpenLutStudio() })
+                    }
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        state.mostUsedTemplates.forEach { tpl ->
+                            GlassChip(
+                                text = tpl.name,
+                                selected = state.activeCustomLutName == tpl.name,
+                                onClick = { vm.onApplyStudioTemplate(tpl) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Look toolbar (long-press Filters opens Quick-Switch Wheel)
         Row(
             Modifier
                 .glassRegion("toolbar", 24.dp, order = 4)
@@ -675,13 +728,35 @@ private fun BottomControls(
                 .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.2.dp)
                 .padding(horizontal = 6.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            GlassIconButton(Icons.Rounded.AutoAwesome, "Filters", { vm.onTogglePanel(CameraPanel.FILTERS) }, size = 38.dp,
-                active = state.panel == CameraPanel.FILTERS, iconRotation = iconRotation)
+            Box(
+                Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(if (state.panel == CameraPanel.FILTERS || state.showQuickSwitchWheel) LumenColors.Gold.copy(alpha = 0.28f) else Color.Transparent)
+                    .combinedClickable(
+                        onClick = {
+                            if (state.showQuickSwitchWheel) vm.onShowQuickSwitchWheel(false)
+                            else vm.onTogglePanel(CameraPanel.FILTERS)
+                        },
+                        onLongClick = { vm.onShowQuickSwitchWheel(!state.showQuickSwitchWheel) },
+                    )
+                    .semantics { contentDescription = "Filters. Long press for Most Used quick switch." },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (state.panel == CameraPanel.FILTERS || state.activeCustomLutName != null) LumenColors.Gold else Color.White,
+                    modifier = Modifier.size(20.dp).rotate(iconRotation),
+                )
+            }
             GlassIconButton(Icons.Rounded.Tune, "Adjustments", { vm.onTogglePanel(CameraPanel.ADJUST) }, size = 38.dp,
                 active = state.panel == CameraPanel.ADJUST, iconRotation = iconRotation)
             GlassIconButton(Icons.AutoMirrored.Rounded.ShowChart, "Tone curve", { vm.onTogglePanel(CameraPanel.CURVES) }, size = 38.dp,
                 active = state.panel == CameraPanel.CURVES, iconRotation = iconRotation)
+            GlassChip("LUT", state.activeCustomLutName != null, onOpenLutStudio, contentDescription = "Open LUT Studio")
             if (state.mode == CaptureMode.PRO) {
                 GlassChip("PRO", state.panel == CameraPanel.PRO, { vm.onTogglePanel(CameraPanel.PRO) }, contentDescription = "Pro controls")
             }

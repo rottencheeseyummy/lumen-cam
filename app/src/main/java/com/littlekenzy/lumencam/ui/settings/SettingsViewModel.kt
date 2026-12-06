@@ -13,6 +13,7 @@ import com.littlekenzy.lumencam.feature.eraser.data.ModelSpec
 import com.littlekenzy.lumencam.feature.livetovideo.data.ClipAnalyzer
 import com.littlekenzy.lumencam.feature.livetovideo.data.PresetRepository
 import com.littlekenzy.lumencam.feature.livetovideo.domain.SavedPreset
+import com.littlekenzy.lumencam.feature.lutstudio.data.LutStudioRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -30,6 +31,7 @@ class SettingsViewModel @Inject constructor(
     private val modelManager: ModelManager,
     private val presetRepository: PresetRepository,
     private val clipAnalyzer: ClipAnalyzer,
+    private val lutStudioRepo: LutStudioRepository,
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = repo.settings.stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
@@ -42,12 +44,20 @@ class SettingsViewModel @Inject constructor(
     private val _ltvCacheBytes = MutableStateFlow(clipAnalyzer.cacheSizeBytes())
     val ltvCacheBytes: StateFlow<Long> = _ltvCacheBytes.asStateFlow()
 
+    private val _lutCacheBytes = MutableStateFlow(0L)
+    val lutCacheBytes: StateFlow<Long> = _lutCacheBytes.asStateFlow()
+
+    private val _hasGitHubToken = MutableStateFlow(false)
+    val hasGitHubToken: StateFlow<Boolean> = _hasGitHubToken.asStateFlow()
+
     val tierScore: Int get() = _profile.value?.let { DeviceTierClassifier.score(it.specs) } ?: 0
 
     fun loadProfile() = viewModelScope.launch {
         if (_profile.value == null) _profile.value = runCatching { profiles.profile() }.getOrNull()
         modelManager.refreshStates()
         _ltvCacheBytes.value = clipAnalyzer.cacheSizeBytes()
+        _lutCacheBytes.value = lutStudioRepo.storage.computeStats().communityCacheBytes
+        _hasGitHubToken.value = lutStudioRepo.githubClient.hasGitHubToken()
     }
 
     fun update(transform: (AppSettings) -> AppSettings) = viewModelScope.launch { repo.update(transform) }
@@ -67,5 +77,19 @@ class SettingsViewModel @Inject constructor(
     fun clearLtvAnalysisCache() {
         clipAnalyzer.clearCache()
         _ltvCacheBytes.value = clipAnalyzer.cacheSizeBytes()
+    }
+
+    fun resetLutMostUsedStats() = viewModelScope.launch {
+        lutStudioRepo.resetUsageStats()
+    }
+
+    fun clearLutStudioCache() {
+        lutStudioRepo.storage.clearCommunityCache(0L)
+        _lutCacheBytes.value = lutStudioRepo.storage.computeStats().communityCacheBytes
+    }
+
+    fun saveGitHubToken(token: String) {
+        lutStudioRepo.githubClient.setGitHubToken(token)
+        _hasGitHubToken.value = lutStudioRepo.githubClient.hasGitHubToken()
     }
 }

@@ -1,0 +1,265 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-06T00:00:00Z",
+  "reportIssueUrl": "https://github.com/rottencheeseyummy/lumen-cam/issues/new?labels=community-lut-report&title=Report+Community+LUT+Repository",
+  "repositories": [
+    {
+      "id": "t3mujinpack/t3mujinpack",
+      "name": "t3mujinpack Film Emulation",
+      "fullName": "t3mujinpack/t3mujinpack",
+      "author": "t3mujinpack",
+      "description": "Classic analog film emulation HaldCLUT pack (Kodak, Fuji, Agfa, Ilford colour & B&W stocks).",
+      "htmlUrl": "https://github.com/t3mujinpack/t3mujinpack",
+      "defaultBranch": "master",
+      "licence": "MIT",
+      "stars": 1100,
+      "lutCount": 51,
+      "formats": ["png"],
+      "tags": ["film", "hald", "analog", "bw", "kodak", "fuji"],
+      "lutRootPath": "haldcluts",
+      "samplePaths": [
+        "haldcluts/t3mujinpack - Black and White - AGFA APX 100.png",
+        "haldcluts/t3mujinpack - Black and White - AGFA APX 25.png",
+        "haldcluts/t3mujinpack - Black and White - Fuji Neopan 1600.png"
+      ]
+    },
+    {
+      "id": "cedeber/hald-clut",
+      "name": "HaldCLUT Master Collection",
+      "fullName": "cedeber/hald-clut",
+      "author": "cedeber",
+      "description": "Large curated collection of 350+ HaldCLUT film, vintage, cinematic and creative PNG LUTs.",
+      "htmlUrl": "https://github.com/cedeber/hald-clut",
+      "defaultBranch": "master",
+      "licence": "GPL-3.0",
+      "stars": 341,
+      "lutCount": 350,
+      "formats": ["png"],
+      "tags": ["hald", "film", "creative", "vintage"],
+      "lutRootPath": "HaldCLUT",
+      "samplePaths": [
+        "HaldCLUT/Apple/Apple Black.png",
+        "HaldCLUT/Apple/Apple Intense Cold.png",
+        "HaldCLUT/Apple/Apple Intense Warm.png"
+      ]
+    },
+    {
+      "id": "aras-p/smol-cube",
+      "name": "Reference Cinema & ACES Cubes",
+      "fullName": "aras-p/smol-cube",
+      "author": "aras-p",
+      "description": "Reference .cube LUTs including Khronos PBR Neutral, Kodak 2383 D65 print film and ACES LMT.",
+      "htmlUrl": "https://github.com/aras-p/smol-cube",
+      "defaultBranch": "main",
+      "licence": "unknown",
+      "stars": 62,
+      "lutCount": 8,
+      "formats": ["cube"],
+      "tags": ["cinema", "kodak2383", "aces", "reference"],
+      "lutRootPath": "tests/luts",
+      "samplePaths": [
+        "tests/luts/khronos-pbrNeutral.cube",
+        "tests/luts/resolve-DCI-P3 Kodak 2383 D65.cube",
+        "tests/luts/resolve-LMT ACES v0.1.1.cube"
+      ]
+    },
+    {
+      "id": "isaacrowntree/color-grade-ai",
+      "name": "Correction & Contrast .cube Pack",
+      "fullName": "isaacrowntree/color-grade-ai",
+      "author": "isaacrowntree",
+      "description": "MIT-licensed technical & creative .cube correction LUTs for Resolve, Premiere and mobile grading.",
+      "htmlUrl": "https://github.com/isaacrowntree/color-grade-ai",
+      "defaultBranch": "main",
+      "licence": "MIT",
+      "stars": 47,
+      "lutCount": 27,
+      "formats": ["cube"],
+      "tags": ["correction", "contrast", "cube", "technical"],
+      "lutRootPath": "correction_luts",
+      "samplePaths": [
+        "correction_luts/black_crush.cube",
+        "correction_luts/black_crush_50.cube",
+        "correction_luts/black_crush_70.cube"
+      ]
+    },
+    {
+      "id": "JakubOchnik/Cube-LUT-Loader",
+      "name": "Log Conversion Reference Cubes",
+      "fullName": "JakubOchnik/Cube-LUT-Loader",
+      "author": "JakubOchnik",
+      "description": "1D & 3D .cube reference LUTs including Fujifilm X-T3 F-Log to BT.709 and A-Log transforms.",
+      "htmlUrl": "https://github.com/JakubOchnik/Cube-LUT-Loader",
+      "defaultBranch": "main",
+      "licence": "unknown",
+      "stars": 35,
+      "lutCount": 3,
+      "formats": ["cube"],
+      "tags": ["log", "flog", "rec709", "technical"],
+      "lutRootPath": "src/test/resources",
+      "samplePaths": [
+        "src/test/resources/xt3_flog_bt709.cube",
+        "src/test/resources/alog.cube",
+        "src/test/resources/17p_cmp.cube"
+      ]
+    },
+    {
+      "id": "slaycamera/luts",
+      "name": "Slay Cinematic LUTs",
+      "fullName": "slaycamera/luts",
+      "author": "slaycamera",
+      "description": "Five original CC-BY-4.0 cinematic .cube LUTs (Amber, Fade, Neon and stylised looks).",
+      "htmlUrl": "https://github.com/slaycamera/luts",
+      "defaultBranch": "main",
+      "licence": "CC-BY-4.0",
+      "stars": 32,
+      "lutCount": 5,
+      "formats": ["cube"],
+      "tags": ["cinematic", "amber", "fade", "neon"],
+      "lutRootPath": "luts",
+      "samplePaths": [
+        "luts/slay-01-amber.cube",
+        "luts/slay-02-fade.cube",
+        "luts/slay-03-neon.cube"
+      ]
+    },
+    {
+      "id": "AbsurdePhoton/dominant-colors-3d-color-space",
+      "name": "AbsurdePhoton 1D & 3D Palette LUTs",
+      "fullName": "AbsurdePhoton/dominant-colors-3d-color-space",
+      "author": "AbsurdePhoton",
+      "description": "Open-source colour-space LUTs (1D B&W Bone, Amber and palette-derived .cube files).",
+      "htmlUrl": "https://github.com/AbsurdePhoton/dominant-colors-3d-color-space",
+      "defaultBranch": "master",
+      "licence": "GPL-3.0",
+      "stars": 30,
+      "lutCount": 4,
+      "formats": ["cube"],
+      "tags": ["palette", "bw", "1d", "color-space"],
+      "lutRootPath": "lut",
+      "samplePaths": [
+        "lut/1D-BW-Bone.cube",
+        "lut/1D-Color-Amber.cube"
+      ]
+    },
+    {
+      "id": "Nickardson/lut-previewer",
+      "name": "ReShade & HaldCLUT Cinematic Strips",
+      "fullName": "Nickardson/lut-previewer",
+      "author": "Nickardson",
+      "description": "30 strip & HaldCLUT PNG grading LUTs for quick cinematic and game-style colour looks.",
+      "htmlUrl": "https://github.com/Nickardson/lut-previewer",
+      "defaultBranch": "master",
+      "licence": "GPL-3.0",
+      "stars": 15,
+      "lutCount": 30,
+      "formats": ["png"],
+      "tags": ["strip", "cinematic", "hald", "reshade"],
+      "lutRootPath": "src/assets/luts",
+      "samplePaths": [
+        "src/assets/luts/32/Cinematic 01.png",
+        "src/assets/luts/32/Cinematic 02.png"
+      ]
+    },
+    {
+      "id": "scernst13/HaldCLUT-Cube-Files",
+      "name": "CC0 Kodak & Film Real-Time Cubes",
+      "fullName": "scernst13/HaldCLUT-Cube-Files",
+      "author": "scernst13",
+      "description": "Public-domain CC0-1.0 Kodak Ektachrome & Elite Chrome film simulations converted to real-time .cube files.",
+      "htmlUrl": "https://github.com/scernst13/HaldCLUT-Cube-Files",
+      "defaultBranch": "main",
+      "licence": "CC0-1.0",
+      "stars": 6,
+      "lutCount": 14,
+      "formats": ["cube"],
+      "tags": ["kodak", "ektachrome", "film", "realtime", "cc0"],
+      "lutRootPath": "Kodak Converted",
+      "samplePaths": [
+        "Kodak Converted/Kodak E-100 GX Ektachrome 100.cube",
+        "Kodak Converted/Kodak Ektachrome 100 VS.cube",
+        "Kodak Converted/Kodak Elite Chrome 200.cube"
+      ]
+    },
+    {
+      "id": "Jack4B/Retro-Film-LUTs",
+      "name": "Retro-Film 144³ HaldCLUT Library",
+      "fullName": "Jack4B/Retro-Film-LUTs",
+      "author": "Jack4B",
+      "description": "260 retro analog film HaldCLUT PNG files sourced from RawTherapee Film Simulation Collection.",
+      "htmlUrl": "https://github.com/Jack4B/Retro-Film-LUTs",
+      "defaultBranch": "main",
+      "licence": "unknown",
+      "stars": 2,
+      "lutCount": 260,
+      "formats": ["png"],
+      "tags": ["retro", "film", "hald", "analog", "bw"],
+      "lutRootPath": "luts",
+      "samplePaths": [
+        "luts/bw/agfa_apx_100.png",
+        "luts/bw/agfa_apx_25.png",
+        "luts/bw/fuji_neopan_1600.png"
+      ]
+    },
+    {
+      "id": "Lts1sds/filmcam",
+      "name": "FilmCam Analog Stocks",
+      "fullName": "Lts1sds/filmcam",
+      "author": "Lts1sds",
+      "description": "14 classic disposable, Ilford Delta 3200 and Kodak Ektar 100 HaldCLUT film stock PNGs.",
+      "htmlUrl": "https://github.com/Lts1sds/filmcam",
+      "defaultBranch": "main",
+      "licence": "GPL-3.0",
+      "stars": 2,
+      "lutCount": 14,
+      "formats": ["png"],
+      "tags": ["film", "disposable", "ektar", "delta3200"],
+      "lutRootPath": "luts",
+      "samplePaths": [
+        "luts/delta-3200.png",
+        "luts/disposable.png",
+        "luts/ektar-100.png"
+      ]
+    },
+    {
+      "id": "TrondW/glassmeter-film-looks",
+      "name": "GlassMeter 30 Film Simulations",
+      "fullName": "TrondW/glassmeter-film-looks",
+      "author": "TrondW",
+      "description": "30 calibrated CC-BY-4.0 33-point sRGB .cube film stocks (CineStill 400D/50D/800T, Portra, Gold).",
+      "htmlUrl": "https://github.com/TrondW/glassmeter-film-looks",
+      "defaultBranch": "main",
+      "licence": "CC-BY-4.0",
+      "stars": 1,
+      "lutCount": 30,
+      "formats": ["cube"],
+      "tags": ["cinestill", "film", "srgb", "cube", "33pt"],
+      "lutRootPath": "luts/cube-srgb-33",
+      "samplePaths": [
+        "luts/cube-srgb-33/cinestill-400d.cube",
+        "luts/cube-srgb-33/cinestill-50d.cube",
+        "luts/cube-srgb-33/cinestill-800t.cube"
+      ]
+    },
+    {
+      "id": "peekungdev/luts-e-pl7",
+      "name": "Fuji Classic Chrome & Color Chrome",
+      "fullName": "peekungdev/luts-e-pl7",
+      "author": "peekungdev",
+      "description": "Fujifilm Classic Chrome, Color Chrome Strong & FX Blue calibrated .cube LUTs.",
+      "htmlUrl": "https://github.com/peekungdev/luts-e-pl7",
+      "defaultBranch": "main",
+      "licence": "GPL-3.0",
+      "stars": 1,
+      "lutCount": 6,
+      "formats": ["cube"],
+      "tags": ["fuji", "classic-chrome", "street", "cube"],
+      "lutRootPath": "luts",
+      "samplePaths": [
+        "luts/Fuji Classic Chrome (E-PL7).cube",
+        "luts/Fuji Classic Chrome + Color Chrome Strong (E-PL7).cube",
+        "luts/Fuji Classic Chrome + Color Chrome Strong + FX Blue Strong (E-PL7).cube"
+      ]
+    }
+  ]
+}

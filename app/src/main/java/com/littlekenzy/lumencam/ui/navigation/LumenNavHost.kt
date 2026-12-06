@@ -18,6 +18,7 @@ import com.littlekenzy.lumencam.feature.cleanshot.ui.CleanShotReviewScreen
 import com.littlekenzy.lumencam.feature.eraser.ui.MagicEraserScreen
 import com.littlekenzy.lumencam.feature.livetovideo.data.LiveToVideoSessionBridge
 import com.littlekenzy.lumencam.feature.livetovideo.ui.LiveToVideoScreen
+import com.littlekenzy.lumencam.feature.lutstudio.ui.LutStudioScreen
 import com.littlekenzy.lumencam.ui.camera.CameraRoute
 import com.littlekenzy.lumencam.ui.editor.EditorScreen
 import com.littlekenzy.lumencam.ui.gallery.GalleryScreen
@@ -32,6 +33,7 @@ object Routes {
     const val MAGIC_ERASER = "eraser?uri={uri}"
     const val CLEAN_SHOT_REVIEW = "cleanshot_review"
     const val LIVE_TO_VIDEO = "live_to_video"
+    const val LUT_STUDIO = "lut_studio"
     const val SETTINGS = "settings"
     fun viewer(id: Long) = "viewer/$id"
     fun editor(id: Long) = "editor/$id"
@@ -46,6 +48,8 @@ fun LumenNavHost(
     onIncomingEditConsumed: () -> Unit = {},
     incomingLiveToVideoTrigger: Int = 0,
     onIncomingLiveToVideoConsumed: () -> Unit = {},
+    incomingLutStudioTrigger: Int = 0,
+    onIncomingLutStudioConsumed: () -> Unit = {},
     liveToVideoBridge: LiveToVideoSessionBridge? = null,
 ) {
     val nav = rememberNavController()
@@ -67,6 +71,14 @@ fun LumenNavHost(
         }
     }
 
+    // Entry point: Android Share Sheet ("Add to LumenCam LUTs") opens LUT Studio Importer.
+    LaunchedEffect(incomingLutStudioTrigger) {
+        if (incomingLutStudioTrigger > 0) {
+            nav.navigate(Routes.LUT_STUDIO)
+            onIncomingLutStudioConsumed()
+        }
+    }
+
     NavHost(
         navController = nav,
         startDestination = Routes.CAMERA,
@@ -81,6 +93,7 @@ fun LumenNavHost(
                 onOpenSettings = { nav.navigate(Routes.SETTINGS) },
                 onOpenMagicEraser = { uri -> nav.navigate(Routes.magicEraser(uri)) },
                 onOpenCleanShotReview = { nav.navigate(Routes.CLEAN_SHOT_REVIEW) },
+                onOpenLutStudio = { nav.navigate(Routes.LUT_STUDIO) },
             )
         }
         composable(Routes.GALLERY) {
@@ -173,11 +186,15 @@ fun LumenNavHost(
         composable(Routes.LIVE_TO_VIDEO) {
             LiveToVideoScreen(onBack = { nav.popBackStack() })
         }
+        composable(Routes.LUT_STUDIO) {
+            LutStudioScreen(onBack = { nav.popBackStack() })
+        }
         composable(Routes.SETTINGS) {
             SettingsScreen(
                 onBack = { nav.popBackStack() },
                 checkingUpdate = checkingUpdate,
                 onCheckUpdate = onCheckUpdate,
+                onOpenLutStudio = { nav.navigate(Routes.LUT_STUDIO) },
             )
         }
     }

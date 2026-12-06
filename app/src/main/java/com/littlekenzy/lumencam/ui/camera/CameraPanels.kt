@@ -49,6 +49,8 @@ import com.littlekenzy.lumencam.domain.model.LookAdjustments
 import com.littlekenzy.lumencam.domain.model.LookState
 import com.littlekenzy.lumencam.domain.model.ManualSettings
 import com.littlekenzy.lumencam.domain.model.ToneCurve
+import com.littlekenzy.lumencam.feature.lutstudio.domain.LookTemplate
+import com.littlekenzy.lumencam.feature.lutstudio.domain.StoredLutItem
 import com.littlekenzy.lumencam.ui.components.PhotographicStylePad
 import com.littlekenzy.lumencam.ui.components.ToneCurveEditor
 import java.util.Locale
@@ -69,40 +71,121 @@ fun FilterPanel(
     onFilter: (FilterPreset) -> Unit,
     onIntensity: (Float) -> Unit,
     onStylePad: (tone: Float, color: Float) -> Unit,
+    mostUsedTemplates: List<LookTemplate> = emptyList(),
+    studioTemplates: List<LookTemplate> = emptyList(),
+    importedLuts: List<StoredLutItem> = emptyList(),
+    smartSuggestions: List<LookTemplate> = emptyList(),
+    activeCustomLutName: String? = null,
+    onApplyTemplate: (LookTemplate) -> Unit = {},
+    onApplyLut: (StoredLutItem) -> Unit = {},
+    onOpenLutStudio: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    var category by remember(look.filter.category) { mutableStateOf(look.filter.category) }
-    val presets = remember(category) { FilterPreset.byCategory(category) }
+    var selectedTab by remember { mutableStateOf("PRO_STYLE") } // PRO_STYLE, CREATIVE, MOST_USED, TEMPLATES, LUTS
+    val presets = remember(selectedTab) {
+        when (selectedTab) {
+            "CREATIVE" -> FilterPreset.byCategory(FilterCategory.CREATIVE)
+            else -> FilterPreset.byCategory(FilterCategory.PRO_STYLE)
+        }
+    }
 
     GlassPanel(modifier = modifier, glassKey = "panel", contentPadding = PaddingValues(12.dp)) {
         Column(
             Modifier.verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            // Smart scene suggestions strip (Section 7)
+            if (smartSuggestions.isNotEmpty()) {
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Suggested:", style = MaterialTheme.typography.labelSmall, color = LumenColors.Gold)
+                    smartSuggestions.forEach { tpl ->
+                        GlassChip(
+                            text = tpl.name,
+                            selected = false,
+                            onClick = { onApplyTemplate(tpl) },
+                            contentDescription = "Suggested template ${tpl.name}",
+                        )
+                    }
+                }
+            }
+
+            // Filter & LUT Studio group tabs
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                FilterCategory.entries.forEach { cat ->
-                    GlassChip(
-                        text = cat.label,
-                        selected = cat == category,
-                        onClick = { category = cat },
-                        contentDescription = "Category ${cat.label}",
-                    )
-                }
+                GlassChip("Pro Styles", selectedTab == "PRO_STYLE", { selectedTab = "PRO_STYLE" })
+                GlassChip("Film", selectedTab == "CREATIVE", { selectedTab = "CREATIVE" })
+                GlassChip("Most Used", selectedTab == "MOST_USED", { selectedTab = "MOST_USED" })
+                GlassChip("Templates", selectedTab == "TEMPLATES", { selectedTab = "TEMPLATES" })
+                GlassChip("LUTs (${importedLuts.size})", selectedTab == "LUTS", { selectedTab = "LUTS" })
+                GlassChip("LUT Studio", false, onOpenLutStudio, contentDescription = "Open LUT Studio")
             }
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                presets.forEach { f ->
-                    StyleSwatchChip(
-                        preset = f,
-                        selected = f.id == look.filter.id,
-                        onClick = { onFilter(f) },
-                    )
+
+            when (selectedTab) {
+                "MOST_USED" -> {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        mostUsedTemplates.forEach { tpl ->
+                            GlassChip(
+                                text = tpl.name,
+                                selected = activeCustomLutName == tpl.name,
+                                onClick = { onApplyTemplate(tpl) },
+                                contentDescription = "Most used ${tpl.name}",
+                            )
+                        }
+                    }
+                }
+                "TEMPLATES" -> {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        studioTemplates.forEach { tpl ->
+                            GlassChip(
+                                text = tpl.name,
+                                selected = activeCustomLutName == tpl.name,
+                                onClick = { onApplyTemplate(tpl) },
+                                contentDescription = "Template ${tpl.name}",
+                            )
+                        }
+                    }
+                }
+                "LUTS" -> {
+                    if (importedLuts.isEmpty()) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("No imported LUTs yet.", style = MaterialTheme.typography.bodySmall, color = LocalGlassStyle.current.contentMuted)
+                            GlassChip("Import / Community", true, onOpenLutStudio)
+                        }
+                    } else {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            importedLuts.forEach { lut ->
+                                GlassChip(
+                                    text = lut.title,
+                                    selected = activeCustomLutName == lut.title,
+                                    onClick = { onApplyLut(lut) },
+                                    contentDescription = "LUT ${lut.title}",
+                                )
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        presets.forEach { f ->
+                            StyleSwatchChip(
+                                preset = f,
+                                selected = f.id == look.filter.id && activeCustomLutName == null,
+                                onClick = { onFilter(f) },
+                            )
+                        }
+                    }
                 }
             }
             PhotographicStylePad(
@@ -111,9 +194,9 @@ fun FilterPanel(
                 accentColor = Color(look.filter.swatchArgb),
                 onChange = onStylePad,
             )
-            if (look.filter.lutAsset != null) {
+            if (look.filter.lutAsset != null || activeCustomLutName != null) {
                 LabeledSlider(
-                    label = "Palette",
+                    label = activeCustomLutName ?: "Palette",
                     value = look.filterIntensity,
                     onValueChange = onIntensity,
                     valueText = "${(look.filterIntensity * 100).roundToInt()}%",

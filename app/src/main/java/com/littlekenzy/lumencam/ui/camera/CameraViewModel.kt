@@ -15,10 +15,12 @@ import com.littlekenzy.lumencam.domain.camera.CameraControllerFactory
 import com.littlekenzy.lumencam.domain.camera.CameraSessionState
 import com.littlekenzy.lumencam.domain.camera.ExposureInfo
 import com.littlekenzy.lumencam.domain.camera.RecordingSpec
+import com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry
 import com.littlekenzy.lumencam.domain.model.AspectRatioMode
 import com.littlekenzy.lumencam.domain.model.CameraBackend
 import com.littlekenzy.lumencam.domain.model.CameraLens
 import com.littlekenzy.lumencam.domain.model.CaptureMode
+import com.littlekenzy.lumencam.domain.model.DeviceTier
 import com.littlekenzy.lumencam.domain.model.FeatureFlags
 import com.littlekenzy.lumencam.domain.model.FilterPreset
 import com.littlekenzy.lumencam.domain.model.FlashMode
@@ -41,6 +43,13 @@ import com.littlekenzy.lumencam.domain.usecase.SaveVideoUseCase
 import com.littlekenzy.lumencam.feature.cleanshot.domain.CaptureBurstUseCase
 import com.littlekenzy.lumencam.feature.cleanshot.domain.CleanShotCaptureProgress
 import com.littlekenzy.lumencam.feature.eraser.ml.LiveLensHazeAnalyzer
+import com.littlekenzy.lumencam.feature.lutstudio.data.LutStudioRepository
+import com.littlekenzy.lumencam.feature.lutstudio.data.UsageRanker
+import com.littlekenzy.lumencam.feature.lutstudio.domain.ApplyLookUseCase
+import com.littlekenzy.lumencam.feature.lutstudio.domain.LookTemplate
+import com.littlekenzy.lumencam.feature.lutstudio.domain.StoredLutItem
+import com.littlekenzy.lumencam.feature.lutstudio.domain.TrackUsageUseCase
+import com.littlekenzy.lumencam.feature.lutstudio.worker.RecordingGuard
 import com.littlekenzy.lumencam.rendering.GlassRegion
 import com.littlekenzy.lumencam.rendering.PreviewRect
 import com.littlekenzy.lumencam.util.HardwareKeyBus
@@ -102,6 +111,9 @@ class CameraViewModel @Inject constructor(
     private val keyBus: HardwareKeyBus,
     private val detector: CameraCapabilityDetector,
     private val captureCleanShotBurst: CaptureBurstUseCase,
+    private val lutStudioRepo: LutStudioRepository,
+    private val applyLook: ApplyLookUseCase,
+    private val trackLutUsage: TrackUsageUseCase,
 ) : ViewModel() {
 
     val renderer = pipelineFactory.createRenderer()
@@ -223,7 +235,42 @@ class CameraViewModel @Inject constructor(
         viewModelScope.launch {
             observeGallery().collect { list -> _state.update { it.copy(lastMedia = list.firstOrNull()) } }
         }
-        viewModelScope.launch { recorder.state.collect { rs -> _state.update { it.copy(recording = rs) } } }
+        viewModelScope.launch {
+            recorder.state.collect { rs ->
+                RecordingGuard.isRecordingVideo = rs is com.littlekenzy.lumencam.domain.camera.RecordingState.Recording
+                _state.update { it.copy(recording = rs) }
+            }
+        }
+        viewModelScope.launch {
+            lutStudioRepo.ensureSeeded()
+            val launchTpl = lutStudioRepo.getLaunchTemplate()
+            if (launchTpl != null) {
+                val tier = _state.value.settings.tierOverride ?: _state.value.profile?.detectedTier ?: DeviceTier.MID
+                applyLook.applyTemplate(launchTpl, tier)
+            }
+        }
+        viewModelScope.launch {
+            kotlinx.coroutines.flow.combine(
+                lutStudioRepo.observeMostUsedTemplates(8),
+                lutStudioRepo.templates,
+                lutStudioRepo.luts,
+                ActiveLut3DRegistry.active,
+            ) { mostUsed, tpls, luts, active3D ->
+                Triple(mostUsed, tpls, luts to active3D)
+            }.collect { (mostUsed, tpls, pair) ->
+                val (luts, active3D) = pair
+                val shelfLimit = _state.value.settings.lutMostUsedShelfSize.coerceIn(4, 8)
+                _state.update {
+                    it.copy(
+                        mostUsedTemplates = mostUsed.take(shelfLimit),
+                        studioTemplates = tpls,
+                        importedLuts = luts,
+                        activeCustomLutName = active3D?.takeIf { p -> p.isValid && p.intensity > 0.001f }?.title,
+                    )
+                }
+                if (active3D != null) renderer.requestRender()
+            }
+        }
         viewModelScope.launch { keyBus.shutter.collect { onShutter() } }
         viewModelScope.launch {
             _state.map { it.effectiveLook() }.distinctUntilChanged().collect { renderer.setLook(it) }
@@ -235,6 +282,24 @@ class CameraViewModel @Inject constructor(
         viewModelScope.launch {
             renderer.histogram.collect { bins ->
                 val st = _state.value
+                if (st.settings.lutSmartSuggestions && st.studioTemplates.isNotEmpty()) {
+                    val hint = UsageRanker.classifySceneFromHistogram(
+                        histogram = bins,
+                        isPortraitMode = st.mode == CaptureMode.PORTRAIT,
+                        isHdr = st.hdr,
+                        isActionFps60 = st.settings.videoFps >= 60,
+                    )
+                    val suggestions = UsageRanker.suggestForScene(
+                        templates = st.studioTemplates,
+                        scene = hint,
+                        events = emptyList(),
+                        nowMs = System.currentTimeMillis(),
+                        limit = 3,
+                    )
+                    if (suggestions != st.smartSuggestions) {
+                        _state.update { it.copy(smartSuggestions = suggestions) }
+                    }
+                }
                 if (!st.settings.lensDirtWarning || !started || st.isRecording || st.cleanShotProgress.active) return@collect
                 if (lensHazeAnalyzer.onHistogram(bins)) {
                     _state.update { it.copy(lensDirtBanner = "Lens looks dirty. Wipe it for a sharper photo.") }
@@ -578,13 +643,102 @@ class CameraViewModel @Inject constructor(
     }
 
     fun onFilterSelected(filter: FilterPreset) {
-        _state.update { it.copy(look = it.look.copy(filter = filter)) }
-        viewModelScope.launch { settingsRepo.update { it.copy(lastFilterId = filter.id) } }
+        ActiveLut3DRegistry.clear()
+        _state.update { it.copy(look = it.look.copy(filter = filter), activeCustomLutName = null) }
+        viewModelScope.launch { settingsRepo.update { it.copy(lastFilterId = filter.id, activeLutStudioTemplateId = "", activeLutStudioName = "") } }
         _events.tryEmit(CameraEvent.LightHaptic())
+    }
+
+    fun onApplyStudioTemplate(template: LookTemplate) = viewModelScope.launch {
+        val st = _state.value
+        val tier = st.settings.tierOverride ?: st.profile?.detectedTier ?: DeviceTier.MID
+        val res = applyLook.applyTemplate(template, tier)
+        _state.update {
+            it.copy(
+                look = it.look.copy(
+                    filter = FilterPreset.byId(template.builtInFilterId),
+                    filterIntensity = template.lutIntensity,
+                    adjustments = template.adjustments.copy(
+                        vignette = maxOf(template.adjustments.vignette, template.vignette),
+                        grain = maxOf(template.adjustments.grain, template.filmGrain),
+                        sharpen = maxOf(template.adjustments.sharpen, template.sharpness),
+                    ),
+                    curve = template.toneCurve,
+                ),
+                hdr = if (template.applyScope == com.littlekenzy.lumencam.feature.lutstudio.domain.TemplateApplyScope.EVERYTHING) {
+                    template.hdrMode != "OFF"
+                } else it.hdr,
+                showQuickSwitchWheel = false,
+            )
+        }
+        renderer.requestRender()
+        showMessage(res.summaryText)
+        _events.tryEmit(CameraEvent.LightHaptic(strong = true))
+    }
+
+    fun onApplyImportedLut(item: StoredLutItem) = viewModelScope.launch {
+        val st = _state.value
+        val tier = st.settings.tierOverride ?: st.profile?.detectedTier ?: DeviceTier.MID
+        val res = applyLook.applySingleLut(item, tier)
+        _state.update {
+            it.copy(
+                look = it.look.copy(filter = FilterPreset.ORIGINAL, filterIntensity = st.settings.lutDefaultIntensity),
+                activeCustomLutName = item.title,
+                showQuickSwitchWheel = false,
+            )
+        }
+        renderer.requestRender()
+        showMessage(res.summaryText)
+        _events.tryEmit(CameraEvent.LightHaptic())
+    }
+
+    fun onToggleBakeLutIntoVideo() = viewModelScope.launch {
+        val next = !_state.value.settings.lutBakeIntoVideo
+        settingsRepo.update { it.copy(lutBakeIntoVideo = next) }
+        val cur = ActiveLut3DRegistry.current
+        if (cur != null) {
+            ActiveLut3DRegistry.set(
+                com.littlekenzy.lumencam.domain.model.CustomLut3DPayload(
+                    id = cur.id, title = cur.title, contentHash = cur.contentHash, size = cur.size,
+                    rgbData = cur.rgbData, domainMin = cur.domainMin, domainMax = cur.domainMax,
+                    intensity = cur.intensity, inputSpace = cur.inputSpace, outputSpace = cur.outputSpace,
+                    hdrMode = cur.hdrMode, hdrActive = cur.hdrActive, preferTetrahedral = cur.preferTetrahedral,
+                    preferFloat16 = cur.preferFloat16, dither8Bit = cur.dither8Bit, bakeIntoVideo = next,
+                    halation = cur.halation, bloom = cur.bloom, chromaticAberration = cur.chromaticAberration,
+                    edgeSoftness = cur.edgeSoftness, gateWeave = cur.gateWeave, skinToneProtect = cur.skinToneProtect,
+                    hueSatWeights = cur.hueSatWeights, letterboxAspect = cur.letterboxAspect,
+                    splitViewRatio = cur.splitViewRatio, falseColorOverlay = cur.falseColorOverlay,
+                    revision = System.nanoTime(),
+                ),
+            )
+        }
+        showMessage(if (next) "Video LUT: Baked in" else "Video LUT: Preview only (flat/log)")
+    }
+
+    fun onShowQuickSwitchWheel(show: Boolean) {
+        _state.update { it.copy(showQuickSwitchWheel = show) }
+        if (show) _events.tryEmit(CameraEvent.LightHaptic(strong = true))
     }
 
     fun onFilterIntensity(v: Float) {
         _state.update { it.copy(look = it.look.copy(filterIntensity = v)) }
+        val cur = ActiveLut3DRegistry.current
+        if (cur != null) {
+            ActiveLut3DRegistry.set(
+                com.littlekenzy.lumencam.domain.model.CustomLut3DPayload(
+                    id = cur.id, title = cur.title, contentHash = cur.contentHash, size = cur.size,
+                    rgbData = cur.rgbData, domainMin = cur.domainMin, domainMax = cur.domainMax,
+                    intensity = v, inputSpace = cur.inputSpace, outputSpace = cur.outputSpace,
+                    hdrMode = cur.hdrMode, hdrActive = cur.hdrActive, preferTetrahedral = cur.preferTetrahedral,
+                    preferFloat16 = cur.preferFloat16, dither8Bit = cur.dither8Bit, bakeIntoVideo = cur.bakeIntoVideo,
+                    halation = cur.halation, bloom = cur.bloom, chromaticAberration = cur.chromaticAberration,
+                    edgeSoftness = cur.edgeSoftness, gateWeave = cur.gateWeave, skinToneProtect = cur.skinToneProtect,
+                    hueSatWeights = cur.hueSatWeights, letterboxAspect = cur.letterboxAspect,
+                    splitViewRatio = cur.splitViewRatio, falseColorOverlay = cur.falseColorOverlay,
+                    revision = System.nanoTime(),
+                ),
+            )
+        }
         persistLookDebounced()
     }
 
@@ -751,7 +905,15 @@ class CameraViewModel @Inject constructor(
                 liveRecorder = if (liveActive) live else null,
                 flash = st.flash,
             )
-            if (!fromBurst) showQuickErasePreview(saved.uri)
+            if (!fromBurst) {
+                showQuickErasePreview(saved.uri)
+                val activeId = st.settings.activeLutStudioTemplateId
+                if (activeId.isNotBlank()) {
+                    viewModelScope.launch {
+                        trackLutUsage(activeId, isTemplate = !activeId.startsWith("lut_"), isCapture = true)
+                    }
+                }
+            }
         } catch (t: Throwable) {
             showMessage(t.message ?: "Capture failed")
         } finally {

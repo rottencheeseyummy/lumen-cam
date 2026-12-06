@@ -19,6 +19,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.littlekenzy.lumencam.designsystem.theme.LumenTheme
 import com.littlekenzy.lumencam.domain.model.ThemeMode
 import com.littlekenzy.lumencam.feature.livetovideo.data.LiveToVideoSessionBridge
+import com.littlekenzy.lumencam.feature.lutstudio.domain.LutStudioSessionBridge
+import com.littlekenzy.lumencam.feature.lutstudio.worker.CommunityIndexRefreshWorker
 import com.littlekenzy.lumencam.ui.components.UpdateDialog
 import com.littlekenzy.lumencam.ui.navigation.LumenNavHost
 import com.littlekenzy.lumencam.ui.settings.SettingsViewModel
@@ -33,9 +35,11 @@ class MainActivity : ComponentActivity() {
 
     @Inject lateinit var keyBus: HardwareKeyBus
     @Inject lateinit var liveToVideoBridge: LiveToVideoSessionBridge
+    @Inject lateinit var lutStudioBridge: LutStudioSessionBridge
 
     private val incomingEditUri = mutableStateOf<String?>(null)
     private val incomingLiveToVideoTrigger = mutableStateOf(0)
+    private val incomingLutStudioTrigger = mutableStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Edge-to-edge: content draws behind status/navigation bars and display cutouts;
@@ -54,7 +58,16 @@ class MainActivity : ComponentActivity() {
             val pendingUpdate by updateVm.pendingUpdate.collectAsStateWithLifecycle()
             val downloadState by updateVm.downloadState.collectAsStateWithLifecycle()
             val manualStatus by updateVm.manualStatus.collectAsStateWithLifecycle()
-            LaunchedEffect(Unit) { updateVm.checkOnStartup() }
+            LaunchedEffect(Unit) {
+                updateVm.checkOnStartup()
+                if (settings.lutCommunityEnabled && settings.lutCommunityRefreshDays > 0) {
+                    CommunityIndexRefreshWorker.schedule(
+                        this@MainActivity,
+                        wifiOnly = settings.lutCommunityWifiOnly,
+                        intervalDays = settings.lutCommunityRefreshDays.toLong(),
+                    )
+                }
+            }
             LaunchedEffect(manualStatus) {
                 if (manualStatus is ManualCheckResult.UpToDate) {
                     Toast.makeText(
@@ -81,6 +94,8 @@ class MainActivity : ComponentActivity() {
                     onIncomingEditConsumed = { incomingEditUri.value = null },
                     incomingLiveToVideoTrigger = incomingLiveToVideoTrigger.value,
                     onIncomingLiveToVideoConsumed = { incomingLiveToVideoTrigger.value = 0 },
+                    incomingLutStudioTrigger = incomingLutStudioTrigger.value,
+                    onIncomingLutStudioConsumed = { incomingLutStudioTrigger.value = 0 },
                     liveToVideoBridge = liveToVideoBridge,
                 )
                 pendingUpdate?.let { info ->
@@ -124,23 +139,45 @@ class MainActivity : ComponentActivity() {
                 }
             }
             Intent.ACTION_SEND -> {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
                 val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
-                } ?: return
-                if (intent.type?.startsWith("video/", ignoreCase = true) == true) {
-                    liveToVideoBridge.stage(
-                        LiveToVideoSessionBridge.LaunchPayload(
-                            uris = listOf(uri.toString()),
-                            titleHint = "Shared Video",
-                        ),
-                    )
-                    incomingLiveToVideoTrigger.value++
-                } else {
-                    incomingEditUri.value = uri.toString()
                 }
+                if (uri == null && !sharedText.isNullOrBlank() && (sharedText.startsWith("https://") || sharedText.contains("github.com"))) {
+                    lutStudioBridge.stageImport(emptyList(), pastedUrl = sharedText, initialTab = "IMPORTER")
+                    incomingLutStudioTrigger.value++
+                    return
+                }
+                if (uri == null) return
+                val mime = intent.type.orEmpty().lowercase()
+                val uriStr = uri.toString().lowercase()
+                val looksLikeLut = mime == "application/zip" || mime == "application/octet-stream" ||
+                    mime == "text/plain" || uriStr.endsWith(".cube") || uriStr.endsWith(".3dl") ||
+                    uriStr.endsWith(".lmlut") || uriStr.endsWith(".csp") || uriStr.endsWith(".look") || uriStr.endsWith(".zip")
+                when {
+                    looksLikeLut -> {
+                        lutStudioBridge.stageImport(listOf(uri.toString()), initialTab = "IMPORTER")
+                        incomingLutStudioTrigger.value++
+                    }
+                    mime.startsWith("video/") -> {
+                        liveToVideoBridge.stage(
+                            LiveToVideoSessionBridge.LaunchPayload(
+                                uris = listOf(uri.toString()),
+                                titleHint = "Shared Video",
+                            ),
+                        )
+                        incomingLiveToVideoTrigger.value++
+                    }
+                    else -> incomingEditUri.value = uri.toString()
+                }
+            }
+            Intent.ACTION_VIEW -> {
+                val dataUri = intent.data ?: return
+                lutStudioBridge.stageImport(listOf(dataUri.toString()), initialTab = "IMPORTER")
+                incomingLutStudioTrigger.value++
             }
             Intent.ACTION_EDIT -> {
                 intent.data?.toString()?.let { incomingEditUri.value = it }

@@ -5,11 +5,14 @@ import android.graphics.Bitmap
 import android.opengl.GLES30
 import android.os.Handler
 import android.os.HandlerThread
+import com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry
+import com.littlekenzy.lumencam.domain.model.CustomLut3DPayload
 import com.littlekenzy.lumencam.domain.model.LookState
 import com.littlekenzy.lumencam.rendering.gl.EglCore
 import com.littlekenzy.lumencam.rendering.gl.GlFramebuffer
 import com.littlekenzy.lumencam.rendering.gl.GlUtil
 import com.littlekenzy.lumencam.rendering.gl.GradeBinder
+import com.littlekenzy.lumencam.rendering.gl.Lut3DTextureCache
 import com.littlekenzy.lumencam.rendering.gl.LutTextureCache
 import com.littlekenzy.lumencam.rendering.gl.ShaderLibrary
 import com.littlekenzy.lumencam.rendering.gl.Uniforms
@@ -34,6 +37,7 @@ class OffscreenImageProcessor(private val context: Context) {
     private var egl: EglCore? = null
     private lateinit var shaders: ShaderLibrary
     private lateinit var luts: LutTextureCache
+    private val luts3D = Lut3DTextureCache(maxEntries = 8)
     private val programs = HashMap<Boolean, Pair<Int, Uniforms>>()
     private var blurProgram = 0
     private lateinit var blurU: Uniforms
@@ -51,6 +55,7 @@ class OffscreenImageProcessor(private val context: Context) {
         egl = core
         shaders = ShaderLibrary(context)
         luts = LutTextureCache(context)
+        luts3D.probeCapabilities()
         blurProgram = shaders.program("quad.vert", "blur.frag")
         blurU = Uniforms(blurProgram)
         portraitProgram = shaders.program("quad.vert", "portrait.frag")
@@ -67,9 +72,15 @@ class OffscreenImageProcessor(private val context: Context) {
     suspend fun queryMaxSize(): Int = runOnGl { ensureGl(); maxTextureSize }
 
     /**
-     * Applies [look] to [src] and returns a new bitmap of the same size. [src] is not recycled.
+     * Applies [look] (plus optional custom 3D LUT override, defaulting to [ActiveLut3DRegistry.current])
+     * to [src] and returns a new bitmap of the same size. [src] is not recycled.
      */
-    suspend fun render(src: Bitmap, look: LookState, heavy: Boolean): Bitmap = runOnGl {
+    suspend fun render(
+        src: Bitmap,
+        look: LookState,
+        heavy: Boolean,
+        customLut3D: CustomLut3DPayload? = ActiveLut3DRegistry.current,
+    ): Bitmap = runOnGl {
         ensureGl()
         val w = src.width
         val h = src.height
@@ -82,14 +93,18 @@ class OffscreenImageProcessor(private val context: Context) {
         var blurB: GlFramebuffer? = null
         try {
             val lut = luts.get(look.filter.lutAsset)
+            val lut3DTex = luts3D.getOrUpload(customLut3D)
             curveTex = GlUtil.uploadCurveTexture(curveTex, look.curve.bakeRgba())
 
             graded.bind()
             val (prog, u) = gradeProgram(heavy)
             GLES30.glUseProgram(prog)
             GLES30.glUniformMatrix4fv(u["uUvMatrix"], 1, false, GradeBinder.IDENTITY, 0)
-            GradeBinder.bind(u, look, input, oes = false, lutTex = lut, curveTex = curveTex,
-                timeSec = 0.37f, inputTexelX = 1f / w, inputTexelY = 1f / h, outputAspect = w.toFloat() / h)
+            GradeBinder.bind(
+                u, look, input, oes = false, lutTex = lut, curveTex = curveTex,
+                timeSec = 0.37f, inputTexelX = 1f / w, inputTexelY = 1f / h, outputAspect = w.toFloat() / h,
+                lut3DTex = lut3DTex, lut3D = customLut3D,
+            )
             GlUtil.drawQuad()
             var result = graded
 
@@ -172,6 +187,7 @@ class OffscreenImageProcessor(private val context: Context) {
         handler.post {
             egl?.let {
                 luts.release()
+                luts3D.release()
                 it.release()
             }
             egl = null

@@ -103,6 +103,25 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         val ltvBackgroundExport = booleanPreferencesKey("ltv_background_export")
         val ltvKeepScreenOn = booleanPreferencesKey("ltv_keep_screen_on")
         val ltvSaveProject = booleanPreferencesKey("ltv_save_project")
+        // LUT Studio
+        val lutDefaultIntensity = floatPreferencesKey("lut_default_intensity")
+        val lutInterpolationMode = stringPreferencesKey("lut_interp_mode")
+        val lutPrecisionMode = stringPreferencesKey("lut_precision_mode")
+        val lutHdrMode = stringPreferencesKey("lut_hdr_mode")
+        val lutWatchFolderEnabled = booleanPreferencesKey("lut_watch_folder")
+        val lutMostUsedEnabled = booleanPreferencesKey("lut_most_used")
+        val lutMostUsedShelfSize = intPreferencesKey("lut_shelf_size")
+        val lutSmartSuggestions = booleanPreferencesKey("lut_smart_suggestions")
+        val lutCommunityEnabled = booleanPreferencesKey("lut_community_enabled")
+        val lutCommunityWifiOnly = booleanPreferencesKey("lut_community_wifi")
+        val lutCommunityRefreshDays = intPreferencesKey("lut_community_refresh_days")
+        val lutCommunityCacheLimitMb = intPreferencesKey("lut_community_cache_mb")
+        val lutDefaultExportFormat = stringPreferencesKey("lut_export_format")
+        val lutDefaultExportCubeSize = intPreferencesKey("lut_export_cube_size")
+        val lutWriteExifTag = booleanPreferencesKey("lut_write_exif")
+        val lutBakeIntoVideo = booleanPreferencesKey("lut_bake_video")
+        val activeLutStudioTemplateId = stringPreferencesKey("lut_active_tpl_id")
+        val activeLutStudioName = stringPreferencesKey("lut_active_name")
     }
 
     override val settings: Flow<AppSettings> = context.dataStore.data
@@ -186,6 +205,24 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             ltvBackgroundExport = p[Keys.ltvBackgroundExport] ?: d.ltvBackgroundExport,
             ltvKeepScreenOn = p[Keys.ltvKeepScreenOn] ?: d.ltvKeepScreenOn,
             ltvSaveProject = p[Keys.ltvSaveProject] ?: d.ltvSaveProject,
+            lutDefaultIntensity = (p[Keys.lutDefaultIntensity] ?: d.lutDefaultIntensity).coerceIn(0f, 1f),
+            lutInterpolationMode = p[Keys.lutInterpolationMode] ?: d.lutInterpolationMode,
+            lutPrecisionMode = p[Keys.lutPrecisionMode] ?: d.lutPrecisionMode,
+            lutHdrMode = p[Keys.lutHdrMode] ?: d.lutHdrMode,
+            lutWatchFolderEnabled = p[Keys.lutWatchFolderEnabled] ?: d.lutWatchFolderEnabled,
+            lutMostUsedEnabled = p[Keys.lutMostUsedEnabled] ?: d.lutMostUsedEnabled,
+            lutMostUsedShelfSize = (p[Keys.lutMostUsedShelfSize] ?: d.lutMostUsedShelfSize).coerceIn(4, 8),
+            lutSmartSuggestions = p[Keys.lutSmartSuggestions] ?: d.lutSmartSuggestions,
+            lutCommunityEnabled = p[Keys.lutCommunityEnabled] ?: d.lutCommunityEnabled,
+            lutCommunityWifiOnly = p[Keys.lutCommunityWifiOnly] ?: d.lutCommunityWifiOnly,
+            lutCommunityRefreshDays = (p[Keys.lutCommunityRefreshDays] ?: d.lutCommunityRefreshDays).coerceIn(0, 30),
+            lutCommunityCacheLimitMb = (p[Keys.lutCommunityCacheLimitMb] ?: d.lutCommunityCacheLimitMb).coerceIn(20, 500),
+            lutDefaultExportFormat = p[Keys.lutDefaultExportFormat] ?: d.lutDefaultExportFormat,
+            lutDefaultExportCubeSize = p[Keys.lutDefaultExportCubeSize] ?: d.lutDefaultExportCubeSize,
+            lutWriteExifTag = p[Keys.lutWriteExifTag] ?: d.lutWriteExifTag,
+            lutBakeIntoVideo = p[Keys.lutBakeIntoVideo] ?: d.lutBakeIntoVideo,
+            activeLutStudioTemplateId = p[Keys.activeLutStudioTemplateId] ?: d.activeLutStudioTemplateId,
+            activeLutStudioName = p[Keys.activeLutStudioName] ?: d.activeLutStudioName,
         )
     }
 
@@ -257,6 +294,24 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         p[Keys.ltvBackgroundExport] = n.ltvBackgroundExport
         p[Keys.ltvKeepScreenOn] = n.ltvKeepScreenOn
         p[Keys.ltvSaveProject] = n.ltvSaveProject
+        p[Keys.lutDefaultIntensity] = n.lutDefaultIntensity.coerceIn(0f, 1f)
+        p[Keys.lutInterpolationMode] = n.lutInterpolationMode
+        p[Keys.lutPrecisionMode] = n.lutPrecisionMode
+        p[Keys.lutHdrMode] = n.lutHdrMode
+        p[Keys.lutWatchFolderEnabled] = n.lutWatchFolderEnabled
+        p[Keys.lutMostUsedEnabled] = n.lutMostUsedEnabled
+        p[Keys.lutMostUsedShelfSize] = n.lutMostUsedShelfSize.coerceIn(4, 8)
+        p[Keys.lutSmartSuggestions] = n.lutSmartSuggestions
+        p[Keys.lutCommunityEnabled] = n.lutCommunityEnabled
+        p[Keys.lutCommunityWifiOnly] = n.lutCommunityWifiOnly
+        p[Keys.lutCommunityRefreshDays] = n.lutCommunityRefreshDays.coerceIn(0, 30)
+        p[Keys.lutCommunityCacheLimitMb] = n.lutCommunityCacheLimitMb.coerceIn(20, 500)
+        p[Keys.lutDefaultExportFormat] = n.lutDefaultExportFormat
+        p[Keys.lutDefaultExportCubeSize] = n.lutDefaultExportCubeSize
+        p[Keys.lutWriteExifTag] = n.lutWriteExifTag
+        p[Keys.lutBakeIntoVideo] = n.lutBakeIntoVideo
+        p[Keys.activeLutStudioTemplateId] = n.activeLutStudioTemplateId
+        p[Keys.activeLutStudioName] = n.activeLutStudioName
     }
 
     private fun readMirrorBackup(): AppSettings? {

@@ -104,7 +104,13 @@ Legend: ✅ implemented & compiled · 🧪 verified on emulator (API 37) · ⚠�
 * **UX, Background Export & Automation**: Liquid Glass editor with live preview, hold-to-compare, duration-lock pill, proportional timeline with TalkBack labels, foreground WorkManager export with ETA/pause/cancel, saved projects & presets, batch preset export, Auto Recap, 1-tap `3 s / 5 s / 10 s` loop, thermal/battery/storage guards, and dedicated Settings section. ✅
 * **4 Entry Points**: Gallery multi-select (*Make Video*), MediaViewer (*Export as Video* + quick loop), Android Share Sheet (*Make video with LumenCam*), and Clean Shot Review (*Make Video* from burst). ✅
 
-### 9 · Gallery & output
+### 9 · LUT Studio (`:feature:lutstudio`)
+* **Multi-Format LUT Importer & Exporter**: `.cube` (1D & 3D, sizes 2–129), `.3dl` (Lustre/Flame), HALD `.png`/`.jpg` (levels 4–16), Strip `.png` (horizontal/vertical/8×8), `.look` (SpeedGrade), `.csp` (Cinespace 1D+3D), `.lmlut` (LumenCam Look packages) & `.zip` packs (hardened against zip bombs & path traversal). Export to `.cube` (17/33/65), `.3dl`, HALD `.png` (L8/L12), Strip `.png`, and `.lmlut` via SAF, Share sheet or `Pictures/LumenCam/LUTs/Exports/`. ✅ (see [docs/lut-studio.md](docs/lut-studio.md))
+* **Unified 3D GPU LUT Engine**: GLES 3.0 `sampler3D` with exact **6-tetrahedra interpolation** (`GL_RGBA16F` on Mid/High, `GL_RGBA8` + ordered dithering + trilinear on Low), up to 3 stacked LUTs pre-combined into 1 GPU 3D texture, Log/Linear/Rec.709/HLG/PQ working-space transforms, and `"LUT baked in"` vs `"Preview only (flat/log)"` video recording — shared across viewfinder, photo, video, Clean Shot & Live to Video. ✅
+* **Look Builder & 20 Built-In Templates**: Colour / Quality / HDR / Cinematic tabs, 8-point Hue-vs-Sat, skin-tone protection, reference-image colour match, live scopes (Histogram, Waveform, Vectorscope, False Colour), Split View & A/B compare, Bake Look to 3D LUT, local Room weighted **Most Used** shelf, long-press Filters Quick-Switch Wheel & 3 scene-aware Smart Suggestions. ✅
+* **Community LUTs from GitHub**: Bundled curated index of 13 verified public GitHub LUT repositories ([docs/community-index-README.md](docs/community-index-README.md)), GitHub Search + Tree browser + Paste URL, mandatory SPDX licence badges & confirmation gates, 24 h offline cache, encrypted GitHub PAT (`EncryptedSharedPreferences`) and WorkManager daily Wi-Fi refresh. ✅
+
+### 10 · Gallery & output
 * MediaStore (scoped storage) in **DCIM/Lumen Cam**; legacy path for API 24–28. ✅ 🧪
 * EXIF copied + Software/Make/Model, optional GPS geotag (no Play Services). ✅
 * Built-in gallery grid with LIVE / RAW / duration badges, long-press Live motion, multi-select share/delete (Android 11+ delete confirmation). ✅ 🧪

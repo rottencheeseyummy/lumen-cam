@@ -136,4 +136,23 @@ data class AppSettings(
     val ltvBackgroundExport: Boolean = true,
     val ltvKeepScreenOn: Boolean = true,
     val ltvSaveProject: Boolean = true,
+    // LUT Studio settings (Section 12)
+    val lutDefaultIntensity: Float = 1.0f,
+    val lutInterpolationMode: String = "AUTO", // AUTO, TETRAHEDRAL, TRILINEAR
+    val lutPrecisionMode: String = "AUTO", // AUTO, FLOAT16, UINT8_DITHER
+    val lutHdrMode: String = "SDR_THEN_EXPAND", // SDR_THEN_EXPAND, HLG_WORKING_SPACE, OFF_IN_HDR
+    val lutWatchFolderEnabled: Boolean = false,
+    val lutMostUsedEnabled: Boolean = true,
+    val lutMostUsedShelfSize: Int = 6, // 4..8
+    val lutSmartSuggestions: Boolean = true,
+    val lutCommunityEnabled: Boolean = true,
+    val lutCommunityWifiOnly: Boolean = true,
+    val lutCommunityRefreshDays: Int = 1, // 1 = daily, 7 = weekly, 0 = manual
+    val lutCommunityCacheLimitMb: Int = 100,
+    val lutDefaultExportFormat: String = "CUBE", // CUBE, LUSTRE_3DL, HALD_PNG, STRIP_PNG, LUMEN_PACKAGE
+    val lutDefaultExportCubeSize: Int = 33, // 17, 33, 65
+    val lutWriteExifTag: Boolean = true,
+    val lutBakeIntoVideo: Boolean = true,
+    val activeLutStudioTemplateId: String = "",
+    val activeLutStudioName: String = "",
 )

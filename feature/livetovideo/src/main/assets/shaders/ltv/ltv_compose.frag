@@ -9,6 +9,7 @@ uniform sampler2D uClipB;
 uniform sampler2D uLut;
 uniform sampler2D uCurve;
 uniform sampler2D uOverlay;
+uniform highp sampler3D uLut3D;
 
 uniform vec4 uUvRectA;        // (scaleX, scaleY, offsetX, offsetY) for clip A crop/fit/KenBurns/stab
 uniform vec4 uUvRectB;        // (scaleX, scaleY, offsetX, offsetY) for clip B
@@ -36,6 +37,12 @@ uniform float uSaturation;
 uniform float uWarmth;
 uniform float uTint;
 uniform float uVignette;
+
+// Shared LUT Studio 3D LUT uniforms (same tetrahedral path as grade.frag)
+uniform float uLut3DMix;
+uniform float uLut3DSize;
+uniform int uLut3DTetra;
+uniform float uDither8Bit;
 
 uniform int uHasOverlay;
 uniform float uOverlayAlpha;
@@ -105,6 +112,50 @@ vec3 applyLut(vec3 rgb) {
     return mix(s0, s1, fz);
 }
 
+vec3 applyLut3D(vec3 rgb) {
+    vec3 c = clamp(rgb, 0.0, 1.0);
+    if (uLut3DTetra == 0) {
+        vec3 tc = (c * (uLut3DSize - 1.0) + 0.5) / max(uLut3DSize, 2.0);
+        return texture(uLut3D, tc).rgb;
+    }
+    float maxIdx = max(uLut3DSize - 1.0, 1.0);
+    vec3 scaled = c * maxIdx;
+    ivec3 p0 = ivec3(floor(scaled));
+    ivec3 p1 = min(p0 + ivec3(1), ivec3(int(maxIdx)));
+    vec3 f = scaled - vec3(p0);
+    vec3 c000 = texelFetch(uLut3D, p0, 0).rgb;
+    vec3 c111 = texelFetch(uLut3D, p1, 0).rgb;
+    if (f.r >= f.g) {
+        if (f.g >= f.b) {
+            vec3 c100 = texelFetch(uLut3D, ivec3(p1.r, p0.g, p0.b), 0).rgb;
+            vec3 c110 = texelFetch(uLut3D, ivec3(p1.r, p1.g, p0.b), 0).rgb;
+            return c000 + (c100 - c000) * f.r + (c110 - c100) * f.g + (c111 - c110) * f.b;
+        } else if (f.r >= f.b) {
+            vec3 c100 = texelFetch(uLut3D, ivec3(p1.r, p0.g, p0.b), 0).rgb;
+            vec3 c101 = texelFetch(uLut3D, ivec3(p1.r, p0.g, p1.b), 0).rgb;
+            return c000 + (c100 - c000) * f.r + (c111 - c101) * f.g + (c101 - c100) * f.b;
+        } else {
+            vec3 c001 = texelFetch(uLut3D, ivec3(p0.r, p0.g, p1.b), 0).rgb;
+            vec3 c101 = texelFetch(uLut3D, ivec3(p1.r, p0.g, p1.b), 0).rgb;
+            return c000 + (c101 - c001) * f.r + (c111 - c101) * f.g + (c001 - c000) * f.b;
+        }
+    } else {
+        if (f.b >= f.g) {
+            vec3 c001 = texelFetch(uLut3D, ivec3(p0.r, p0.g, p1.b), 0).rgb;
+            vec3 c011 = texelFetch(uLut3D, ivec3(p0.r, p1.g, p1.b), 0).rgb;
+            return c000 + (c111 - c011) * f.r + (c011 - c001) * f.g + (c001 - c000) * f.b;
+        } else if (f.b >= f.r) {
+            vec3 c010 = texelFetch(uLut3D, ivec3(p0.r, p1.g, p0.b), 0).rgb;
+            vec3 c011 = texelFetch(uLut3D, ivec3(p0.r, p1.g, p1.b), 0).rgb;
+            return c000 + (c111 - c011) * f.r + (c010 - c000) * f.g + (c011 - c010) * f.b;
+        } else {
+            vec3 c010 = texelFetch(uLut3D, ivec3(p0.r, p1.g, p0.b), 0).rgb;
+            vec3 c110 = texelFetch(uLut3D, ivec3(p1.r, p1.g, p0.b), 0).rgb;
+            return c000 + (c110 - c010) * f.r + (c010 - c000) * f.g + (c111 - c110) * f.b;
+        }
+    }
+}
+
 vec3 applyLook(vec3 col) {
     vec3 c = toneMapHdrToSdr(col);
     c = clamp(c * uColorMatchGain + uColorMatchOffset, 0.0, 1.0);
@@ -129,8 +180,10 @@ vec3 applyLook(vec3 col) {
         c.b = texture(uCurve, vec2(c.b, 0.5)).b;
     }
 
-    // 64^3 LUT
-    if (uLutMix > 0.001) {
+    // Built-in 64^3 2D LUT or LUT Studio 3D sampler3D LUT
+    if (uLut3DMix > 0.001) {
+        c = mix(c, clamp(applyLut3D(c), 0.0, 1.0), clamp(uLut3DMix, 0.0, 1.0));
+    } else if (uLutMix > 0.001) {
         c = mix(c, applyLut(c), uLutMix);
     }
 

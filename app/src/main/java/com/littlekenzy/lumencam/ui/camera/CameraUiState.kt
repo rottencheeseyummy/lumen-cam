@@ -18,6 +18,8 @@ import com.littlekenzy.lumencam.domain.model.MediaItem
 import com.littlekenzy.lumencam.domain.model.QualityProfile
 import com.littlekenzy.lumencam.domain.model.TimerMode
 import com.littlekenzy.lumencam.feature.cleanshot.domain.CleanShotCaptureProgress
+import com.littlekenzy.lumencam.feature.lutstudio.domain.LookTemplate
+import com.littlekenzy.lumencam.feature.lutstudio.domain.StoredLutItem
 
 enum class CameraPanel { NONE, FILTERS, ADJUST, CURVES, PRO, QUICK }
 
@@ -63,6 +65,13 @@ data class CameraUiState(
     val quickEraseUri: String? = null,
     /** One-per-session lens smudge/haze warning banner when persistent haze is detected. */
     val lensDirtBanner: String? = null,
+    /** LUT Studio quick shelves & scene suggestions integrated into the Camera filter strip. */
+    val mostUsedTemplates: List<LookTemplate> = emptyList(),
+    val studioTemplates: List<LookTemplate> = emptyList(),
+    val importedLuts: List<StoredLutItem> = emptyList(),
+    val smartSuggestions: List<LookTemplate> = emptyList(),
+    val activeCustomLutName: String? = null,
+    val showQuickSwitchWheel: Boolean = false,
 ) {
     val aspect: AspectRatioMode get() = settings.aspectRatio
     val activeExtension: String? get() = (session as? CameraSessionState.Ready)?.activeExtension

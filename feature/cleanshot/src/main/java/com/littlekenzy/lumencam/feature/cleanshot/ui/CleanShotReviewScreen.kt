@@ -59,6 +59,7 @@ import com.littlekenzy.lumencam.designsystem.theme.LumenColors
 fun CleanShotReviewScreen(
     onBack: () -> Unit,
     onOpenMagicEraser: (String) -> Unit,
+    onMakeVideoFromBurst: (List<String>) -> Unit = {},
     onSaved: () -> Unit,
     viewModel: CleanShotReviewViewModel = hiltViewModel(),
 ) {
@@ -250,6 +251,13 @@ fun CleanShotReviewScreen(
                             text = "Fix Area",
                             selected = false,
                             onClick = { viewModel.prepareForMagicEraser(onOpenMagicEraser) },
+                            overGpuGlass = false,
+                            modifier = Modifier.weight(1f),
+                        )
+                        GlassChip(
+                            text = "Make Video",
+                            selected = false,
+                            onClick = { viewModel.prepareBurstForLiveToVideo(onMakeVideoFromBurst) },
                             overGpuGlass = false,
                             modifier = Modifier.weight(1f),
                         )

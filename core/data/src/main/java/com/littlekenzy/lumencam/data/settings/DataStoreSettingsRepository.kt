@@ -88,6 +88,21 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         val lensDirtWarning = booleanPreferencesKey("lens_dirt_warning")
         val cloudEnhancementEnabled = booleanPreferencesKey("cloud_enhancement_enabled")
         val cloudConsentAccepted = booleanPreferencesKey("cloud_consent_accepted")
+        // Live to Video
+        val ltvDefaultDurationSec = floatPreferencesKey("ltv_default_duration")
+        val ltvDefaultStrategy = stringPreferencesKey("ltv_default_strategy")
+        val ltvDefaultQuality = stringPreferencesKey("ltv_default_quality")
+        val ltvDefaultCodec = stringPreferencesKey("ltv_default_codec")
+        val ltvDefaultFps = intPreferencesKey("ltv_default_fps")
+        val ltvDefaultAspect = stringPreferencesKey("ltv_default_aspect")
+        val ltvAllowSlowMotion = booleanPreferencesKey("ltv_allow_slow")
+        val ltvAllowStillHold = booleanPreferencesKey("ltv_allow_hold")
+        val ltvAllowBounce = booleanPreferencesKey("ltv_allow_bounce")
+        val ltvAllowLoop = booleanPreferencesKey("ltv_allow_loop")
+        val ltvInterpolation = stringPreferencesKey("ltv_interpolation")
+        val ltvBackgroundExport = booleanPreferencesKey("ltv_background_export")
+        val ltvKeepScreenOn = booleanPreferencesKey("ltv_keep_screen_on")
+        val ltvSaveProject = booleanPreferencesKey("ltv_save_project")
     }
 
     override val settings: Flow<AppSettings> = context.dataStore.data
@@ -157,6 +172,20 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             lensDirtWarning = p[Keys.lensDirtWarning] ?: d.lensDirtWarning,
             cloudEnhancementEnabled = p[Keys.cloudEnhancementEnabled] ?: d.cloudEnhancementEnabled,
             cloudConsentAccepted = p[Keys.cloudConsentAccepted] ?: d.cloudConsentAccepted,
+            ltvDefaultDurationSec = p[Keys.ltvDefaultDurationSec] ?: d.ltvDefaultDurationSec,
+            ltvDefaultStrategy = p[Keys.ltvDefaultStrategy] ?: d.ltvDefaultStrategy,
+            ltvDefaultQuality = p[Keys.ltvDefaultQuality] ?: d.ltvDefaultQuality,
+            ltvDefaultCodec = p[Keys.ltvDefaultCodec] ?: d.ltvDefaultCodec,
+            ltvDefaultFps = p[Keys.ltvDefaultFps] ?: d.ltvDefaultFps,
+            ltvDefaultAspect = p[Keys.ltvDefaultAspect] ?: d.ltvDefaultAspect,
+            ltvAllowSlowMotion = p[Keys.ltvAllowSlowMotion] ?: d.ltvAllowSlowMotion,
+            ltvAllowStillHold = p[Keys.ltvAllowStillHold] ?: d.ltvAllowStillHold,
+            ltvAllowBounce = p[Keys.ltvAllowBounce] ?: d.ltvAllowBounce,
+            ltvAllowLoop = p[Keys.ltvAllowLoop] ?: d.ltvAllowLoop,
+            ltvInterpolation = p[Keys.ltvInterpolation] ?: d.ltvInterpolation,
+            ltvBackgroundExport = p[Keys.ltvBackgroundExport] ?: d.ltvBackgroundExport,
+            ltvKeepScreenOn = p[Keys.ltvKeepScreenOn] ?: d.ltvKeepScreenOn,
+            ltvSaveProject = p[Keys.ltvSaveProject] ?: d.ltvSaveProject,
         )
     }
 
@@ -214,6 +243,20 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         p[Keys.lensDirtWarning] = n.lensDirtWarning
         p[Keys.cloudEnhancementEnabled] = n.cloudEnhancementEnabled
         p[Keys.cloudConsentAccepted] = n.cloudConsentAccepted
+        p[Keys.ltvDefaultDurationSec] = n.ltvDefaultDurationSec
+        p[Keys.ltvDefaultStrategy] = n.ltvDefaultStrategy
+        p[Keys.ltvDefaultQuality] = n.ltvDefaultQuality
+        p[Keys.ltvDefaultCodec] = n.ltvDefaultCodec
+        p[Keys.ltvDefaultFps] = n.ltvDefaultFps
+        p[Keys.ltvDefaultAspect] = n.ltvDefaultAspect
+        p[Keys.ltvAllowSlowMotion] = n.ltvAllowSlowMotion
+        p[Keys.ltvAllowStillHold] = n.ltvAllowStillHold
+        p[Keys.ltvAllowBounce] = n.ltvAllowBounce
+        p[Keys.ltvAllowLoop] = n.ltvAllowLoop
+        p[Keys.ltvInterpolation] = n.ltvInterpolation
+        p[Keys.ltvBackgroundExport] = n.ltvBackgroundExport
+        p[Keys.ltvKeepScreenOn] = n.ltvKeepScreenOn
+        p[Keys.ltvSaveProject] = n.ltvSaveProject
     }
 
     private fun readMirrorBackup(): AppSettings? {

@@ -1,0 +1,2 @@
+-keep class com.littlekenzy.lumencam.feature.livetovideo.worker.LiveToVideoExportWorker { *; }
+-keep class com.littlekenzy.lumencam.feature.livetovideo.domain.** { *; }

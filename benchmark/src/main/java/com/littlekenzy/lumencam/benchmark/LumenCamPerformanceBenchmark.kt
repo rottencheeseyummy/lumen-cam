@@ -13,8 +13,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Jetpack Macrobenchmark suite verifying 60 fps UI smoothness, cold startup, and Clean Shot /
- * Magic Eraser flows on physical devices (Section 12).
+ * Jetpack Macrobenchmark suite verifying 60 fps UI smoothness, cold startup, Magic Eraser /
+ * Clean Shot settings, and Live to Video editor preview & settings performance (Section 13).
  *
  * Run on a connected device via:
  *   ./gradlew :benchmark:connectedBenchmarkAndroidTest
@@ -39,7 +39,7 @@ class LumenCamPerformanceBenchmark {
     }
 
     @Test
-    fun openSettingsAndScrollMagicEraserSection() = benchmarkRule.measureRepeated(
+    fun openSettingsAndScrollMagicEraserAndLiveToVideoSections() = benchmarkRule.measureRepeated(
         packageName = "com.littlekenzy.lumencam",
         metrics = listOf(FrameTimingMetric()),
         compilationMode = CompilationMode.Partial(),
@@ -50,5 +50,28 @@ class LumenCamPerformanceBenchmark {
         val settingsBtn = device.wait(Until.findObject(By.desc("Settings")), 5_000)
         settingsBtn?.click()
         device.wait(Until.hasObject(By.text("Magic Eraser & Clean Shot")), 4_000)
+        device.swipe(500, 1600, 500, 400, 20)
+        device.wait(Until.hasObject(By.text("Live to Video")), 4_000)
+    }
+
+    @Test
+    fun openGalleryAndLaunchLiveToVideoEditorPreview() = benchmarkRule.measureRepeated(
+        packageName = "com.littlekenzy.lumencam",
+        metrics = listOf(FrameTimingMetric()),
+        compilationMode = CompilationMode.Partial(),
+        iterations = 3,
+        startupMode = StartupMode.WARM,
+    ) {
+        startActivityAndWait()
+        val galleryBtn = device.wait(Until.findObject(By.descContains("Gallery")), 5_000)
+        galleryBtn?.click()
+        val makeVideoBtn = device.wait(Until.findObject(By.text("Make Video")), 4_000)
+        makeVideoBtn?.click()
+        device.wait(Until.hasObject(By.text("Duration")), 4_000)
+        // Exercise tab switching (Duration -> Quality -> Export) to verify steady 60 fps UI
+        device.findObject(By.text("Quality"))?.click()
+        device.wait(Until.hasObject(By.text("Resolution")), 2_000)
+        device.findObject(By.text("Export"))?.click()
+        device.wait(Until.hasObject(By.text("Export Summary")), 2_000)
     }
 }

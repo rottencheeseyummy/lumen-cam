@@ -16,6 +16,8 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.littlekenzy.lumencam.feature.cleanshot.ui.CleanShotReviewScreen
 import com.littlekenzy.lumencam.feature.eraser.ui.MagicEraserScreen
+import com.littlekenzy.lumencam.feature.livetovideo.data.LiveToVideoSessionBridge
+import com.littlekenzy.lumencam.feature.livetovideo.ui.LiveToVideoScreen
 import com.littlekenzy.lumencam.ui.camera.CameraRoute
 import com.littlekenzy.lumencam.ui.editor.EditorScreen
 import com.littlekenzy.lumencam.ui.gallery.GalleryScreen
@@ -29,6 +31,7 @@ object Routes {
     const val EDITOR = "editor/{id}"
     const val MAGIC_ERASER = "eraser?uri={uri}"
     const val CLEAN_SHOT_REVIEW = "cleanshot_review"
+    const val LIVE_TO_VIDEO = "live_to_video"
     const val SETTINGS = "settings"
     fun viewer(id: Long) = "viewer/$id"
     fun editor(id: Long) = "editor/$id"
@@ -41,15 +44,26 @@ fun LumenNavHost(
     onCheckUpdate: () -> Unit = {},
     incomingEditUri: String? = null,
     onIncomingEditConsumed: () -> Unit = {},
+    incomingLiveToVideoTrigger: Int = 0,
+    onIncomingLiveToVideoConsumed: () -> Unit = {},
+    liveToVideoBridge: LiveToVideoSessionBridge? = null,
 ) {
     val nav = rememberNavController()
     val context = LocalContext.current
 
-    // Entry point #4: Android Share Sheet ("Edit in LumenCam") opens Magic Eraser directly.
+    // Entry point: Android Share Sheet ("Edit in LumenCam") opens Magic Eraser directly.
     LaunchedEffect(incomingEditUri) {
         if (!incomingEditUri.isNullOrBlank()) {
             nav.navigate(Routes.magicEraser(incomingEditUri))
             onIncomingEditConsumed()
+        }
+    }
+
+    // Entry point: Android Share Sheet ("Make video with LumenCam") opens Live to Video.
+    LaunchedEffect(incomingLiveToVideoTrigger) {
+        if (incomingLiveToVideoTrigger > 0) {
+            nav.navigate(Routes.LIVE_TO_VIDEO)
+            onIncomingLiveToVideoConsumed()
         }
     }
 
@@ -70,7 +84,25 @@ fun LumenNavHost(
             )
         }
         composable(Routes.GALLERY) {
-            GalleryScreen(onBack = { nav.popBackStack() }, onOpen = { nav.navigate(Routes.viewer(it.id)) })
+            GalleryScreen(
+                onBack = { nav.popBackStack() },
+                onOpen = { nav.navigate(Routes.viewer(it.id)) },
+                onMakeVideo = { selectedItems ->
+                    val companions = selectedItems.mapNotNull { i -> i.liveVideoUri?.let { i.uri to it } }.toMap()
+                    liveToVideoBridge?.stage(
+                        LiveToVideoSessionBridge.LaunchPayload(
+                            uris = selectedItems.map { it.uri },
+                            companionVideoByStillUri = companions,
+                            titleHint = "${selectedItems.size} Live Photos",
+                        ),
+                    )
+                    nav.navigate(Routes.LIVE_TO_VIDEO)
+                },
+                onOpenLiveToVideo = {
+                    liveToVideoBridge?.stage(LiveToVideoSessionBridge.LaunchPayload())
+                    nav.navigate(Routes.LIVE_TO_VIDEO)
+                },
+            )
         }
         composable(Routes.VIEWER, arguments = listOf(navArgument("id") { type = NavType.LongType })) { entry ->
             MediaViewerScreen(
@@ -78,6 +110,19 @@ fun LumenNavHost(
                 onBack = { nav.popBackStack() },
                 onEdit = { nav.navigate(Routes.editor(it.id)) },
                 onErase = { nav.navigate(Routes.magicEraser(it.uri)) },
+                onExportAsVideo = { item, quickLoopSec ->
+                    val companions = item.liveVideoUri?.let { mapOf(item.uri to it) } ?: emptyMap()
+                    liveToVideoBridge?.stage(
+                        LiveToVideoSessionBridge.LaunchPayload(
+                            uris = listOf(item.uri),
+                            companionVideoByStillUri = companions,
+                            initialDurationSec = quickLoopSec,
+                            quickLoopAutoExport = quickLoopSec != null,
+                            titleHint = item.displayName.substringBeforeLast('.'),
+                        ),
+                    )
+                    nav.navigate(Routes.LIVE_TO_VIDEO)
+                },
             )
         }
         composable(Routes.EDITOR, arguments = listOf(navArgument("id") { type = NavType.LongType })) {
@@ -109,11 +154,24 @@ fun LumenNavHost(
             CleanShotReviewScreen(
                 onBack = { nav.popBackStack() },
                 onOpenMagicEraser = { uri -> nav.navigate(Routes.magicEraser(uri)) },
+                onMakeVideoFromBurst = { burstUris ->
+                    liveToVideoBridge?.stage(
+                        LiveToVideoSessionBridge.LaunchPayload(
+                            uris = burstUris,
+                            initialDurationSec = 5.0,
+                            titleHint = "Clean Shot Moment",
+                        ),
+                    )
+                    nav.navigate(Routes.LIVE_TO_VIDEO)
+                },
                 onSaved = {
                     Toast.makeText(context, "Saved Clean Shot", Toast.LENGTH_SHORT).show()
                     nav.popBackStack()
                 },
             )
+        }
+        composable(Routes.LIVE_TO_VIDEO) {
+            LiveToVideoScreen(onBack = { nav.popBackStack() })
         }
         composable(Routes.SETTINGS) {
             SettingsScreen(

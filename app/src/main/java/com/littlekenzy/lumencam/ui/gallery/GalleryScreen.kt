@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Share
@@ -63,6 +64,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.littlekenzy.lumencam.designsystem.components.Badge
+import com.littlekenzy.lumencam.designsystem.components.GlassChip
 import com.littlekenzy.lumencam.designsystem.components.GlassIconButton
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
 import com.littlekenzy.lumencam.designsystem.theme.LumenColors
@@ -78,6 +80,8 @@ import com.littlekenzy.lumencam.ui.permissions.Permissions
 fun GalleryScreen(
     onBack: () -> Unit,
     onOpen: (MediaItem) -> Unit,
+    onMakeVideo: (List<MediaItem>) -> Unit = {},
+    onOpenLiveToVideo: () -> Unit = {},
     vm: GalleryViewModel = hiltViewModel(),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -139,16 +143,24 @@ fun GalleryScreen(
                 GlassIconButton(Icons.Rounded.Close, "Cancel selection", vm::clearSelection, overGpuGlass = false, tint = MaterialTheme.colorScheme.onSurface)
                 Text("${selection.size} selected", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
                 Spacer(Modifier.weight(1f))
+                GlassIconButton(Icons.Rounded.MovieCreation, "Make Video", {
+                    val ordered = selection.mapNotNull { id -> state.items.firstOrNull { it.id == id } }
+                    if (ordered.isNotEmpty()) {
+                        vm.clearSelection()
+                        onMakeVideo(ordered)
+                    }
+                }, overGpuGlass = false, tint = MaterialTheme.colorScheme.onSurface)
                 GlassIconButton(Icons.Rounded.Share, "Share selected", {
                     shareMedia(context, state.items.filter { it.id in selection })
                 }, overGpuGlass = false, tint = MaterialTheme.colorScheme.onSurface)
                 GlassIconButton(Icons.Rounded.Delete, "Delete selected", { confirmDelete = true }, overGpuGlass = false, tint = MaterialTheme.colorScheme.onSurface)
             } else {
                 GlassIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back to camera", onBack, overGpuGlass = false, tint = MaterialTheme.colorScheme.onSurface)
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text("Lumen Cam", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
                     Text("${state.items.size} items · long-press Live to play", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                GlassChip(text = "Make Video", selected = false, onClick = onOpenLiveToVideo, overGpuGlass = false)
             }
         }
     }

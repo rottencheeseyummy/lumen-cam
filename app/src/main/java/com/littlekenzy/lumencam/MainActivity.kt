@@ -18,6 +18,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.littlekenzy.lumencam.designsystem.theme.LumenTheme
 import com.littlekenzy.lumencam.domain.model.ThemeMode
+import com.littlekenzy.lumencam.feature.livetovideo.data.LiveToVideoSessionBridge
 import com.littlekenzy.lumencam.ui.components.UpdateDialog
 import com.littlekenzy.lumencam.ui.navigation.LumenNavHost
 import com.littlekenzy.lumencam.ui.settings.SettingsViewModel
@@ -31,8 +32,10 @@ import javax.inject.Inject
 class MainActivity : ComponentActivity() {
 
     @Inject lateinit var keyBus: HardwareKeyBus
+    @Inject lateinit var liveToVideoBridge: LiveToVideoSessionBridge
 
     private val incomingEditUri = mutableStateOf<String?>(null)
+    private val incomingLiveToVideoTrigger = mutableStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Edge-to-edge: content draws behind status/navigation bars and display cutouts;
@@ -42,7 +45,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
-        incomingEditUri.value = extractIncomingImageUri(intent)
+        handleIncomingIntent(intent)
 
         setContent {
             val settingsVm: SettingsViewModel = hiltViewModel()
@@ -76,6 +79,9 @@ class MainActivity : ComponentActivity() {
                     onCheckUpdate = { updateVm.checkManually() },
                     incomingEditUri = incomingEditUri.value,
                     onIncomingEditConsumed = { incomingEditUri.value = null },
+                    incomingLiveToVideoTrigger = incomingLiveToVideoTrigger.value,
+                    onIncomingLiveToVideoConsumed = { incomingLiveToVideoTrigger.value = 0 },
+                    liveToVideoBridge = liveToVideoBridge,
                 )
                 pendingUpdate?.let { info ->
                     UpdateDialog(
@@ -94,23 +100,51 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        extractIncomingImageUri(intent)?.let { incomingEditUri.value = it }
+        handleIncomingIntent(intent)
     }
 
-    private fun extractIncomingImageUri(intent: Intent?): String? {
-        if (intent == null) return null
-        return when (intent.action) {
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris: List<Uri> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java).orEmpty()
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+                }
+                if (uris.isNotEmpty()) {
+                    liveToVideoBridge.stage(
+                        LiveToVideoSessionBridge.LaunchPayload(
+                            uris = uris.map { it.toString() },
+                            titleHint = "Shared Live Video",
+                        ),
+                    )
+                    incomingLiveToVideoTrigger.value++
+                }
+            }
             Intent.ACTION_SEND -> {
                 val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                } ?: return
+                if (intent.type?.startsWith("video/", ignoreCase = true) == true) {
+                    liveToVideoBridge.stage(
+                        LiveToVideoSessionBridge.LaunchPayload(
+                            uris = listOf(uri.toString()),
+                            titleHint = "Shared Video",
+                        ),
+                    )
+                    incomingLiveToVideoTrigger.value++
+                } else {
+                    incomingEditUri.value = uri.toString()
                 }
-                uri?.toString()
             }
-            Intent.ACTION_EDIT -> intent.data?.toString()
-            else -> null
+            Intent.ACTION_EDIT -> {
+                intent.data?.toString()?.let { incomingEditUri.value = it }
+            }
         }
     }
 

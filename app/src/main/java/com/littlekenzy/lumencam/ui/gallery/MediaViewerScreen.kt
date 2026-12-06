@@ -28,8 +28,11 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -73,6 +76,7 @@ fun MediaViewerScreen(
     onBack: () -> Unit,
     onEdit: (MediaItem) -> Unit,
     onErase: (MediaItem) -> Unit = {},
+    onExportAsVideo: (MediaItem, Double?) -> Unit = { _, _ -> },
     vm: GalleryViewModel = hiltViewModel(),
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
@@ -89,6 +93,7 @@ fun MediaViewerScreen(
     var playingLive by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showInfo by remember { mutableStateOf(false) }
+    var showVideoMenu by remember { mutableStateOf(false) }
     val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { }
     LaunchedEffect(Unit) { vm.deleteRequests.collect { deleteLauncher.launch(IntentSenderRequest.Builder(it).build()) } }
     val insets = WindowInsets.safeDrawing.asPaddingValues()
@@ -146,6 +151,29 @@ fun MediaViewerScreen(
                     if (current.type == MediaType.PHOTO && !current.mimeType.contains("dng")) {
                         GlassIconButton(Icons.Rounded.AutoFixHigh, "Erase", { onErase(current) }, overGpuGlass = false)
                         GlassIconButton(Icons.Rounded.Edit, "Edit", { onEdit(current) }, overGpuGlass = false)
+                    }
+                    if (current.isLive || (current.type == MediaType.VIDEO && current.durationMs in 1L..15_000L)) {
+                        Box {
+                            GlassIconButton(Icons.Rounded.MovieCreation, "Export as Video", { showVideoMenu = true }, overGpuGlass = false)
+                            DropdownMenu(expanded = showVideoMenu, onDismissRequest = { showVideoMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Export as Video (Editor)") },
+                                    onClick = { showVideoMenu = false; onExportAsVideo(current, null) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Quick 3 s loop") },
+                                    onClick = { showVideoMenu = false; onExportAsVideo(current, 3.0) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Quick 5 s loop") },
+                                    onClick = { showVideoMenu = false; onExportAsVideo(current, 5.0) },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Quick 10 s loop") },
+                                    onClick = { showVideoMenu = false; onExportAsVideo(current, 10.0) },
+                                )
+                            }
+                        }
                     }
                     GlassIconButton(Icons.Rounded.Info, "Details", { showInfo = true }, overGpuGlass = false)
                     GlassIconButton(Icons.Rounded.Delete, "Delete", { confirmDelete = true }, overGpuGlass = false)

@@ -57,6 +57,20 @@ object SettingsJsonCodec {
             "lensDirtWarning" to s.lensDirtWarning.toString(),
             "cloudEnhancementEnabled" to s.cloudEnhancementEnabled.toString(),
             "cloudConsentAccepted" to s.cloudConsentAccepted.toString(),
+            "ltvDefaultDurationSec" to fmt(s.ltvDefaultDurationSec),
+            "ltvDefaultStrategy" to quote(s.ltvDefaultStrategy),
+            "ltvDefaultQuality" to quote(s.ltvDefaultQuality),
+            "ltvDefaultCodec" to quote(s.ltvDefaultCodec),
+            "ltvDefaultFps" to s.ltvDefaultFps.toString(),
+            "ltvDefaultAspect" to quote(s.ltvDefaultAspect),
+            "ltvAllowSlowMotion" to s.ltvAllowSlowMotion.toString(),
+            "ltvAllowStillHold" to s.ltvAllowStillHold.toString(),
+            "ltvAllowBounce" to s.ltvAllowBounce.toString(),
+            "ltvAllowLoop" to s.ltvAllowLoop.toString(),
+            "ltvInterpolation" to quote(s.ltvInterpolation),
+            "ltvBackgroundExport" to s.ltvBackgroundExport.toString(),
+            "ltvKeepScreenOn" to s.ltvKeepScreenOn.toString(),
+            "ltvSaveProject" to s.ltvSaveProject.toString(),
         )
         return pairs.entries.joinToString(prefix = "{", postfix = "}") { (k, v) -> "\"$k\":$v" }
     }
@@ -107,6 +121,20 @@ object SettingsJsonCodec {
             lensDirtWarning = map["lensDirtWarning"]?.toBooleanStrictOrNull() ?: d.lensDirtWarning,
             cloudEnhancementEnabled = map["cloudEnhancementEnabled"]?.toBooleanStrictOrNull() ?: d.cloudEnhancementEnabled,
             cloudConsentAccepted = map["cloudConsentAccepted"]?.toBooleanStrictOrNull() ?: d.cloudConsentAccepted,
+            ltvDefaultDurationSec = map["ltvDefaultDurationSec"]?.toFloatOrNull()?.coerceIn(1f, 300f) ?: d.ltvDefaultDurationSec,
+            ltvDefaultStrategy = map["ltvDefaultStrategy"]?.takeIf { it.isNotBlank() } ?: d.ltvDefaultStrategy,
+            ltvDefaultQuality = map["ltvDefaultQuality"]?.takeIf { it.isNotBlank() } ?: d.ltvDefaultQuality,
+            ltvDefaultCodec = map["ltvDefaultCodec"]?.takeIf { it.isNotBlank() } ?: d.ltvDefaultCodec,
+            ltvDefaultFps = map["ltvDefaultFps"]?.toIntOrNull()?.coerceIn(0, 60) ?: d.ltvDefaultFps,
+            ltvDefaultAspect = map["ltvDefaultAspect"]?.takeIf { it.isNotBlank() } ?: d.ltvDefaultAspect,
+            ltvAllowSlowMotion = map["ltvAllowSlowMotion"]?.toBooleanStrictOrNull() ?: d.ltvAllowSlowMotion,
+            ltvAllowStillHold = map["ltvAllowStillHold"]?.toBooleanStrictOrNull() ?: d.ltvAllowStillHold,
+            ltvAllowBounce = map["ltvAllowBounce"]?.toBooleanStrictOrNull() ?: d.ltvAllowBounce,
+            ltvAllowLoop = map["ltvAllowLoop"]?.toBooleanStrictOrNull() ?: d.ltvAllowLoop,
+            ltvInterpolation = map["ltvInterpolation"]?.takeIf { it.isNotBlank() } ?: d.ltvInterpolation,
+            ltvBackgroundExport = map["ltvBackgroundExport"]?.toBooleanStrictOrNull() ?: d.ltvBackgroundExport,
+            ltvKeepScreenOn = map["ltvKeepScreenOn"]?.toBooleanStrictOrNull() ?: d.ltvKeepScreenOn,
+            ltvSaveProject = map["ltvSaveProject"]?.toBooleanStrictOrNull() ?: d.ltvSaveProject,
         )
     }
 

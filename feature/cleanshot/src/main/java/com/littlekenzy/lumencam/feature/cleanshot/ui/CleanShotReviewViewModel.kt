@@ -151,6 +151,34 @@ class CleanShotReviewViewModel @Inject constructor(
         }
     }
 
+    /** Exports aligned Clean Shot burst frames to cache so Live to Video can turn the burst into a clip. */
+    fun prepareBurstForLiveToVideo(onReady: (List<String>) -> Unit) {
+        val res = _state.value.result ?: return
+        viewModelScope.launch {
+            val uris = withContext(Dispatchers.IO) {
+                val dir = File(context.cacheDir, "cleanshot_burst_${System.currentTimeMillis()}").apply { mkdirs() }
+                val out = ArrayList<String>()
+                if (res.alignedFrames.isNotEmpty()) {
+                    res.alignedFrames.forEachIndexed { idx, pixels ->
+                        val bmp = Bitmap.createBitmap(res.width, res.height, Bitmap.Config.ARGB_8888).apply {
+                            setPixels(pixels, 0, res.width, 0, 0, res.width, res.height)
+                        }
+                        val f = File(dir, "burst_${idx + 1}.jpg")
+                        FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                        bmp.recycle()
+                        out += android.net.Uri.fromFile(f).toString()
+                    }
+                } else {
+                    val f = File(dir, "clean.jpg")
+                    FileOutputStream(f).use { res.cleanBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                    out += android.net.Uri.fromFile(f).toString()
+                }
+                out
+            }
+            if (uris.isNotEmpty()) onReady(uris)
+        }
+    }
+
     /** Saves the Clean Shot photo (or both clean + original when [saveOriginalAlso] is true). */
     fun save(saveOriginalAlso: Boolean, onDone: () -> Unit) {
         val res = _state.value.result ?: return

@@ -73,6 +73,8 @@ fun SettingsScreen(
     val s by vm.settings.collectAsStateWithLifecycle()
     val profile by vm.profile.collectAsStateWithLifecycle()
     val modelStates by vm.modelStates.collectAsStateWithLifecycle()
+    val ltvPresets by vm.ltvPresets.collectAsStateWithLifecycle()
+    val ltvCacheBytes by vm.ltvCacheBytes.collectAsStateWithLifecycle()
     var showCloudConsent by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val previewSound = remember { ShutterSoundEngine(context) }
@@ -244,6 +246,71 @@ fun SettingsScreen(
                 "Video is recorded from the GPU pipeline, so filters, curves and gyro EIS are baked in. 4K automatically uses the native Camera2 stream when supported by your device.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+
+        Section("Live to Video") {
+            Text("Default duration", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(5f, 10f, 15f, 20f, 30f, 60f).forEach { sec ->
+                    GlassChip("${sec.toInt()} s", kotlin.math.abs(s.ltvDefaultDurationSec - sec) < 0.1f, {
+                        vm.update { it.copy(ltvDefaultDurationSec = sec) }
+                    }, overGpuGlass = false)
+                }
+            }
+            Text("Default timing strategy", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("SMART" to "Smart", "EQUAL" to "Equal", "NATURAL" to "Natural", "KEY_FRAME_FOCUS" to "Key-frame", "MANUAL" to "Manual").forEach { (key, label) ->
+                    GlassChip(label, s.ltvDefaultStrategy == key, { vm.update { it.copy(ltvDefaultStrategy = key) } }, overGpuGlass = false)
+                }
+            }
+            Text("Default quality, codec & FPS", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("LOW" to "Low", "MEDIUM" to "Medium", "HIGH" to "High", "MAXIMUM" to "Maximum").forEach { (key, label) ->
+                    GlassChip(label, s.ltvDefaultQuality == key, { vm.update { it.copy(ltvDefaultQuality = key) } }, overGpuGlass = false)
+                }
+                listOf("H264" to "H.264", "HEVC" to "HEVC").forEach { (key, label) ->
+                    GlassChip(label, s.ltvDefaultCodec == key, { vm.update { it.copy(ltvDefaultCodec = key) } }, overGpuGlass = false)
+                }
+                listOf(0 to "Match", 24 to "24 fps", 30 to "30 fps", 60 to "60 fps").forEach { (fps, label) ->
+                    GlassChip(label, s.ltvDefaultFps == fps, { vm.update { it.copy(ltvDefaultFps = fps) } }, overGpuGlass = false)
+                }
+            }
+            Text("Default aspect ratio", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("ORIGINAL" to "Original", "RATIO_9_16" to "9:16", "RATIO_16_9" to "16:9", "RATIO_1_1" to "1:1", "RATIO_4_5" to "4:5").forEach { (key, label) ->
+                    GlassChip(label, s.ltvDefaultAspect == key, { vm.update { it.copy(ltvDefaultAspect = key) } }, overGpuGlass = false)
+                }
+            }
+            Text("Fill methods when sources are short", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassChip("Slow motion", s.ltvAllowSlowMotion, { vm.update { it.copy(ltvAllowSlowMotion = !it.ltvAllowSlowMotion) } }, overGpuGlass = false)
+                GlassChip("Key-frame hold", s.ltvAllowStillHold, { vm.update { it.copy(ltvAllowStillHold = !it.ltvAllowStillHold) } }, overGpuGlass = false)
+                GlassChip("Bounce", s.ltvAllowBounce, { vm.update { it.copy(ltvAllowBounce = !it.ltvAllowBounce) } }, overGpuGlass = false)
+                GlassChip("Loop", s.ltvAllowLoop, { vm.update { it.copy(ltvAllowLoop = !it.ltvAllowLoop) } }, overGpuGlass = false)
+            }
+            Text("Frame interpolation", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("AUTO" to "Auto", "OPTICAL_FLOW" to "Optical flow", "ML_RIFE" to "ML (RIFE)", "FRAME_BLEND" to "Blend", "OFF" to "Off").forEach { (key, label) ->
+                    GlassChip(label, s.ltvInterpolation == key, { vm.update { it.copy(ltvInterpolation = key) } }, overGpuGlass = false)
+                }
+            }
+            ToggleRow("Background export (WorkManager)", s.ltvBackgroundExport) { v -> vm.update { it.copy(ltvBackgroundExport = v) } }
+            ToggleRow("Keep screen on during export", s.ltvKeepScreenOn) { v -> vm.update { it.copy(ltvKeepScreenOn = v) } }
+            ToggleRow("Save project with every export", s.ltvSaveProject) { v -> vm.update { it.copy(ltvSaveProject = v) } }
+            if (ltvPresets.isNotEmpty()) {
+                Text("Saved presets (${ltvPresets.size})", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                ltvPresets.forEach { preset ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(preset.name, style = MaterialTheme.typography.bodySmall, color = onSurface, modifier = Modifier.weight(1f))
+                        GlassChip("Delete", false, { vm.deleteLtvPreset(preset.id) }, overGpuGlass = false)
+                    }
+                }
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                val kb = ltvCacheBytes / 1024L
+                Text("Clip analysis cache ($kb KB)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                GlassChip("Clear cache", false, vm::clearLtvAnalysisCache, overGpuGlass = false)
+            }
         }
 
         Section("Viewfinder & controls") {

@@ -94,12 +94,7 @@ class ModelManager(private val context: Context) {
         emit(ModelDownloadState.Downloading(0f, 0L, spec.approxSizeBytes))
 
         try {
-            val conn = (URL(spec.downloadUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 30_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "LumenCam-Android")
-            }
+            val conn = openFollowingRedirects(spec.downloadUrl)
             val code = conn.responseCode
             if (code !in 200..299) {
                 conn.disconnect()
@@ -169,5 +164,29 @@ class ModelManager(private val context: Context) {
 
     private fun updateState(id: String, state: ModelDownloadState) {
         _states.value = _states.value.toMutableMap().apply { put(id, state) }
+    }
+
+    /** Manually follows HTTP 301/302/303/307/308 redirects (incl. cross-host HF LFS/XetHub CDN). */
+    private fun openFollowingRedirects(initialUrl: String, maxHops: Int = 8): HttpURLConnection {
+        var current = initialUrl
+        repeat(maxHops) {
+            val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 20_000
+                readTimeout = 60_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "LumenCam-Android/1.2")
+                setRequestProperty("Accept", "*/*")
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (loc.isNullOrBlank()) error("Redirect HTTP $code missing Location header")
+                current = URL(URL(current), loc).toString()
+            } else {
+                return conn
+            }
+        }
+        error("Too many HTTP redirects while downloading model")
     }
 }

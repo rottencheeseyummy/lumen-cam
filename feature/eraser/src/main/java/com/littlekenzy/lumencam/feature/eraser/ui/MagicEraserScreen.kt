@@ -194,7 +194,7 @@ fun MagicEraserScreen(
                             if (dlState is ModelDownloadState.Downloading) {
                                 "Downloading AI Fill (${(dlState.progress * 100).toInt()}%)…"
                             } else {
-                                "Using offline fast fill. Download AI model (28 MB) for best quality."
+                                "Using offline fast fill. Download AI model (16 MB) for best quality."
                             },
                             color = Color.White,
                             style = MaterialTheme.typography.bodySmall,

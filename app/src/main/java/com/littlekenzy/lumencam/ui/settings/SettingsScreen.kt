@@ -203,7 +203,7 @@ fun SettingsScreen(
                                 is ModelDownloadState.Ready -> "%.1f MB installed · %s".format(st.sizeBytes / 1_048_576f, spec.licence)
                                 is ModelDownloadState.Downloading -> "Downloading ${(st.progress * 100).toInt()}%…"
                                 is ModelDownloadState.Error -> st.message
-                                ModelDownloadState.NotDownloaded -> "~%.0f MB · %s · %s".format(spec.approxSizeBytes / 1_048_576f, spec.inputResolution, spec.licence)
+                                ModelDownloadState.NotDownloaded -> "%.1f MB · %s · %s".format(spec.approxSizeBytes / 1_048_576f, spec.inputResolution, spec.licence)
                             }
                             Text(sizeLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }

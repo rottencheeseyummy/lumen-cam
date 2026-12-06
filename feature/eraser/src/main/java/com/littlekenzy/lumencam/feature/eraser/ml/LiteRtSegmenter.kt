@@ -118,15 +118,56 @@ class LiteRtSegmenter(
                 samDelegate = del
                 Interpreter(file, opts).also { samInterpreter = it }
             }
-            if (interp.inputTensorCount < 2) return null
             val shape = interp.getInputTensor(0).shape()
-            val ih = if (shape.size == 4) shape[1] else 256
-            val iw = if (shape.size == 4) shape[2] else 256
+            val ih = if (shape.size == 4) shape[1] else 512
+            val iw = if (shape.size == 4) shape[2] else 512
+            val ic = if (shape.size == 4) shape[3] else 4
+
             val scaled = Bitmap.createScaledBitmap(bitmap, iw, ih, true)
             val px = IntArray(iw * ih)
             scaled.getPixels(px, 0, iw, 0, 0, iw, ih)
             if (scaled !== bitmap) scaled.recycle()
 
+            if (interp.inputTensorCount == 1 && ic == 4) {
+                // Google MediaPipe MagicTouch contract: [1, 512, 512, 4] (RGB 0..1 + prompt disc) -> [1, 512, 512, 1]
+                val tapX = normX.coerceIn(0f, 1f) * iw
+                val tapY = normY.coerceIn(0f, 1f) * ih
+                val radiusSq = (minOf(iw, ih) * 0.016f).let { it * it }
+                val inBuf = ByteBuffer.allocateDirect(4 * iw * ih * 4).order(ByteOrder.nativeOrder())
+                for (y in 0 until ih) {
+                    val dy = y - tapY
+                    val row = y * iw
+                    for (x in 0 until iw) {
+                        val c = px[row + x]
+                        val dx = x - tapX
+                        val hint = if (dx * dx + dy * dy <= radiusSq) 1f else 0f
+                        inBuf.putFloat(((c shr 16) and 0xFF) / 255f)
+                        inBuf.putFloat(((c shr 8) and 0xFF) / 255f)
+                        inBuf.putFloat((c and 0xFF) / 255f)
+                        inBuf.putFloat(hint)
+                    }
+                }
+                inBuf.rewind()
+                val outShape = interp.getOutputTensor(0).shape()
+                val oh = outShape.getOrElse(1) { ih }
+                val ow = outShape.getOrElse(2) { iw }
+                val oc = outShape.getOrElse(3) { 1 }
+                val outBuf = ByteBuffer.allocateDirect(4 * ow * oh * oc).order(ByteOrder.nativeOrder())
+                interp.run(inBuf, outBuf)
+                outBuf.rewind()
+                val raw = ByteArray(ow * oh)
+                for (i in raw.indices) {
+                    val prob = if (oc == 1) outBuf.float else {
+                        val bg = outBuf.float
+                        val fg = outBuf.float
+                        if (fg > bg) 1f else 0f
+                    }
+                    raw[i] = if (prob >= 0.45f) 255.toByte() else 0
+                }
+                return@runCatching MaskEngine.resize(raw, ow, oh, maskW, maskH)
+            }
+
+            if (interp.inputTensorCount < 2) return null
             val imgBuf = ByteBuffer.allocateDirect(4 * iw * ih * 3).order(ByteOrder.nativeOrder())
             for (c in px) {
                 imgBuf.putFloat(((c shr 16) and 0xFF) / 255f)
@@ -151,7 +192,7 @@ class LiteRtSegmenter(
             }
             MaskEngine.resize(raw, ow, oh, maskW, maskH)
         }.onFailure {
-            Log.w("LiteRtSegmenter", "MobileSAM prompt fallback", it)
+            Log.w("LiteRtSegmenter", "Interactive segmenter fallback", it)
         }.getOrNull()
     }
 

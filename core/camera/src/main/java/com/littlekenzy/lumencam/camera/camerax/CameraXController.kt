@@ -119,6 +119,7 @@ class CameraXController(
     private var lastExposureUpdate = 0L
     private var aeAfLocked = false
     private var evRelockTemporarilyUnlocked = false
+    private var hasManualInterop = false
     private var lastMeterPoint: Pair<Float, Float>? = null
     private var aeLockJob: Job? = null
     @Volatile private var displayRotation = android.view.Surface.ROTATION_0
@@ -179,6 +180,7 @@ class CameraXController(
             aeLockJob?.cancel()
             aeAfLocked = false
             evRelockTemporarilyUnlocked = false
+            hasManualInterop = false
             lastMeterPoint = null
             flash = config.flash
             applyFlash()
@@ -581,7 +583,13 @@ class CameraXController(
             b.setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_TRANSFORM, IDENTITY_TRANSFORM)
             any = true
         }
-        if (any) c2.setCaptureRequestOptions(b.build()) else c2.clearCaptureRequestOptions()
+        if (any) {
+            c2.setCaptureRequestOptions(b.build())
+            hasManualInterop = true
+        } else if (hasManualInterop) {
+            c2.clearCaptureRequestOptions()
+            hasManualInterop = false
+        }
     }
 
     private fun selectorFor(cameraId: String): CameraSelector = CameraSelector.Builder()

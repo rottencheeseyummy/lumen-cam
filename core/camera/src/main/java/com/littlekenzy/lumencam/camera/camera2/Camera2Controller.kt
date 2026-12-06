@@ -503,14 +503,15 @@ class Camera2Controller(
             }
             if (cfg.mode == CaptureMode.VIDEO) {
                 b.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
+                // Keep ISP post-processing fast during video recording so both 30 fps and 60 fps
+                // sustain rock-steady frame pacing without mid-recording ISP stalls.
+                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+                b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST)
+                b.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_FAST)
                 if (effectiveTargetFps >= 60) {
-                    // Keep ISP post-processing fast and disable antibanding/scene stalls so
-                    // the hardware camera sensor sustains true 60 fps even indoors.
+                    // Disable antibanding at 60 fps so 50/60 Hz indoor lighting never forces 30 fps drops.
                     b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_OFF)
-                    b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
-                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
-                    b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST)
-                    b.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_FAST)
                 }
             }
         }

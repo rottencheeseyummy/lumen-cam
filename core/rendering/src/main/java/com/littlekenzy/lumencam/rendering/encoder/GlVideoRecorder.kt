@@ -94,8 +94,8 @@ class GlVideoRecorder(
         }
         muxer = activeMuxer
 
-        val forceCfr60 = spec.speed == 1f && outputFps >= 60
-        val pacer = if (forceCfr60) ConstantFpsPacer(outputFps) else null
+        val useCfrPacer = spec.speed == 1f && outputFps > 0
+        val pacer = if (useCfrPacer) ConstantFpsPacer(outputFps) else null
         val minFrameIntervalNs = 1_000_000_000L / outputFps
         var lastOutPts = -1L
         var baseSensorTs = -1L
@@ -107,7 +107,7 @@ class GlVideoRecorder(
             width = video.width,
             height = video.height,
             rotate90 = rotated90,
-            forcedCfrFps = if (forceCfr60) outputFps else 0,
+            forcedCfrFps = if (useCfrPacer) outputFps else 0,
             slotsFor = pacer?.let { p ->
                 { frameTs, nowNs ->
                     val wallElapsed = clock.elapsedNs(nowNs)
@@ -276,7 +276,7 @@ class GlVideoRecorder(
                     preferHevc = a.hevc,
                     onFormat = onFormat,
                     onSample = onSample,
-                    realtime = fps >= 60,
+                    realtime = spec.speed == 1f,
                 )
                 return enc to a.rotate90
             } catch (t: Throwable) {

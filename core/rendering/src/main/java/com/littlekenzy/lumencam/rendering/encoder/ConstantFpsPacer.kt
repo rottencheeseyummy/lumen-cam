@@ -16,14 +16,18 @@ data class PacedSlot(
 )
 
 /**
- * Camera-driven Constant Frame Rate (CFR) pacer for buttery-smooth forced 60.00 fps video.
+ * Camera-driven Constant Frame Rate (CFR) pacer for buttery-smooth 30.00 fps & 60.00 fps video.
  *
- *  - At genuine ~50–62 fps sensor cadence (including `59.94 fps` crystal oscillators): emits
- *    **100% crisp unblended 1:1 frames (`blendAlpha = 1f`)** with ZERO dropped real frames and
- *    ZERO false double-frame hitches!
+ *  - At genuine ~1× sensor cadence (e.g. 50–62 fps / 59.94 fps for 60 fps target, or 25–32 fps /
+ *    29.97 fps for 30 fps target): emits **100% crisp unblended 1:1 frames (`blendAlpha = 1f`)**
+ *    with ZERO dropped real frames and ZERO false double-frame hitches!
+ *  - If the camera HAL delivers a faster stream than requested (e.g. 60 fps sensor when user
+ *    selected 30 fps): cleanly decimates 2:1 (`gap < 0.68 * frameInterval`) so the MP4 is strictly
+ *    `30.00 fps` CFR instead of over-stuffing a 30 fps encoder with 60 frames/sec!
  *  - Only when an actual multi-frame gap occurs (`elapsed - lastPts >= 1.65 * frameInterval`, e.g.
- *    30 fps sensor fallback in low light): inserts evenly spaced temporal-blend bridge frame(s)
- *    before the crisp new frame so the final MP4 remains strictly `60.00 fps` and locked to audio.
+ *    30 fps sensor fallback when recording 60 fps in low light): inserts evenly spaced
+ *    temporal-blend bridge frame(s) before the crisp new frame so the final MP4 remains strictly
+ *    CFR and locked to audio.
  */
 class ConstantFpsPacer(
     val targetFps: Int,
@@ -52,13 +56,15 @@ class ConstantFpsPacer(
 
         val gapFromLastPts = elapsedNs - lastPtsNs
 
-        // Genuine duplicate burst arriving way too fast (< 40% of one frame interval) -> skip
-        if (gapFromLastPts < (frameIntervalNs * 0.40).toLong()) {
+        // Over-rate frame arriving too early (< 68% of target frame interval, e.g. 60 fps sensor
+        // feeding a 30 fps recording = 50% interval) -> skip cleanly for exact target CFR!
+        if (gapFromLastPts < (frameIntervalNs * 0.68).toLong()) {
             return emptyList()
         }
 
-        // Hysteresis zone [0.40 .. 1.65] frame intervals (~6.7 ms .. 27.5 ms at 60 fps):
-        // Covers normal 50–60 fps sensors & 59.94 fps crystal drift with ZERO false blend frames!
+        // Hysteresis zone [0.68 .. 1.65] frame intervals (~11.3..27.5 ms at 60 fps, ~22.7..55 ms at 30 fps):
+        // Covers normal 1x sensors, realistic arrival jitter, and 29.97/59.94 fps crystal drift
+        // with ZERO dropped frames and ZERO false blend hitches!
         if (gapFromLastPts < (frameIntervalNs * 1.65).toLong()) {
             val pts = (emittedFrames * 1_000_000_000L) / targetFps
             emittedFrames++

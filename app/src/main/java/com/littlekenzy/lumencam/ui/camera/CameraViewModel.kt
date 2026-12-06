@@ -299,13 +299,15 @@ class CameraViewModel @Inject constructor(
 
     private fun chooseBackend(st: CameraUiState): CameraBackend {
         val lens = st.lens ?: return CameraBackend.CAMERAX
-        // CameraX Preview use-case is internally capped at 1080p/30fps by many OEM HALs,
-        // whereas Camera2 TEMPLATE_RECORD opens SurfaceTexture at native 4K and locks [60, 60] fps.
-        val wants4kVideo = st.mode.isVideo && st.settings.videoResolution == VideoResolution.UHD
-        val wants60FpsVideo = st.mode == CaptureMode.VIDEO && st.settings.videoFps >= 60
+        // Use Camera2 TEMPLATE_RECORD for ALL Video mode recording (both 30 fps and 60 fps,
+        // 1080p and 4K) so toggling 30 <-> 60 fps never tears down Camera2 <-> CameraX and
+        // CONTROL_AE_TARGET_FPS_RANGE locks cleanly to [30, 30] or [60, 60] without OEM CameraX
+        // Preview overrides.
+        val wantsVideoCamera2 = st.mode == CaptureMode.VIDEO ||
+            (st.mode.isVideo && st.settings.videoResolution == VideoResolution.UHD)
         val wantsProCamera2 = st.mode == CaptureMode.PRO &&
             ((st.settings.saveRawWithJpeg && flags.rawCapture && st.caps?.supportsRaw == true) || st.settings.preferCamera2)
-        val wantsCamera2 = flags.camera2Backend && (wants4kVideo || wants60FpsVideo || wantsProCamera2)
+        val wantsCamera2 = flags.camera2Backend && (wantsVideoCamera2 || wantsProCamera2)
         return if (wantsCamera2 && controllerFactory.isBackendAvailable(CameraBackend.CAMERA2, lens.cameraId)) CameraBackend.CAMERA2
         else CameraBackend.CAMERAX
     }
@@ -565,6 +567,8 @@ class CameraViewModel @Inject constructor(
 
     fun onToggleVideoFps() {
         val next = if (_state.value.settings.videoFps >= 60) 30 else 60
+        _state.update { it.copy(settings = it.settings.copy(videoFps = next)) }
+        requestBind()
         viewModelScope.launch { settingsRepo.update { it.copy(videoFps = next) } }
         _events.tryEmit(CameraEvent.LightHaptic())
     }
@@ -790,6 +794,12 @@ class CameraViewModel @Inject constructor(
     // ------------------------------------------------------------------ recording
 
     private fun startRecording() = viewModelScope.launch {
+        // If user tapped 30/60 fps and immediately hit Record, wait for any in-flight camera
+        // rebind to finish so the sensor AE FPS matches the requested recording FPS.
+        val initialTargetFps = if (_state.value.settings.videoFps >= 60) 60 else 30
+        if (_state.value.mode == CaptureMode.VIDEO && lastBound?.targetFps != initialTargetFps) {
+            bindSession()
+        }
         val st = _state.value
         val (w, h) = renderer.sceneSize
         if (w == 0 || h == 0) {

@@ -172,6 +172,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private val histBuffer: ByteBuffer = ByteBuffer.allocateDirect(64 * 64 * 4).order(ByteOrder.nativeOrder())
 
     private val sinks = ArrayList<RenderSink>()
+    private var recordingActive = false
     private var highFpsRecording = false
 
     private val _stats = MutableStateFlow(RenderStats())
@@ -322,6 +323,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             .getOrNull()
         if (sink.eglSurface != null) {
             sinks.add(sink)
+            recordingActive = sinks.isNotEmpty()
             highFpsRecording = sinks.any { it.forcedCfrFps >= 60 }
         }
     }
@@ -331,6 +333,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         val done = CompletableDeferred<Unit>()
         handler.post {
             sinks.remove(sink)
+            recordingActive = sinks.isNotEmpty()
             highFpsRecording = sinks.any { it.forcedCfrFps >= 60 }
             val core = egl
             sink.eglSurface?.let { s ->
@@ -359,6 +362,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
 
     fun release() {
         handler.post {
+            recordingActive = false
             highFpsRecording = false
             val core = egl
             if (core != null) {
@@ -598,9 +602,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 hasPrevGraded = true
             }
 
-            // [6] histogram (skip glReadPixels flush during forced 60 fps recording so GPU never stalls!)
+            // [6] histogram (skip glReadPixels flush during ANY active video recording so GPU never stalls!)
             frameCount++
-            if (histogramEnabled && !highFpsRecording && frameCount % 6 == 0) readHistogram(scene)
+            if (histogramEnabled && !recordingActive && frameCount % 6 == 0) readHistogram(scene)
         } catch (t: Throwable) {
             Log.e(TAG, "drawFrame failed", t)
         }

@@ -69,4 +69,58 @@ class ConstantFpsPacerTest {
         assertTrue(pacer.onCameraFrame(-1L).isEmpty())
         assertEquals(1L, pacer.emittedFrames)
     }
+
+    @Test
+    fun target30Fps_with60FpsSensor_decimatesCleanlyToExact30FpsNever60Fps() {
+        val pacer = ConstantFpsPacer(30)
+        val slots = ArrayList<PacedSlot>()
+
+        // Simulate 1 second of a 60 fps camera stream (61 frames: 0..60) while user selected 30 fps
+        for (i in 0..60) {
+            val elapsedNs = (i * 1_000_000_000L) / 60L
+            slots += pacer.onCameraFrame(elapsedNs)
+        }
+
+        // Must output EXACTLY 31 frames (30.00 fps CFR), never 60 fps, with 100% crisp unblended frames
+        assertEquals(31, slots.size)
+        assertEquals(0L, slots.first().ptsNs)
+        assertEquals(1_000_000_000L, slots.last().ptsNs)
+        assertTrue("30 fps decimation should keep 100% crisp unblended frames", slots.all { it.blendAlpha == 1f })
+        for (i in 1 until slots.size) {
+            val dt = slots[i].ptsNs - slots[i - 1].ptsNs
+            assertTrue("Exact 33.33ms CFR spacing (got ${dt}ns)", dt in 33_332_000L..33_334_500L)
+        }
+    }
+
+    @Test
+    fun target30Fps_withJittery30FpsSensor_keepsAllFramesCrisp1to1() {
+        val pacer = ConstantFpsPacer(30)
+        val slots = ArrayList<PacedSlot>()
+
+        // Simulate 90 real 30 fps frames with ±4 ms arrival jitter
+        for (i in 0 until 90) {
+            val jitterNs = if (i % 2 == 0) 4_000_000L else -4_000_000L
+            val elapsedNs = if (i == 0) 0L else ((i * 1_000_000_000L) / 30L + jitterNs).coerceAtLeast(0L)
+            slots += pacer.onCameraFrame(elapsedNs)
+        }
+
+        assertEquals(90, slots.size)
+        assertTrue("30 fps sensor should emit 100% crisp unblended frames", slots.all { it.blendAlpha == 1f })
+        for (i in 1 until slots.size) {
+            val dt = slots[i].ptsNs - slots[i - 1].ptsNs
+            assertTrue("Exact 33.33ms CFR spacing (got ${dt}ns)", dt in 33_332_000L..33_334_500L)
+        }
+    }
+
+    @Test
+    fun target30Fps_ntsc2997Crystal_emitsZeroFalseBlendFramesOver10Seconds() {
+        val pacer = ConstantFpsPacer(30)
+        val slots = ArrayList<PacedSlot>()
+        for (i in 0 until 300) {
+            val elapsedNs = (i * 1_000_000_000.0 / 29.97).toLong()
+            slots += pacer.onCameraFrame(elapsedNs)
+        }
+        assertEquals(300, slots.size)
+        assertTrue("29.97 fps crystal drift must never trigger false blend hitches", slots.all { it.blendAlpha == 1f })
+    }
 }

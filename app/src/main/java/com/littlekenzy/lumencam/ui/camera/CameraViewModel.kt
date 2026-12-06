@@ -299,12 +299,13 @@ class CameraViewModel @Inject constructor(
 
     private fun chooseBackend(st: CameraUiState): CameraBackend {
         val lens = st.lens ?: return CameraBackend.CAMERAX
-        // CameraX Preview use-case is internally capped at 1080p by AndroidX's PREVIEW spec,
-        // whereas Camera2 opens SurfaceTexture directly at native 3840x2160 (4K).
+        // CameraX Preview use-case is internally capped at 1080p/30fps by many OEM HALs,
+        // whereas Camera2 TEMPLATE_RECORD opens SurfaceTexture at native 4K and locks [60, 60] fps.
         val wants4kVideo = st.mode.isVideo && st.settings.videoResolution == VideoResolution.UHD
+        val wants60FpsVideo = st.mode == CaptureMode.VIDEO && st.settings.videoFps >= 60
         val wantsProCamera2 = st.mode == CaptureMode.PRO &&
             ((st.settings.saveRawWithJpeg && flags.rawCapture && st.caps?.supportsRaw == true) || st.settings.preferCamera2)
-        val wantsCamera2 = flags.camera2Backend && (wants4kVideo || wantsProCamera2)
+        val wantsCamera2 = flags.camera2Backend && (wants4kVideo || wants60FpsVideo || wantsProCamera2)
         return if (wantsCamera2 && controllerFactory.isBackendAvailable(CameraBackend.CAMERA2, lens.cameraId)) CameraBackend.CAMERA2
         else CameraBackend.CAMERAX
     }
@@ -313,7 +314,7 @@ class CameraViewModel @Inject constructor(
         val lens = st.lens ?: return null
         val caps = st.caps
         val fps = when (st.mode) {
-            CaptureMode.VIDEO -> if (st.settings.videoFps >= 60 && st.quality.allow60FpsVideo && caps?.supports60Fps == true) 60 else 30
+            CaptureMode.VIDEO -> if (st.settings.videoFps >= 60) 60 else 30
             CaptureMode.SLOW_MOTION -> caps?.maxAeFps ?: 30
             else -> 30
         }
@@ -797,7 +798,11 @@ class CameraViewModel @Inject constructor(
         }
         val caps = st.caps
         val readyFps = (st.session as? CameraSessionState.Ready)?.maxFps?.takeIf { it > 0 }
-        val captureFps = readyFps ?: lastBound?.targetFps ?: 30
+        val captureFps = when (st.mode) {
+            CaptureMode.VIDEO -> if (st.settings.videoFps >= 60) 60 else 30
+            CaptureMode.SLOW_MOTION -> readyFps ?: lastBound?.targetFps ?: 30
+            else -> 30
+        }
         val speed = when (st.mode) {
             CaptureMode.SLOW_MOTION -> (30f / captureFps).coerceAtMost(1f)
             CaptureMode.TIME_LAPSE -> 15f

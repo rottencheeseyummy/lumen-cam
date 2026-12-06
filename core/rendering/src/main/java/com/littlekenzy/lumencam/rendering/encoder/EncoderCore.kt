@@ -40,8 +40,12 @@ class SurfaceVideoEncoder(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, frameRate)
+            setInteger(MediaFormat.KEY_CAPTURE_RATE, frameRate)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && frameRate >= 60) {
+                setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
+            }
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec)
-            if (realtime) {
+            if (realtime || frameRate >= 60) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)

@@ -572,7 +572,7 @@ private fun TopBar(
                 onLive, size = 40.dp, iconRotation = iconRotation, active = state.liveArmed,
             )
         }
-        if (state.mode == CaptureMode.VIDEO && state.caps?.supports60Fps == true && state.quality.allow60FpsVideo) {
+        if (state.mode == CaptureMode.VIDEO) {
             val fps = if (state.settings.videoFps >= 60) 60 else 30
             GlassChip(
                 text = "$fps fps",

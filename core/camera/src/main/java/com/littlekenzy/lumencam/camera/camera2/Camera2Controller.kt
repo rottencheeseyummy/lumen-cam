@@ -147,7 +147,13 @@ class Camera2Controller(
                 config.quality.previewMaxLongEdge
             }
             val surfaceSizes = map.getOutputSizes(SurfaceTexture::class.java)
-            var previewSize = chooseSize(surfaceSizes, aspect, requestedMaxLong)
+            var previewSize = chooseSize(
+                sizes = surfaceSizes,
+                aspect = aspect,
+                maxLong = requestedMaxLong,
+                map = map,
+                prefer60Fps = config.mode == CaptureMode.VIDEO && config.targetFps >= 60,
+            )
 
             if (!config.mode.isVideo) {
                 val jpegSize = chooseSize(map.getOutputSizes(ImageFormat.JPEG), aspect, Int.MAX_VALUE)
@@ -177,7 +183,13 @@ class Camera2Controller(
                 if (config.mode.isVideo && maxOf(previewSize.width, previewSize.height) > 1920) {
                     Log.w(TAG, "4K SurfaceTexture session rejected (${previewSize.width}x${previewSize.height}), falling back to 1080p", t)
                     target.releaseInput(inp)
-                    previewSize = chooseSize(surfaceSizes, aspect, 1920)
+                    previewSize = chooseSize(
+                        sizes = surfaceSizes,
+                        aspect = aspect,
+                        maxLong = 1920,
+                        map = map,
+                        prefer60Fps = config.mode == CaptureMode.VIDEO && config.targetFps >= 60,
+                    )
                     effectiveTargetFps = resolveEffectiveFps(map, previewSize, config.targetFps)
                     inp = target.acquireInput(previewSize.width, previewSize.height)
                     input = inp
@@ -285,17 +297,33 @@ class Camera2Controller(
         requestedFps: Int,
     ): Int {
         if (requestedFps <= 30) return requestedFps
+        // Always attempt 60 fps when requested; some OEM HALs report conservative 33 ms
+        // minFrameDuration on SurfaceTexture even while supporting [60, 60] TEMPLATE_RECORD.
         val minDurationNs = runCatching { map.getOutputMinFrameDuration(SurfaceTexture::class.java, size) }.getOrDefault(0L)
         if (minDurationNs <= 0L) return requestedFps
         val maxSupported = (1_000_000_000.0 / minDurationNs).toInt()
-        return if (maxSupported in 1 until 50) 30 else requestedFps
+        return if (maxSupported in 1 until 45 && maxOf(size.width, size.height) > 1920) 30 else requestedFps
     }
 
-    private fun chooseSize(sizes: Array<Size>?, aspect: Float, maxLong: Int): Size {
+    private fun chooseSize(
+        sizes: Array<Size>?,
+        aspect: Float,
+        maxLong: Int,
+        map: android.hardware.camera2.params.StreamConfigurationMap? = null,
+        prefer60Fps: Boolean = false,
+    ): Size {
         val list = sizes?.toList().orEmpty()
         if (list.isEmpty()) return Size(1280, 720)
         fun ratio(s: Size) = maxOf(s.width, s.height).toFloat() / minOf(s.width, s.height)
+        fun supports60(s: Size): Boolean {
+            if (map == null) return true
+            val minDur = runCatching { map.getOutputMinFrameDuration(SurfaceTexture::class.java, s) }.getOrDefault(0L)
+            return minDur <= 0L || minDur <= 18_500_000L // >= 54 fps
+        }
         val fitting = list.filter { abs(ratio(it) - aspect) < 0.02f && maxOf(it.width, it.height) <= maxLong }
+        if (prefer60Fps && fitting.isNotEmpty()) {
+            fitting.filter { supports60(it) }.maxByOrNull { it.width.toLong() * it.height }?.let { return it }
+        }
         fitting.maxByOrNull { it.width.toLong() * it.height }?.let { return it }
         val anyAspect = list.filter { maxOf(it.width, it.height) <= maxLong }
             .sortedWith(compareBy<Size> { abs(ratio(it) - aspect) }.thenByDescending { it.width.toLong() * it.height })
@@ -383,6 +411,14 @@ class Camera2Controller(
                 else -> null
             }
             range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it.toRange()) }
+            if (cfg.mode == CaptureMode.VIDEO) {
+                b.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
+                if (effectiveTargetFps >= 60) {
+                    // Keep ISP post-processing fast so the sensor pipeline sustains true 60 fps.
+                    b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+                    b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+                }
+            }
         }
         if (c?.supportsOis == true) {
             val wantOis = if (cfg.mode.isVideo) {

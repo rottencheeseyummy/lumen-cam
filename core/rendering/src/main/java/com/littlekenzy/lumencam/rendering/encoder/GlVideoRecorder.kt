@@ -94,13 +94,22 @@ class GlVideoRecorder(
         }
         muxer = activeMuxer
 
+        val forceCfr60 = spec.speed == 1f && outputFps >= 60
+        val pacer = if (forceCfr60) ConstantFpsPacer(outputFps) else null
         val minFrameIntervalNs = 1_000_000_000L / outputFps
         var lastOutPts = -1L
         var baseSensorTs = -1L
         var lastSensorTs = -1L
         var sensorPausedNs = 0L
         var wasPaused = false
-        val sink = RenderSink(video.inputSurface, video.width, video.height, rotate90 = rotated90) { frameTs, _ ->
+        val sink = RenderSink(
+            surface = video.inputSurface,
+            width = video.width,
+            height = video.height,
+            rotate90 = rotated90,
+            forcedCfrFps = if (forceCfr60) outputFps else 0,
+            duePtsFor = pacer?.let { p -> { nowNs -> p.drainDuePtsNs(clock.elapsedNs(nowNs)) } },
+        ) { frameTs, _ ->
             val wallElapsed = clock.elapsedNs()
             if (wallElapsed < 0) {
                 wasPaused = true
@@ -215,7 +224,17 @@ class GlVideoRecorder(
         var last: Throwable? = null
         for (a in attempts) {
             try {
-                val enc = SurfaceVideoEncoder(a.width, a.height, a.bitrate, fps, 1, a.hevc, onFormat, onSample)
+                val enc = SurfaceVideoEncoder(
+                    width = a.width,
+                    height = a.height,
+                    bitrate = a.bitrate,
+                    frameRate = fps,
+                    iFrameIntervalSec = 1,
+                    preferHevc = a.hevc,
+                    onFormat = onFormat,
+                    onSample = onSample,
+                    realtime = fps >= 60,
+                )
                 return enc to a.rotate90
             } catch (t: Throwable) {
                 Log.w("GlVideoRecorder", "encoder ${a.width}x${a.height} (hevc=${a.hevc}, rot90=${a.rotate90}) failed, trying next", t)

@@ -59,6 +59,13 @@ class RenderSink(
     val width: Int,
     val height: Int,
     val rotate90: Boolean = false,
+    /**
+     * When > 0 (e.g. 60 for forced 60 fps CFR video), the GL thread runs a high-precision pacer
+     * timer at this cadence and invokes [duePtsFor] so output MP4 frame rate stays locked even if
+     * low-light camera HAL drops below target fps.
+     */
+    val forcedCfrFps: Int = 0,
+    val duePtsFor: ((wallNowNs: Long) -> List<Long>)? = null,
     val ptsFor: (frameTimestampNs: Long, wallNowNs: Long) -> Long?,
 ) {
     internal var eglSurface: EGLSurface? = null
@@ -160,6 +167,20 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private val histBuffer: ByteBuffer = ByteBuffer.allocateDirect(64 * 64 * 4).order(ByteOrder.nativeOrder())
 
     private val sinks = ArrayList<RenderSink>()
+    private var cfrPacerActive = false
+    private val cfrPacerTick = object : Runnable {
+        override fun run() {
+            if (!cfrPacerActive) return
+            val maxFps = sinks.maxOfOrNull { it.forcedCfrFps } ?: 0
+            if (maxFps <= 0) {
+                cfrPacerActive = false
+                return
+            }
+            pumpCfrSinks()
+            val delayMs = (1000L / maxFps).coerceIn(8L, 33L)
+            handler.postDelayed(this, delayMs)
+        }
+    }
 
     private val _stats = MutableStateFlow(RenderStats())
     val stats: StateFlow<RenderStats> = _stats.asStateFlow()
@@ -307,7 +328,13 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         sink.eglSurface = runCatching { core.createWindowSurface(sink.surface) }
             .onFailure { Log.e(TAG, "sink surface failed", it) }
             .getOrNull()
-        if (sink.eglSurface != null) sinks.add(sink)
+        if (sink.eglSurface != null) {
+            sinks.add(sink)
+            if (sink.forcedCfrFps > 0 && !cfrPacerActive) {
+                cfrPacerActive = true
+                handler.postDelayed(cfrPacerTick, (1000L / sink.forcedCfrFps).coerceIn(8L, 33L))
+            }
+        }
     }
 
     /** Removes a sink and waits until the GL thread no longer draws into it. */
@@ -315,6 +342,10 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         val done = CompletableDeferred<Unit>()
         handler.post {
             sinks.remove(sink)
+            if (sinks.none { it.forcedCfrFps > 0 }) {
+                cfrPacerActive = false
+                handler.removeCallbacks(cfrPacerTick)
+            }
             val core = egl
             sink.eglSurface?.let { s ->
                 core?.let { c ->
@@ -342,6 +373,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
 
     fun release() {
         handler.post {
+            cfrPacerActive = false
+            handler.removeCallbacks(cfrPacerTick)
             val core = egl
             if (core != null) {
                 runCatching { pbuffer?.let { core.makeCurrent(it) } }
@@ -521,19 +554,33 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 scene = out
             }
 
-            // [3] encoder sinks: feed ONLY genuine new camera frames, BEFORE display swapBuffers
-            // so MediaCodec gets jitter-free hardware timestamps without waiting on display VSYNC.
+            // [3] encoder sinks: feed ONLY genuine new camera frames (or exact CFR slots), BEFORE display
+            // swapBuffers so MediaCodec gets jitter-free timestamps without waiting on display VSYNC.
             if (newCameraFrame && sinks.isNotEmpty()) {
                 val now = System.nanoTime()
                 for (sink in sinks) {
                     val s = sink.eglSurface ?: continue
-                    val pts = sink.ptsFor(frameTimestampNs, now) ?: continue
-                    core.makeCurrent(s)
-                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                    GLES30.glViewport(0, 0, sink.width, sink.height)
-                    copy(scene.texture, rotated90 = sink.rotate90)
-                    core.setPresentationTime(s, pts)
-                    core.swapBuffers(s)
+                    val cfrDrain = sink.duePtsFor
+                    if (sink.forcedCfrFps > 0 && cfrDrain != null) {
+                        val ptsList = cfrDrain(now)
+                        if (ptsList.isEmpty()) continue
+                        core.makeCurrent(s)
+                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                        GLES30.glViewport(0, 0, sink.width, sink.height)
+                        for (pts in ptsList) {
+                            copy(scene.texture, rotated90 = sink.rotate90)
+                            core.setPresentationTime(s, pts)
+                            core.swapBuffers(s)
+                        }
+                    } else {
+                        val pts = sink.ptsFor(frameTimestampNs, now) ?: continue
+                        core.makeCurrent(s)
+                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                        GLES30.glViewport(0, 0, sink.width, sink.height)
+                        copy(scene.texture, rotated90 = sink.rotate90)
+                        core.setPresentationTime(s, pts)
+                        core.swapBuffers(s)
+                    }
                 }
                 core.makeCurrent(target ?: pbuffer!!)
             }
@@ -547,13 +594,45 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 core.swapBuffers(target)
             }
 
-            // [6] histogram
+            // [6] histogram (skip glReadPixels flush during forced 60 fps recording so GPU never stalls!)
             frameCount++
-            if (histogramEnabled && frameCount % 6 == 0) readHistogram(scene)
+            if (histogramEnabled && !cfrPacerActive && frameCount % 6 == 0) readHistogram(scene)
         } catch (t: Throwable) {
             Log.e(TAG, "drawFrame failed", t)
         }
         updateStats(System.nanoTime() - t0, input)
+    }
+
+    /**
+     * Submits any due CFR slots from the latest graded [gradedFbo] texture when camera frames
+     * temporarily arrive slower than [RenderSink.forcedCfrFps] (e.g. 30 fps indoor exposure while
+     * recording forced 60 fps video). Costs < 0.2 ms (single textured quad copy, zero re-grading).
+     */
+    private fun pumpCfrSinks() {
+        val core = egl ?: return
+        val scene = gradedFbo ?: return
+        if (!hasFrame || sinks.isEmpty()) return
+        val now = System.nanoTime()
+        var drew = false
+        for (sink in sinks) {
+            if (sink.forcedCfrFps <= 0) continue
+            val s = sink.eglSurface ?: continue
+            val drain = sink.duePtsFor ?: continue
+            val ptsList = drain(now)
+            if (ptsList.isEmpty()) continue
+            core.makeCurrent(s)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            GLES30.glViewport(0, 0, sink.width, sink.height)
+            for (pts in ptsList) {
+                copy(scene.texture, rotated90 = sink.rotate90)
+                core.setPresentationTime(s, pts)
+                core.swapBuffers(s)
+            }
+            drew = true
+        }
+        if (drew) {
+            core.makeCurrent(window ?: pbuffer ?: return)
+        }
     }
 
     /**

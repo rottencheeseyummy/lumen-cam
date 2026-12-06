@@ -27,7 +27,7 @@ import kotlin.math.roundToLong
 object TimelinePlanner {
 
     const val MIN_SEGMENT_US: Long = 500_000L // 0.5 s
-    const val SHUTTER_PHOTO_PAUSE_US: Long = 500_000L // 0.5 s snappy shutter-photo beat per cycle
+    const val SHUTTER_PHOTO_PAUSE_US: Long = 1_100_000L // 1.1 s crisp shutter-photo wide-out beat per cycle
     const val MAX_SPEED_UP: Float = 2.0f
     const val MAX_SLOW_WITH_INTERP: Float = 4.0f
     const val MAX_SLOW_NO_INTERP: Float = 2.0f
@@ -505,7 +505,7 @@ object TimelinePlanner {
 
         if (ratio in 0.94..1.20) {
             if (hasShutterPhoto && allowHold && outDurUs >= 1_500_000L && settings.strategy != TimelineStrategy.NATURAL) {
-                val holdUs = min(SHUTTER_PHOTO_PAUSE_US, (outDurUs * 0.22).roundToLong())
+                val holdUs = min(SHUTTER_PHOTO_PAUSE_US, (outDurUs * 0.38).roundToLong())
                 val motionUs = (outDurUs - holdUs).coerceAtLeast(600_000L)
                 val (inUs, outUs) = centeredWindow(rawDurUs, keyUs, min(rawDurUs, motionUs))
                 val spd = ((outUs - inUs).toDouble() / motionUs.toDouble()).toFloat().coerceIn(0.82f, 1.0f)
@@ -580,8 +580,8 @@ object TimelinePlanner {
             val nominalCycleUs = rawDurUs.toDouble()
             val loops = (outDurUs.toDouble() / nominalCycleUs).roundToInt().coerceAtLeast(2)
             val cycleDurUs = (outDurUs / loops).coerceAtLeast(500_000L)
-            val perCycleHoldUs = if (hasShutterPhoto && allowHold && cycleDurUs >= 1_200_000L) {
-                min(SHUTTER_PHOTO_PAUSE_US, (cycleDurUs * 0.20).roundToLong())
+            val perCycleHoldUs = if (hasShutterPhoto && allowHold && cycleDurUs >= 1_500_000L) {
+                min(SHUTTER_PHOTO_PAUSE_US, (cycleDurUs * 0.38).roundToLong())
             } else 0L
             val motionPerCycleUs = (cycleDurUs - perCycleHoldUs).coerceAtLeast(400_000L)
             // Keep smooth ~1.0x speed inside each cycle (trim slightly if cycle < raw, or gentle 0.80..1.0x if slightly > raw)
@@ -607,9 +607,9 @@ object TimelinePlanner {
             )
         }
 
-        // 2. Mild stretch (1.20x..1.45x): 1x Live Photo with snappy 0.5 s shutter photo pause + gentle speed fit
+        // 2. Mild stretch (1.20x..1.45x): 1x Live Photo with 1.1 s shutter photo wide-out + gentle speed fit
         if (allowHold && ratio < 1.45) {
-            val holdUs = min(SHUTTER_PHOTO_PAUSE_US, (outDurUs - rawDurUs).coerceAtLeast(350_000L))
+            val holdUs = min(SHUTTER_PHOTO_PAUSE_US, (outDurUs * 0.38).roundToLong().coerceAtLeast(850_000L))
             val motionUs = (outDurUs - holdUs).coerceAtLeast(500_000L)
             val (inUs, outUs) = if (rawDurUs > motionUs) centeredWindow(rawDurUs, keyUs, motionUs) else (0L to rawDurUs)
             val spd = ((outUs - inUs).toDouble() / motionUs.toDouble()).toFloat().coerceIn(0.80f, 1.0f)

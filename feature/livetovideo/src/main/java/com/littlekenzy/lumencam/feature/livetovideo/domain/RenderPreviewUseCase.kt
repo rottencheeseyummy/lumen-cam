@@ -88,11 +88,11 @@ class RenderPreviewUseCase @Inject constructor(
         if (plan.segments.isEmpty()) return null
         val tUs = timelineUs.coerceIn(0L, plan.actualDurationUs)
 
-        // Start still hold -> hold first clip's key frame with gentle Ken Burns
+        // Start still hold -> smooth wide-out reveal from 1.16x -> 1.00x
         if (plan.startStillHoldUs > 0L && tUs < plan.startStillHoldUs) {
             val first = plan.segments.first()
             val p = (tUs.toFloat() / plan.startStillHoldUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
-            val kb = if (settings.kenBurnsOnHold) 1f + settings.kenBurnsStrength * p else 1f
+            val kb = if (settings.kenBurnsOnHold) wideOutZoom(p, settings.kenBurnsStrength) else 1f
             val keyUs = first.source.keyFrameTimestampUs.coerceIn(0L, first.source.rawDurationUs)
             return TimelineFrameSample(
                 segmentA = first,
@@ -105,12 +105,12 @@ class RenderPreviewUseCase @Inject constructor(
             )
         }
 
-        // End still hold -> hold last clip's key frame with gentle Ken Burns
+        // End still hold -> smooth wide-out reveal from 1.16x -> 1.00x
         val endHoldStart = plan.actualDurationUs - plan.endStillHoldUs
         if (plan.endStillHoldUs > 0L && tUs >= endHoldStart) {
             val last = plan.segments.last()
             val p = ((tUs - endHoldStart).toFloat() / plan.endStillHoldUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
-            val kb = if (settings.kenBurnsOnHold) 1f + settings.kenBurnsStrength * (1f - p * 0.5f) else 1f
+            val kb = if (settings.kenBurnsOnHold) wideOutZoom(p, settings.kenBurnsStrength) else 1f
             val keyUs = last.source.keyFrameTimestampUs.coerceIn(0L, last.source.rawDurationUs)
             return TimelineFrameSample(
                 segmentA = last,
@@ -204,26 +204,28 @@ class RenderPreviewUseCase @Inject constructor(
 
         if (seg.source.stillOnlyFallback) {
             val p = (clampedLocal.toFloat() / seg.outputDurationUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
-            val kb = if (settings.kenBurnsOnHold) 1f + settings.kenBurnsStrength * p else 1f
+            val kb = if (settings.kenBurnsOnHold) wideOutZoom(p, settings.kenBurnsStrength) else 1f
             return MappedTime(0L, null, 0f, kb, inStillHold = true, cycleIndex = 0)
         }
 
         // Support N repeated full Live Photo cycles ("2x live", "4x live", "5x live"...):
-        // Each cycle plays pre-roll -> brief ~0.5 s shutter photo freeze -> post-roll!
+        // Each cycle plays pre-roll -> ~1.1 s crisp shutter photo with wide-out pull-back reveal -> post-roll!
         val cycles = seg.loopCount.coerceAtLeast(1)
         val cycleDurUs = (seg.outputDurationUs / cycles).coerceAtLeast(1L)
         val cycleIdx = (clampedLocal / cycleDurUs).toInt().coerceIn(0, cycles - 1)
         val localInCycleUs = (clampedLocal - cycleIdx * cycleDurUs).coerceIn(0L, cycleDurUs)
 
-        // Per-cycle shutter photo freeze ("cekrek -> diem sebentar ~0.5s"):
+        // Per-cycle shutter photo moment ("cekrek -> wide-out zoom out ~1.1s"):
         if (seg.holdDurationUs > 0L) {
-            val perCycleHoldUs = seg.holdDurationUs.coerceAtMost((cycleDurUs * 0.45).toLong())
+            val perCycleHoldUs = seg.holdDurationUs.coerceAtMost((cycleDurUs * 0.50).toLong())
             val motionDurUs = (cycleDurUs - perCycleHoldUs).coerceAtLeast(1L)
             val keyFraction = ((keyUs - seg.inPointUs).toDouble() / spanUs.toDouble()).coerceIn(0.15, 0.85)
             val holdStartLocal = (motionDurUs * keyFraction).toLong()
             val holdEndLocal = holdStartLocal + perCycleHoldUs
             if (localInCycleUs in holdStartLocal..holdEndLocal) {
-                return MappedTime(keyUs, null, 0f, 1.0f, inStillHold = true, cycleIndex = cycleIdx)
+                val hp = ((localInCycleUs - holdStartLocal).toFloat() / perCycleHoldUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                val wideZoom = if (settings.kenBurnsOnHold) wideOutZoom(hp, settings.kenBurnsStrength) else 1.0f
+                return MappedTime(keyUs, null, 0f, wideZoom, inStillHold = true, cycleIndex = cycleIdx)
             }
             val effectiveLocal = if (localInCycleUs > holdEndLocal) localInCycleUs - perCycleHoldUs else localInCycleUs
             return computePlayhead(seg, effectiveLocal, motionDurUs, spanUs, cycleIdx)
@@ -393,6 +395,22 @@ class RenderPreviewUseCase @Inject constructor(
         val h = (src.height * scale).toInt().coerceAtLeast(16)
         return Bitmap.createScaledBitmap(src, w, h, true).also {
             if (it !== src) src.recycle()
+        }
+    }
+
+    companion object {
+        /**
+         * Cinematic wide-out (zoom-out pull-back) reveal curve for shutter-photo moments:
+         * starts slightly zoomed in (`1.18x`) at shutter press (`progress = 0`) and smoothly
+         * widens out to full wide frame (`1.00x`) with a cubic ease-out so the photo visibly
+         * opens up / expands larger in both preview and exported MP4.
+         */
+        fun wideOutZoom(progress: Float, strength: Float = 0.08f): Float {
+            val p = progress.coerceIn(0f, 1f)
+            val inv = 1f - p
+            val eased = 1f - inv * inv * inv // silky cubic ease-out
+            val delta = maxOf(0.18f, strength * 2.2f).coerceIn(0.10f, 0.35f)
+            return (1f + delta * (1f - eased)).coerceAtLeast(1f)
         }
     }
 }

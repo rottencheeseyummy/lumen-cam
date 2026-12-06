@@ -275,13 +275,13 @@ class TimelinePlannerTest {
         assertExactWithinOneFrame(15.0, plan.actualDurationUs, 30)
         assertTrue("No segment should bounce like an IG Boomerang by default", plan.segments.none { it.bounce })
         assertTrue(
-            "Shutter photo pause must stay snappy (<= 0.55 s per cycle, got ${plan.segments.map { it.holdDurationUs }})",
-            plan.segments.all { it.holdDurationUs in 350_000L..550_000L && it.speed >= 0.78f },
+            "Shutter photo pause should be ~1.0-1.1 s per cycle (got ${plan.segments.map { it.holdDurationUs }})",
+            plan.segments.all { it.holdDurationUs in 900_000L..1_150_000L && it.speed >= 0.78f },
         )
     }
 
     @Test
-    fun singleLivePhotoTo12Seconds_repeatsFourTimesLiveWithSnappyPhotoPause() {
+    fun singleLivePhotoTo12Seconds_repeatsFourTimesLiveWithWideOutPhotoMoment() {
         val clip = listOf(fakeClip(1, durationSec = 3.0))
         val plan = TimelinePlanner.plan(
             clip,
@@ -291,7 +291,15 @@ class TimelinePlannerTest {
         val seg = plan.segments.first()
         assertEquals(4, seg.loopCount)
         assertEquals("4× live", seg.label)
-        assertTrue("Per-cycle photo pause must be short (~0.5 s), got ${seg.holdDurationUs}", seg.holdDurationUs in 350_000L..550_000L)
+        assertTrue("Per-cycle photo hold should be ~1.1 s, got ${seg.holdDurationUs}", seg.holdDurationUs in 950_000L..1_150_000L)
         assertTrue("Must play forward (no boomerang)", !seg.bounce)
+
+        // Verify wide-out (zoom-out pull-back) curve opens smoothly from 1.18x -> 1.00x
+        val zStart = com.littlekenzy.lumencam.feature.livetovideo.domain.RenderPreviewUseCase.wideOutZoom(0f)
+        val zMid = com.littlekenzy.lumencam.feature.livetovideo.domain.RenderPreviewUseCase.wideOutZoom(0.5f)
+        val zEnd = com.littlekenzy.lumencam.feature.livetovideo.domain.RenderPreviewUseCase.wideOutZoom(1f)
+        assertEquals(1.18f, zStart, 0.01f)
+        assertTrue("Zoom must smoothly pull back / widen out ($zStart -> $zMid -> $zEnd)", zStart > zMid && zMid > zEnd)
+        assertEquals(1.00f, zEnd, 0.001f)
     }
 }

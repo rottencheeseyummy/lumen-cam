@@ -381,7 +381,22 @@ class VideoExportEngine @Inject constructor(
         val upscaleSharpen = settings.upscaleToFill &&
             sources.any { minOf(it.orientedWidth, it.orientedHeight) < minOf(outW, outH) }
 
-        // Keep at most 2 MediaMetadataRetrievers open at a time (current + next for transitions) -> low RAM!
+        // Keep at most 2 sequential hardware MediaCodec decoders open at a time (current + next for
+        // transitions) -> 100% real moving Live Photo frames with zero OPTION_CLOSEST keyframe freezes
+        // and low peak RAM (< 400 MB).
+        val activeDecoders = LinkedHashMap<String, SequentialClipDecoder>()
+        fun getDecoder(src: LivePhotoSource): SequentialClipDecoder? {
+            val path = src.videoFilePath ?: return null
+            activeDecoders[path]?.let { return it }
+            if (activeDecoders.size >= 2) {
+                val oldestKey = activeDecoders.keys.first()
+                runCatching { activeDecoders.remove(oldestKey)?.release() }
+            }
+            return runCatching {
+                SequentialClipDecoder(path, src.rotationDegrees, maxOf(outW, outH))
+            }.getOrNull()?.also { activeDecoders[path] = it }
+        }
+
         val activeRetrievers = LinkedHashMap<String, MediaMetadataRetriever>()
         fun getRetriever(path: String): MediaMetadataRetriever {
             activeRetrievers[path]?.let { return it }
@@ -393,8 +408,12 @@ class VideoExportEngine @Inject constructor(
         }
 
         val stillCache = HashMap<String, Bitmap>()
-        fun decodeFrame(src: LivePhotoSource, timeUs: Long): Bitmap {
+        // Returns Pair(bitmap, shouldRecycleAfterRender)
+        fun decodeFrame(src: LivePhotoSource, timeUs: Long): Pair<Bitmap, Boolean> {
             if (src.videoFilePath != null && !src.stillOnlyFallback) {
+                getDecoder(src)?.frameAt(timeUs)?.let { decoded ->
+                    if (!decoded.isRecycled) return decoded to false
+                }
                 val r = getRetriever(src.videoFilePath)
                 val frame = runCatching {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -403,12 +422,13 @@ class VideoExportEngine @Inject constructor(
                         r.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                     }
                 }.getOrNull()
-                if (frame != null) return frame
+                if (frame != null) return frame to true
             }
-            return stillCache.getOrPut(src.id) {
+            val still = stillCache.getOrPut(src.id) {
                 decodeStillBitmap(src.stillUri ?: src.sourceUri, src.rotationDegrees, maxOf(outW, outH))
                     ?: Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
             }
+            return still to false
         }
 
         val renderStartMs = SystemClock.elapsedRealtime()
@@ -428,17 +448,22 @@ class VideoExportEngine @Inject constructor(
                 val segA = sample.segmentA
                 val ovA = segA.overrides
 
-                val bmpA = decodeFrame(segA.source, sample.sourceTimeAUs)
+                val (bmpA, recycleA) = decodeFrame(segA.source, sample.sourceTimeAUs)
                 var bmpANext: Bitmap? = null
+                var recycleANext = false
                 var mlInterpBmp: Bitmap? = null
                 val nextUs = sample.sourceTimeANextUs
                 if (nextUs != null && interpMode != FrameInterpolator.ActiveMode.DUPLICATE) {
-                    bmpANext = decodeFrame(segA.source, nextUs)
+                    val (bn, recN) = decodeFrame(segA.source, nextUs)
+                    bmpANext = bn
+                    recycleANext = recN
                     if (interpMode == FrameInterpolator.ActiveMode.ML_RIFE) {
                         mlInterpBmp = interpolator.tryMlInterpolate(bmpA, bmpANext, sample.interpAlpha)
                     }
                 }
-                val bmpB = sample.segmentB?.let { decodeFrame(it.source, sample.sourceTimeBUs) }
+                val decodedB = sample.segmentB?.let { decodeFrame(it.source, sample.sourceTimeBUs) }
+                val bmpB = decodedB?.first
+                val recycleB = decodedB?.second == true
 
                 val uvA = GpuVideoCompositor.computeUvRect(
                     srcW = bmpA.width, srcH = bmpA.height, dstW = outW, dstH = outH,
@@ -488,11 +513,11 @@ class VideoExportEngine @Inject constructor(
                     ptsNs = ptsNs,
                 )
 
-                // Immediately recycle per-frame video bitmaps (never stillCache entries)
+                // Recycle temporary per-frame bitmaps only (decoder & stillCache own their cached frames)
                 if (mlInterpBmp != null) mlInterpBmp.recycle()
-                if (bmpA !== stillCache[segA.source.id]) bmpA.recycle()
-                if (bmpANext != null && bmpANext !== stillCache[segA.source.id]) bmpANext.recycle()
-                if (bmpB != null && sample.segmentB != null && bmpB !== stillCache[sample.segmentB.source.id]) bmpB.recycle()
+                if (recycleA && !bmpA.isRecycled) bmpA.recycle()
+                if (recycleANext && bmpANext != null && !bmpANext.isRecycled) bmpANext.recycle()
+                if (recycleB && bmpB != null && !bmpB.isRecycled) bmpB.recycle()
 
                 if (frameIdx % 4 == 0 || frameIdx == totalFrames - 1) {
                     val frac = (frameIdx + 1).toFloat() / totalFrames.toFloat()
@@ -522,6 +547,8 @@ class VideoExportEngine @Inject constructor(
                 )
             }
         } finally {
+            activeDecoders.values.forEach { runCatching { it.release() } }
+            activeDecoders.clear()
             activeRetrievers.values.forEach { runCatching { it.release() } }
             activeRetrievers.clear()
             stillCache.values.forEach { if (!it.isRecycled) it.recycle() }

@@ -29,6 +29,8 @@ class RenderPreviewUseCase @Inject constructor(
     private val frameCache = object : LruCache<String, Bitmap>(36 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
+    private val retrieverLock = Any()
+    private val retrieverPool = LinkedHashMap<String, MediaMetadataRetriever>(4, 0.75f, true)
 
     data class TimelineFrameSample(
         val segmentA: TimelineSegment,
@@ -52,6 +54,11 @@ class RenderPreviewUseCase @Inject constructor(
         val transitionT: Float = 0f,
         val kenBurnsZoom: Float = 1f,
         val activeSegmentIndex: Int = 0,
+        val activeVideoPath: String? = null,
+        val activeSourceTimeMs: Long = 0L,
+        val activeSpeed: Float = 1f,
+        val activeMuted: Boolean = false,
+        val activeRotationDeg: Int = 0,
     )
 
     fun previewMaxShortEdge(tier: DeviceTier, reducedThermal: Boolean = false): Int {
@@ -266,6 +273,11 @@ class RenderPreviewUseCase @Inject constructor(
             transitionT = sample.transitionT,
             kenBurnsZoom = sample.kenBurnsZoomA,
             activeSegmentIndex = sample.segmentA.index,
+            activeVideoPath = sample.segmentA.source.videoFilePath.takeIf { !sample.segmentA.source.stillOnlyFallback },
+            activeSourceTimeMs = sample.sourceTimeAUs / 1000L,
+            activeSpeed = sample.segmentA.speed,
+            activeMuted = sample.segmentA.overrides.muted,
+            activeRotationDeg = sample.segmentA.source.rotationDegrees,
         )
     }
 
@@ -277,11 +289,15 @@ class RenderPreviewUseCase @Inject constructor(
 
     fun clearPreviewCache() {
         frameCache.evictAll()
+        synchronized(retrieverLock) {
+            retrieverPool.values.forEach { runCatching { it.release() } }
+            retrieverPool.clear()
+        }
     }
 
     private fun loadClipFrame(source: LivePhotoSource, timeUs: Long, maxEdge: Int): Bitmap? {
-        // Quantize preview lookup to 66 ms (~15 fps cache granularity on scrub) so scrub stays silky
-        val bucket = if (source.stillOnlyFallback) 0L else (timeUs / 66_000L)
+        // Quantize preview lookup to 33 ms (~30 fps) with OPTION_CLOSEST so every real frame moves!
+        val bucket = if (source.stillOnlyFallback) 0L else (timeUs / 33_000L)
         val cacheKey = "${source.id}_${bucket}_$maxEdge"
         frameCache.get(cacheKey)?.let { if (!it.isRecycled) return it }
 
@@ -298,21 +314,27 @@ class RenderPreviewUseCase @Inject constructor(
     }
 
     private fun extractVideoFrame(path: String, timeUs: Long, maxEdge: Int): Bitmap? {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(path)
-            val frame = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, maxEdge, maxEdge)
-            } else {
-                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { raw ->
-                    scaleDown(raw, maxEdge)
+        synchronized(retrieverLock) {
+            val retriever = retrieverPool[path] ?: runCatching {
+                if (retrieverPool.size >= 3) {
+                    val oldest = retrieverPool.keys.first()
+                    runCatching { retrieverPool.remove(oldest)?.release() }
                 }
+                MediaMetadataRetriever().apply { setDataSource(path) }.also { retrieverPool[path] = it }
+            }.getOrNull() ?: return null
+
+            return try {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, maxEdge, maxEdge)
+                } else {
+                    retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)?.let { raw ->
+                        scaleDown(raw, maxEdge)
+                    }
+                }
+            } catch (_: Throwable) {
+                runCatching { retrieverPool.remove(path)?.release() }
+                null
             }
-            frame
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { retriever.release() }
         }
     }
 

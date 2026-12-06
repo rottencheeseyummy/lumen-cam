@@ -160,7 +160,15 @@ fun GalleryScreen(
                     Text("Lumen Cam", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
                     Text("${state.items.size} items · long-press Live to play", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                GlassChip(text = "Make Video", selected = false, onClick = onOpenLiveToVideo, overGpuGlass = false)
+                if (state.items.isNotEmpty()) {
+                    GlassChip(
+                        text = "Select",
+                        selected = false,
+                        onClick = { state.items.firstOrNull()?.let { vm.toggleSelection(it.id) } },
+                        overGpuGlass = false,
+                    )
+                }
+                GlassChip(text = "Make Video", selected = true, onClick = onOpenLiveToVideo, overGpuGlass = false)
             }
         }
     }

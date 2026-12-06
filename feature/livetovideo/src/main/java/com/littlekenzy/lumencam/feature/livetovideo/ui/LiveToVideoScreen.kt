@@ -1,8 +1,9 @@
 package com.littlekenzy.lumencam.feature.livetovideo.ui
 
 import android.content.Intent
+import android.graphics.Matrix
 import android.net.Uri
-import android.view.WindowManager
+import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
@@ -14,6 +15,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -26,11 +28,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -46,9 +53,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -66,24 +78,39 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.media3.common.MediaItem as ExoMediaItem
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
+import coil.compose.AsyncImage
 import com.littlekenzy.lumencam.designsystem.components.GlassChip
 import com.littlekenzy.lumencam.designsystem.components.GlassIconButton
 import com.littlekenzy.lumencam.designsystem.components.GlassPanel
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
 import com.littlekenzy.lumencam.designsystem.theme.CameraGlassTheme
 import com.littlekenzy.lumencam.designsystem.theme.LumenColors
+import com.littlekenzy.lumencam.domain.model.MediaItem
+import com.littlekenzy.lumencam.domain.model.MediaType
+import com.littlekenzy.lumencam.feature.livetovideo.domain.AudioMode
 import com.littlekenzy.lumencam.feature.livetovideo.domain.ExportPhase
 import com.littlekenzy.lumencam.feature.livetovideo.domain.TimelineSegment
+import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * Full Liquid Glass "Live to Video" Editor Screen (Section 7):
- *  - Top: live video preview, play/pause, scrub, loop, tabular time readout, "Hold to compare",
- *    and total-length lock pill ("Locked to 20.0 s").
+ *  - Top: hardware-accelerated live moving video preview (ExoPlayer TextureView for Live Photos &
+ *    videos + smooth Ken Burns for still clips), play/pause, scrub, loop, tabular time readout,
+ *    "Hold to compare", and total-length lock pill ("Locked to 20.0 s").
  *  - Middle: horizontal proportional-width glass timeline with thumbnails, per-segment badges,
- *    reorder & trim controls, TalkBack labels & large touch targets.
+ *    "+ Add" chip, reorder & trim controls, TalkBack labels & large touch targets.
  *  - Bottom: glass tab bar (Duration, Clips, Quality, Look, Audio, Export) + rich panels.
+ *  - Built-in Multi-Select Live Photo & Video Library Picker modal so users can select many
+ *    Live Photos & clips at once to fill 15 s / 30 s / 60 s effortlessly.
  */
 @Composable
 fun LiveToVideoScreen(
@@ -94,7 +121,6 @@ fun LiveToVideoScreen(
     val context = LocalContext.current
     val view = LocalView.current
 
-    // Keep screen on during active export when configured
     val isExporting = state.exportState.phase in setOf(
         ExportPhase.PARSING, ExportPhase.ANALYZING, ExportPhase.PLANNING,
         ExportPhase.RENDERING, ExportPhase.AUDIO, ExportPhase.MUXING,
@@ -106,7 +132,7 @@ fun LiveToVideoScreen(
         onDispose { view.keepScreenOn = false }
     }
 
-    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+    val deviceFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         if (uris.isNotEmpty()) vm.addUris(uris.map { it.toString() })
     }
     val musicPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -114,325 +140,375 @@ fun LiveToVideoScreen(
     }
 
     CameraGlassTheme {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color(0xFF07080B))
-                .statusBarsPadding()
-                .navigationBarsPadding(),
+                .background(Color(0xFF07080B)),
         ) {
-            // Top bar: Back, Locked-to-T glass pill, Hold-to-Compare
-            Row(
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
             ) {
-                GlassIconButton(
-                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Back",
-                    onClick = onBack,
-                    overGpuGlass = false,
-                )
-
-                // Total-length lock indicator pill ("Locked to 20.0 s"; tap to unlock for Natural mode)
-                val durText = String.format(
-                    Locale.US,
-                    if (state.settings.durationLocked) "Locked to %.1f s" else "Natural · %.1f s",
-                    state.plan?.actualDurationSec ?: state.settings.targetDurationSec,
-                )
-                Row(
-                    modifier = Modifier
-                        .liquidGlass(CircleShape, overGpuGlass = false)
-                        .clickable { vm.toggleDurationLock() }
-                        .semantics { contentDescription = "$durText. Tap to toggle duration lock." }
-                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = if (state.settings.durationLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                        contentDescription = null,
-                        tint = if (state.settings.durationLocked) LumenColors.Gold else Color.White,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = durText,
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
-                    )
-                }
-
-                // Hold to compare (bypasses filter / stabilization)
-                Box(
-                    modifier = Modifier
-                        .size(42.dp)
-                        .liquidGlass(CircleShape, overGpuGlass = false)
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onPress = {
-                                    vm.setHoldToCompare(true)
-                                    tryAwaitRelease()
-                                    vm.setHoldToCompare(false)
-                                },
-                            )
-                        }
-                        .semantics { contentDescription = "Hold to compare original without filters" },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Compare,
-                        contentDescription = null,
-                        tint = if (state.holdToCompare) LumenColors.Gold else Color.White,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-
-            // Thermal / battery guard banner
-            state.thermalWarning?.let { warn ->
+                // Top bar: Back, Locked-to-T glass pill, Hold-to-Compare
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp)
-                        .liquidGlass(RoundedCornerShape(14.dp), overGpuGlass = false)
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(warn, color = Color(0xFFFFCC80), fontSize = 11.sp, modifier = Modifier.weight(1f))
-                    Spacer(Modifier.width(8.dp))
-                    GlassChip("Lower quality", true, vm::lowerQualityForThermal, overGpuGlass = false)
-                }
-            }
+                    GlassIconButton(
+                        icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Back",
+                        onClick = onBack,
+                        overGpuGlass = false,
+                    )
 
-            state.statusBanner?.let { banner ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 2.dp)
-                        .liquidGlass(RoundedCornerShape(12.dp), overGpuGlass = false)
-                        .clickable { vm.dismissBanner() }
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(banner, color = Color.White, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                    Text("Dismiss", color = LumenColors.Gold, fontSize = 11.sp)
-                }
-            }
-
-            // TOP: Live Video Preview Canvas
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(0.42f)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center,
-            ) {
-                val frame = state.previewFrame
-                val previewAspect = (state.outputWidth.toFloat() / state.outputHeight.coerceAtLeast(1)).coerceIn(0.4f, 2.4f)
-                if (state.loading) {
-                    CircularProgressIndicator(color = LumenColors.Gold)
-                } else if (state.sources.isEmpty()) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    val durText = String.format(
+                        Locale.US,
+                        if (state.settings.durationLocked) "Locked to %.1f s" else "Natural · %.1f s",
+                        state.plan?.actualDurationSec ?: state.settings.targetDurationSec,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .liquidGlass(CircleShape, overGpuGlass = false)
+                            .clickable { vm.toggleDurationLock() }
+                            .semantics { contentDescription = "$durText. Tap to toggle duration lock." }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text("Select Live Photos or short clips", color = Color.White.copy(alpha = 0.8f), fontSize = 14.sp)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlassChip("Pick Media", true, { mediaPicker.launch("*/*") }, overGpuGlass = false)
-                            GlassChip("Auto Recap", false, { vm.runAutoRecap(30) }, overGpuGlass = false)
-                        }
+                        Icon(
+                            imageVector = if (state.settings.durationLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                            contentDescription = null,
+                            tint = if (state.settings.durationLocked) LumenColors.Gold else Color.White,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = durText,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        )
                     }
-                } else if (frame != null) {
+
                     Box(
                         modifier = Modifier
-                            .fillMaxHeight()
-                            .aspectRatio(previewAspect, matchHeightConstraintsFirst = true)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color(state.settings.solidFillColorArgb)),
+                            .size(42.dp)
+                            .liquidGlass(CircleShape, overGpuGlass = false)
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onPress = {
+                                        vm.setHoldToCompare(true)
+                                        tryAwaitRelease()
+                                        vm.setHoldToCompare(false)
+                                    },
+                                )
+                            }
+                            .semantics { contentDescription = "Hold to compare original without filters" },
                         contentAlignment = Alignment.Center,
                     ) {
-                        val zoom = if (state.holdToCompare) 1f else frame.kenBurnsZoom * state.settings.stabilization.cropScale
-                        Image(
-                            bitmap = remember(frame.primary) { frame.primary.asImageBitmap() },
-                            contentDescription = "Live video preview",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    scaleX = zoom
-                                    scaleY = zoom
-                                },
-                        )
-                        if (frame.secondary != null && frame.transitionT > 0.01f) {
-                            Image(
-                                bitmap = remember(frame.secondary) { frame.secondary.asImageBitmap() },
-                                contentDescription = null,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .alpha(frame.transitionT.coerceIn(0f, 1f)),
-                            )
-                        }
-                        if (state.holdToCompare) {
-                            Text(
-                                "ORIGINAL",
-                                color = Color.Black,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(8.dp)
-                                    .background(LumenColors.Gold, CircleShape)
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                            )
-                        }
-                    }
-                }
-            }
-
-            // Transport bar: Play/Pause, Scrub Slider, Tabular Time, Loop
-            val totalUs = (state.plan?.actualDurationUs ?: 0L).coerceAtLeast(1L)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                GlassIconButton(
-                    icon = if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (state.playing) "Pause preview" else "Play preview",
-                    onClick = vm::togglePlayPause,
-                    overGpuGlass = false,
-                )
-                Slider(
-                    value = (state.playheadUs.toFloat() / totalUs.toFloat()).coerceIn(0f, 1f),
-                    onValueChange = vm::scrubTo,
-                    modifier = Modifier.weight(1f).semantics { contentDescription = "Timeline scrubber" },
-                    colors = SliderDefaults.colors(
-                        thumbColor = LumenColors.Gold,
-                        activeTrackColor = LumenColors.Gold,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.22f),
-                    ),
-                )
-                Text(
-                    text = String.format(
-                        Locale.US,
-                        "%.1f / %.1f s",
-                        state.playheadUs / 1_000_000.0,
-                        (state.plan?.actualDurationUs ?: 0L) / 1_000_000.0,
-                    ),
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
-                )
-                GlassIconButton(
-                    icon = Icons.Rounded.Loop,
-                    contentDescription = "Loop preview",
-                    onClick = vm::toggleLoopPreview,
-                    active = state.loopPreview,
-                    overGpuGlass = false,
-                )
-            }
-
-            // MIDDLE: Proportional Horizontal Glass Timeline Strip
-            val segments = state.plan?.segments.orEmpty()
-            if (segments.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(74.dp)
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    segments.forEach { seg ->
-                        TimelineSegmentCard(
-                            seg = seg,
-                            thumbnail = state.thumbnails[seg.source.id],
-                            selected = state.selectedSegmentIndex == seg.index,
-                            onClick = {
-                                vm.selectSegment(if (state.selectedSegmentIndex == seg.index) null else seg.index)
-                                vm.setTab(EditorTab.CLIPS)
-                            },
+                        Icon(
+                            imageVector = Icons.Rounded.Compare,
+                            contentDescription = null,
+                            tint = if (state.holdToCompare) LumenColors.Gold else Color.White,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
-            }
 
-            // BOTTOM: Glass Panel with Active Tab Content + Tab Bar
-            GlassPanel(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(0.50f)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                cornerRadius = 24.dp,
-                overGpuGlass = false,
-            ) {
-                Column(Modifier.fillMaxSize()) {
-                    // Tab bar: Duration, Clips, Quality, Look, Audio, Export
+                // Thermal / battery guard banner
+                state.thermalWarning?.let { warn ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp)
+                            .liquidGlass(RoundedCornerShape(14.dp), overGpuGlass = false)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        EditorTab.entries.forEach { tab ->
-                            GlassChip(
-                                text = tab.label,
-                                selected = state.activeTab == tab,
-                                onClick = { vm.setTab(tab) },
-                                overGpuGlass = false,
-                            )
-                        }
+                        Text(warn, color = Color(0xFFFFCC80), fontSize = 11.sp, modifier = Modifier.weight(1f))
+                        Spacer(Modifier.width(8.dp))
+                        GlassChip("Lower quality", true, vm::lowerQualityForThermal, overGpuGlass = false)
                     }
+                }
 
-                    Spacer(Modifier.height(10.dp))
+                state.statusBanner?.let { banner ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 2.dp)
+                            .liquidGlass(RoundedCornerShape(12.dp), overGpuGlass = false)
+                            .clickable { vm.dismissBanner() }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(banner, color = Color.White, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                        Text("Dismiss", color = LumenColors.Gold, fontSize = 11.sp)
+                    }
+                }
 
-                    Box(Modifier.weight(1f).fillMaxWidth()) {
-                        when (state.activeTab) {
-                            EditorTab.DURATION -> DurationPanel(state = state, vm = vm)
-                            EditorTab.CLIPS -> ClipsPanel(
-                                state = state,
-                                vm = vm,
-                                onAddMoreClips = { mediaPicker.launch("*/*") },
+                // TOP: Live Hardware Video Preview Canvas
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(0.42f)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val frame = state.previewFrame
+                    val previewAspect = (state.outputWidth.toFloat() / state.outputHeight.coerceAtLeast(1)).coerceIn(0.4f, 2.4f)
+                    if (state.loading) {
+                        CircularProgressIndicator(color = LumenColors.Gold)
+                    } else if (state.sources.isEmpty()) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text("Select Live Photos or videos", color = Color.White.copy(alpha = 0.85f), fontSize = 14.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GlassChip("Pick Live Photos", true, vm::openLibraryPicker, overGpuGlass = false)
+                                GlassChip("Auto Recap", false, { vm.runAutoRecap(30) }, overGpuGlass = false)
+                            }
+                        }
+                    } else if (frame != null) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .aspectRatio(previewAspect, matchHeightConstraintsFirst = true)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(state.settings.solidFillColorArgb)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            val zoom = if (state.holdToCompare) 1f else frame.kenBurnsZoom * state.settings.stabilization.cropScale
+                            val videoPath = frame.activeVideoPath
+                            // Always keep crisp decoded frame underneath so segment switches have zero black flashes
+                            Image(
+                                bitmap = remember(frame.primary) { frame.primary.asImageBitmap() },
+                                contentDescription = "Live video preview",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = zoom
+                                        scaleY = zoom
+                                    },
                             )
-                            EditorTab.QUALITY -> QualityPanel(state = state, vm = vm)
-                            EditorTab.LOOK -> LookPanel(state = state, vm = vm)
-                            EditorTab.AUDIO -> AudioPanel(
-                                state = state,
-                                vm = vm,
-                                onPickMusic = { musicPicker.launch("audio/*") },
-                            )
-                            EditorTab.EXPORT -> ExportPanel(
-                                state = state,
-                                vm = vm,
-                                onShareUri = { uriStr ->
-                                    val share = Intent(Intent.ACTION_SEND).apply {
-                                        type = "video/mp4"
-                                        putExtra(Intent.EXTRA_STREAM, Uri.parse(uriStr))
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(Intent.createChooser(share, "Share Live Video"))
-                                },
-                            )
+                            // Real hardware-accelerated ExoPlayer moving video layer on top for Live Photos & videos!
+                            if (videoPath != null) {
+                                LiveSegmentVideoPreview(
+                                    videoPath = videoPath,
+                                    playing = state.playing,
+                                    sourceTimeMs = frame.activeSourceTimeMs,
+                                    speed = frame.activeSpeed,
+                                    muted = frame.activeMuted || state.settings.audioMode == AudioMode.MUTE,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            scaleX = zoom
+                                            scaleY = zoom
+                                        },
+                                )
+                            }
+                            if (frame.secondary != null && frame.transitionT > 0.01f) {
+                                Image(
+                                    bitmap = remember(frame.secondary) { frame.secondary.asImageBitmap() },
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .alpha(frame.transitionT.coerceIn(0f, 1f)),
+                                )
+                            }
+                            if (state.holdToCompare) {
+                                Text(
+                                    "ORIGINAL",
+                                    color = Color.Black,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(8.dp)
+                                        .background(LumenColors.Gold, CircleShape)
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
                         }
                     }
                 }
+
+                // Transport bar: Play/Pause, Scrub Slider, Tabular Time, Loop
+                val totalUs = (state.plan?.actualDurationUs ?: 0L).coerceAtLeast(1L)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    GlassIconButton(
+                        icon = if (state.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (state.playing) "Pause preview" else "Play preview",
+                        onClick = vm::togglePlayPause,
+                        overGpuGlass = false,
+                    )
+                    Slider(
+                        value = (state.playheadUs.toFloat() / totalUs.toFloat()).coerceIn(0f, 1f),
+                        onValueChange = vm::scrubTo,
+                        modifier = Modifier.weight(1f).semantics { contentDescription = "Timeline scrubber" },
+                        colors = SliderDefaults.colors(
+                            thumbColor = LumenColors.Gold,
+                            activeTrackColor = LumenColors.Gold,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.22f),
+                        ),
+                    )
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "%.1f / %.1f s",
+                            state.playheadUs / 1_000_000.0,
+                            (state.plan?.actualDurationUs ?: 0L) / 1_000_000.0,
+                        ),
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                    )
+                    GlassIconButton(
+                        icon = Icons.Rounded.Loop,
+                        contentDescription = "Loop preview",
+                        onClick = vm::toggleLoopPreview,
+                        active = state.loopPreview,
+                        overGpuGlass = false,
+                    )
+                }
+
+                // MIDDLE: Proportional Horizontal Glass Timeline Strip + Quick "+ Add" button
+                val segments = state.plan?.segments.orEmpty()
+                if (segments.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(74.dp)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        segments.forEach { seg ->
+                            val isPlayingThis = state.previewFrame?.activeSegmentIndex == seg.index
+                            TimelineSegmentCard(
+                                seg = seg,
+                                thumbnail = state.thumbnails[seg.source.id],
+                                selected = state.selectedSegmentIndex == seg.index,
+                                activePlayback = isPlayingThis,
+                                onClick = {
+                                    vm.selectSegment(if (state.selectedSegmentIndex == seg.index) null else seg.index)
+                                    vm.setTab(EditorTab.CLIPS)
+                                },
+                            )
+                        }
+                        // Quick "+" card right at the end of timeline to stack more Live Photos!
+                        Box(
+                            modifier = Modifier
+                                .width(58.dp)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(12.dp))
+                                .liquidGlass(RoundedCornerShape(12.dp), overGpuGlass = false)
+                                .clickable(onClick = vm::openLibraryPicker)
+                                .semantics { contentDescription = "Add more Live Photos or videos" },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, tint = LumenColors.Gold, modifier = Modifier.size(22.dp))
+                                Text("Add", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                // BOTTOM: Glass Panel with Active Tab Content + Tab Bar
+                GlassPanel(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(0.50f)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    cornerRadius = 24.dp,
+                    overGpuGlass = false,
+                ) {
+                    Column(Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            EditorTab.entries.forEach { tab ->
+                                GlassChip(
+                                    text = tab.label,
+                                    selected = state.activeTab == tab,
+                                    onClick = { vm.setTab(tab) },
+                                    overGpuGlass = false,
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            when (state.activeTab) {
+                                EditorTab.DURATION -> DurationPanel(state = state, vm = vm)
+                                EditorTab.CLIPS -> ClipsPanel(
+                                    state = state,
+                                    vm = vm,
+                                    onAddMoreClips = vm::openLibraryPicker,
+                                )
+                                EditorTab.QUALITY -> QualityPanel(state = state, vm = vm)
+                                EditorTab.LOOK -> LookPanel(state = state, vm = vm)
+                                EditorTab.AUDIO -> AudioPanel(
+                                    state = state,
+                                    vm = vm,
+                                    onPickMusic = { musicPicker.launch("audio/*") },
+                                )
+                                EditorTab.EXPORT -> ExportPanel(
+                                    state = state,
+                                    vm = vm,
+                                    onShareUri = { uriStr ->
+                                        val share = Intent(Intent.ACTION_SEND).apply {
+                                            type = "video/mp4"
+                                            putExtra(Intent.EXTRA_STREAM, Uri.parse(uriStr))
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(share, "Share Live Video"))
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Built-in Multi-Select Live Photo & Video Picker overlay
+            if (state.showLibraryPicker) {
+                LivePhotoLibraryPickerOverlay(
+                    items = state.galleryItems,
+                    onConfirm = { picked -> vm.addGalleryMediaItems(picked) },
+                    onPickDeviceFiles = {
+                        vm.closeLibraryPicker()
+                        deviceFilePicker.launch("*/*")
+                    },
+                    onDismiss = vm::closeLibraryPicker,
+                )
             }
         }
     }
 
-    // Unsupported non-Live file prompt (Section 11)
     state.unsupportedPrompt?.let { prompt ->
         AlertDialog(
             onDismissRequest = vm::dismissStillFallback,
@@ -448,11 +524,301 @@ fun LiveToVideoScreen(
     }
 }
 
+/**
+ * Hardware-accelerated ExoPlayer TextureView that plays the active Live Photo / Video clip
+ * smoothly at native 30/60 fps with speed & seamless looping right inside the editor preview.
+ */
+@Composable
+private fun LiveSegmentVideoPreview(
+    videoPath: String,
+    playing: Boolean,
+    sourceTimeMs: Long,
+    speed: Float,
+    muted: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    var textureView by remember(videoPath) { mutableStateOf<TextureView?>(null) }
+    var videoW by remember(videoPath) { mutableIntStateOf(0) }
+    var videoH by remember(videoPath) { mutableIntStateOf(0) }
+    var hasFirstFrame by remember(videoPath) { mutableStateOf(false) }
+
+    val player = remember(videoPath) {
+        ExoPlayer.Builder(context).build().apply {
+            setMediaItem(ExoMediaItem.fromUri(Uri.fromFile(File(videoPath))))
+            repeatMode = Player.REPEAT_MODE_ONE
+            volume = if (muted) 0f else 1f
+            playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4f))
+            playWhenReady = playing
+            prepare()
+        }
+    }
+
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                hasFirstFrame = true
+            }
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoW = videoSize.width
+                    videoH = videoSize.height
+                    textureView?.let { applyCenterCropMatrix(it, videoW, videoH) }
+                }
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.clearVideoTextureView(textureView)
+            player.release()
+        }
+    }
+
+    LaunchedEffect(player, playing, speed, muted) {
+        player.volume = if (muted) 0f else 1f
+        player.playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4f))
+        player.playWhenReady = playing
+    }
+
+    // Sync seek when user scrubs or switches segments (> 320 ms drift)
+    LaunchedEffect(player, sourceTimeMs, playing) {
+        val drift = abs(player.currentPosition - sourceTimeMs)
+        if (!playing || drift > 320L) {
+            player.seekTo(sourceTimeMs.coerceAtLeast(0L))
+        }
+    }
+
+    AndroidView(
+        modifier = modifier.alpha(if (hasFirstFrame) 1f else 0f),
+        factory = { ctx ->
+            TextureView(ctx).apply {
+                isOpaque = false
+                textureView = this
+                player.setVideoTextureView(this)
+                addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                    if (videoW > 0 && videoH > 0) applyCenterCropMatrix(v as TextureView, videoW, videoH)
+                }
+            }
+        },
+        update = { tv ->
+            textureView = tv
+            player.setVideoTextureView(tv)
+            if (videoW > 0 && videoH > 0) applyCenterCropMatrix(tv, videoW, videoH)
+        },
+    )
+}
+
+private fun applyCenterCropMatrix(tv: TextureView, videoW: Int, videoH: Int) {
+    val viewW = tv.width.toFloat()
+    val viewH = tv.height.toFloat()
+    if (viewW <= 0f || viewH <= 0f || videoW <= 0 || videoH <= 0) return
+    val viewAspect = viewW / viewH
+    val videoAspect = videoW.toFloat() / videoH.toFloat()
+    var sx = 1f
+    var sy = 1f
+    if (videoAspect > viewAspect) {
+        sx = videoAspect / viewAspect
+    } else {
+        sy = viewAspect / videoAspect
+    }
+    val m = Matrix()
+    m.setScale(sx, sy, viewW / 2f, viewH / 2f)
+    tv.setTransform(m)
+}
+
+@Composable
+private fun LivePhotoLibraryPickerOverlay(
+    items: List<MediaItem>,
+    onConfirm: (List<MediaItem>) -> Unit,
+    onPickDeviceFiles: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var filter by remember { mutableIntStateOf(0) } // 0=Live, 1=Video, 2=All
+    val selectedOrder = remember { mutableStateListOf<Long>() }
+
+    val filtered = remember(items, filter) {
+        when (filter) {
+            0 -> items.filter { it.isLive }
+            1 -> items.filter { it.type == MediaType.VIDEO }
+            else -> items.filterNot { it.mimeType.contains("dng", true) }
+        }
+    }
+
+    val estRawSec = selectedOrder.sumOf { id ->
+        val item = items.firstOrNull { it.id == id }
+        when {
+            item == null -> 0.0
+            item.type == MediaType.VIDEO && item.durationMs > 0L -> item.durationMs / 1000.0
+            else -> 3.0
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xEE08090D))
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        Column(Modifier.fillMaxSize().padding(12.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                GlassIconButton(Icons.Rounded.Close, "Close picker", onDismiss, overGpuGlass = false)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("Pick Live Photos & Videos", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (selectedOrder.isEmpty()) "Tap as many clips as you want"
+                        else String.format(Locale.US, "%d selected · ~%.0f s raw", selectedOrder.size, estRawSec),
+                        color = LumenColors.Gold,
+                        fontSize = 11.sp,
+                    )
+                }
+                GlassChip("Device files", false, onPickDeviceFiles, overGpuGlass = false)
+            }
+
+            Spacer(Modifier.height(10.dp))
+
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val liveCount = items.count { it.isLive }
+                val vidCount = items.count { it.type == MediaType.VIDEO }
+                GlassChip("Live Photos ($liveCount)", filter == 0, { filter = 0 }, overGpuGlass = false)
+                GlassChip("Videos ($vidCount)", filter == 1, { filter = 1 }, overGpuGlass = false)
+                GlassChip("All (${items.size})", filter == 2, { filter = 2 }, overGpuGlass = false)
+                if (filtered.isNotEmpty()) {
+                    GlassChip(
+                        text = if (selectedOrder.size == filtered.size) "Clear" else "Select all",
+                        selected = false,
+                        onClick = {
+                            if (selectedOrder.size == filtered.size) {
+                                selectedOrder.clear()
+                            } else {
+                                selectedOrder.clear()
+                                filtered.take(30).forEach { selectedOrder.add(it.id) }
+                            }
+                        },
+                        overGpuGlass = false,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            if (filtered.isEmpty()) {
+                Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            if (filter == 0) "No Live Photos in Lumen Cam album yet" else "No items in this filter",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 13.sp,
+                        )
+                        GlassChip("Pick from Device Files", true, onPickDeviceFiles, overGpuGlass = false)
+                    }
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(104.dp),
+                    contentPadding = PaddingValues(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) {
+                    items(filtered, key = { it.id }) { item ->
+                        val orderIdx = selectedOrder.indexOf(item.id)
+                        val isPicked = orderIdx >= 0
+                        Box(
+                            modifier = Modifier
+                                .aspectRatio(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .border(
+                                    width = if (isPicked) 2.5.dp else 0.dp,
+                                    color = if (isPicked) LumenColors.Gold else Color.Transparent,
+                                    shape = RoundedCornerShape(8.dp),
+                                )
+                                .clickable {
+                                    if (isPicked) selectedOrder.remove(item.id) else selectedOrder.add(item.id)
+                                },
+                        ) {
+                            AsyncImage(
+                                model = item.uri,
+                                contentDescription = item.displayName,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                            if (item.isLive) {
+                                Text(
+                                    "LIVE",
+                                    color = Color.Black,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(4.dp)
+                                        .background(LumenColors.Gold, RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                                )
+                            } else if (item.type == MediaType.VIDEO) {
+                                val sec = (item.durationMs / 1000L).coerceAtLeast(1L)
+                                Text(
+                                    "${sec}s",
+                                    color = Color.White,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(4.dp)
+                                        .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                                )
+                            }
+                            if (isPicked) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(5.dp)
+                                        .size(22.dp)
+                                        .background(LumenColors.Gold, CircleShape),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text("${orderIdx + 1}", color = Color.Black, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                Modifier.fillMaxWidth().padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                GlassChip(
+                    text = if (selectedOrder.isEmpty()) "Select clips above" else "Add ${selectedOrder.size} Clips to Timeline",
+                    selected = selectedOrder.isNotEmpty(),
+                    onClick = {
+                        val picked = selectedOrder.mapNotNull { id -> items.firstOrNull { it.id == id } }
+                        if (picked.isNotEmpty()) onConfirm(picked)
+                    },
+                    overGpuGlass = false,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun TimelineSegmentCard(
     seg: TimelineSegment,
     thumbnail: android.graphics.Bitmap?,
     selected: Boolean,
+    activePlayback: Boolean,
     onClick: () -> Unit,
 ) {
     val widthDp = (seg.outputDurationSec * 36.0).coerceIn(72.0, 220.0).dp
@@ -470,8 +836,12 @@ private fun TimelineSegmentCard(
             .clip(RoundedCornerShape(12.dp))
             .background(Color(0xFF1A1D24))
             .border(
-                width = if (selected) 2.dp else 1.dp,
-                color = if (selected) LumenColors.Gold else Color.White.copy(alpha = 0.22f),
+                width = if (selected || activePlayback) 2.dp else 1.dp,
+                color = when {
+                    selected -> LumenColors.Gold
+                    activePlayback -> Color.White
+                    else -> Color.White.copy(alpha = 0.22f)
+                },
                 shape = RoundedCornerShape(12.dp),
             )
             .clickable(onClick = onClick)
@@ -485,7 +855,6 @@ private fun TimelineSegmentCard(
                 modifier = Modifier.fillMaxSize().alpha(0.85f),
             )
         }
-        // Clip number + duration badge
         Text(
             text = String.format(Locale.US, "#%d · %.1fs", seg.index + 1, seg.outputDurationSec),
             color = Color.White,
@@ -497,7 +866,6 @@ private fun TimelineSegmentCard(
                 .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(6.dp))
                 .padding(horizontal = 5.dp, vertical = 1.dp),
         )
-        // Per-segment timing label ("1.0x", "0.5x slow", "hold 0.8 s", "loop", "trimmed")
         Text(
             text = seg.label,
             color = LumenColors.Gold,

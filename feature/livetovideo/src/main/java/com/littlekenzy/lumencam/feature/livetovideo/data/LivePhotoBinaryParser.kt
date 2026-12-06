@@ -125,6 +125,18 @@ object LivePhotoBinaryParser {
             )
         }
 
+        // 2c. Generic post-JPEG-EOI embedded MP4 fallback (handles Motion Photos whose XMP
+        // was modified/stripped by OEM galleries or photo pickers)
+        val postEoiMp4 = findSecondaryMp4Offset(file, total)
+        if (postEoiMp4 != null && total - postEoiMp4 >= 64) {
+            return DetectedContainer(
+                format = LivePhotoFormat.ANDROID_MOTION_PHOTO,
+                mp4OffsetBytes = postEoiMp4,
+                mp4LengthBytes = total - postEoiMp4,
+                keyFrameTimestampUs = parsePresentationTsUs(xmp.orEmpty()),
+            )
+        }
+
         return null
     }
 
@@ -290,10 +302,10 @@ object LivePhotoBinaryParser {
     }
 
     private fun findSecondaryMp4Offset(file: File, total: Long): Long? {
-        if (total < 64) return null
+        if (total < 32) return null
         val chunkSize = 64 * 1024
         val buf = ByteArray(chunkSize + 16)
-        var filePos = 32L // skip primary ftyp at byte 4
+        var filePos = 16L // skip primary ftyp at byte 4..11 while catching any post-JPEG-EOI MP4
         RandomAccessFile(file, "r").use { raf ->
             while (filePos < total - 12) {
                 raf.seek(filePos)

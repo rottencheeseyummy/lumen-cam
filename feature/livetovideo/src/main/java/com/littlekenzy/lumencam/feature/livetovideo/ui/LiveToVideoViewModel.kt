@@ -8,8 +8,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.littlekenzy.lumencam.domain.model.DeviceTier
 import com.littlekenzy.lumencam.domain.model.FilterPreset
+import com.littlekenzy.lumencam.domain.model.MediaItem
 import com.littlekenzy.lumencam.domain.model.ToneCurve
 import com.littlekenzy.lumencam.domain.repository.DeviceProfileRepository
+import com.littlekenzy.lumencam.domain.repository.MediaRepository
 import com.littlekenzy.lumencam.domain.repository.SettingsRepository
 import com.littlekenzy.lumencam.feature.livetovideo.data.ClipAnalyzer
 import com.littlekenzy.lumencam.feature.livetovideo.data.ExportJobRepository
@@ -109,6 +111,8 @@ data class LiveToVideoUiState(
     val exportState: ExportJobState = ExportJobState(),
     val presets: List<SavedPreset> = emptyList(),
     val savedProjects: List<SavedProject> = emptyList(),
+    val galleryItems: List<MediaItem> = emptyList(),
+    val showLibraryPicker: Boolean = false,
     val recapBusy: Boolean = false,
 )
 
@@ -130,6 +134,7 @@ class LiveToVideoViewModel @Inject constructor(
     private val workScheduler: LiveToVideoWorkScheduler,
     private val clipAnalyzer: ClipAnalyzer,
     private val deviceProfileRepo: DeviceProfileRepository,
+    private val mediaRepo: MediaRepository,
     private val settingsRepo: SettingsRepository,
 ) : ViewModel() {
 
@@ -146,6 +151,9 @@ class LiveToVideoViewModel @Inject constructor(
         }
         viewModelScope.launch {
             projectRepo.projects.collect { list -> _state.update { it.copy(savedProjects = list) } }
+        }
+        viewModelScope.launch {
+            mediaRepo.observeMedia().collect { list -> _state.update { it.copy(galleryItems = list) } }
         }
         viewModelScope.launch {
             jobRepo.jobs.collect { map ->
@@ -210,7 +218,7 @@ class LiveToVideoViewModel @Inject constructor(
                 startExport(inBackground = false)
             }
         } else {
-            _state.update { it.copy(loading = false) }
+            _state.update { it.copy(loading = false, showLibraryPicker = true) }
         }
     }
 
@@ -246,6 +254,23 @@ class LiveToVideoViewModel @Inject constructor(
             saveProjectWithExport = app.ltvSaveProject,
             includeLocationMetadata = app.geotag,
         )
+    }
+
+    fun openLibraryPicker() = _state.update { it.copy(showLibraryPicker = true) }
+    fun closeLibraryPicker() = _state.update { it.copy(showLibraryPicker = false) }
+
+    fun addGalleryMediaItems(items: List<MediaItem>) {
+        if (items.isEmpty()) return
+        _state.update { it.copy(showLibraryPicker = false) }
+        val companions = items.mapNotNull { i -> i.liveVideoUri?.let { i.uri to it } }.toMap()
+        viewModelScope.launch {
+            addUrisInternal(
+                uris = items.map { it.uri },
+                companionMap = companions,
+                restoredOverrides = emptyMap(),
+                allowStill = true,
+            )
+        }
     }
 
     fun addUris(uris: List<String>, allowStillFallback: Boolean = false) {
@@ -314,6 +339,10 @@ class LiveToVideoViewModel @Inject constructor(
             )
         }
         replanAndRefreshPreview()
+        // Auto-start smooth moving video preview as soon as clips are loaded!
+        if (combined.isNotEmpty() && !_state.value.playing) {
+            startPreviewPlayback()
+        }
 
         // Load thumbnails lazily in background
         for (src in newSources) {
@@ -564,23 +593,55 @@ class LiveToVideoViewModel @Inject constructor(
         _state.update { it.copy(playing = true) }
         playbackJob = viewModelScope.launch {
             var lastWallMs = System.currentTimeMillis()
+            var lastSegIndex = -1
             while (isActive && _state.value.playing) {
                 val now = System.currentTimeMillis()
-                val dtUs = ((now - lastWallMs).coerceIn(16L, 120L)) * 1000L
+                val dtUs = ((now - lastWallMs).coerceIn(16L, 100L)) * 1000L
                 lastWallMs = now
-                val curPlan = _state.value.plan ?: break
-                var nextUs = _state.value.playheadUs + dtUs
+                val st = _state.value
+                val curPlan = st.plan ?: break
+                var nextUs = st.playheadUs + dtUs
                 if (nextUs >= curPlan.actualDurationUs) {
-                    if (_state.value.loopPreview) {
+                    if (st.loopPreview) {
                         nextUs = 0L
                     } else {
                         _state.update { it.copy(playing = false, playheadUs = curPlan.actualDurationUs) }
                         break
                     }
                 }
-                _state.update { it.copy(playheadUs = nextUs) }
-                renderPreviewFrameNow(nextUs)
-                delay(33L) // >= 30 fps steady realtime preview
+                val sample = previewUseCase.sampleAt(curPlan, st.settings, nextUs)
+                if (sample != null) {
+                    val seg = sample.segmentA
+                    val videoPath = seg.source.videoFilePath.takeIf { !seg.source.stillOnlyFallback }
+                    val prev = st.previewFrame
+                    if (videoPath != null && prev != null && lastSegIndex == seg.index) {
+                        // Hardware ExoPlayer TextureView renders the live video smoothly at 30/60 fps;
+                        // only update playhead & transition/zoom state without blocking on bitmap seeks!
+                        _state.update {
+                            it.copy(
+                                playheadUs = nextUs,
+                                previewFrame = prev.copy(
+                                    transition = sample.transition,
+                                    transitionT = sample.transitionT,
+                                    kenBurnsZoom = sample.kenBurnsZoomA,
+                                    activeSegmentIndex = seg.index,
+                                    activeVideoPath = videoPath,
+                                    activeSourceTimeMs = sample.sourceTimeAUs / 1000L,
+                                    activeSpeed = seg.speed,
+                                    activeMuted = seg.overrides.muted,
+                                    activeRotationDeg = seg.source.rotationDegrees,
+                                ),
+                            )
+                        }
+                    } else {
+                        lastSegIndex = seg.index
+                        _state.update { it.copy(playheadUs = nextUs) }
+                        renderPreviewFrameNow(nextUs)
+                    }
+                } else {
+                    _state.update { it.copy(playheadUs = nextUs) }
+                }
+                delay(33L)
             }
         }
     }

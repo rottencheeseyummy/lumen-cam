@@ -98,4 +98,28 @@ class LivePhotoParserTest {
         val detected = LivePhotoBinaryParser.inspectFile(file, file.name)
         assertNull("Standalone HEIC without companion or embedded MP4 must trigger still fallback prompt", detected)
     }
+
+    @Test
+    fun jpegWithStrippedXmpAndAppendedMp4StillDetectsMotionVideo() {
+        // Simulates a Motion Photo whose XMP header was stripped by a third-party picker/gallery
+        val jpeg = byteArrayOf(
+            0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10,
+            'J'.code.toByte(), 'F'.code.toByte(), 'I'.code.toByte(), 'F'.code.toByte(),
+            0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xFF.toByte(), 0xD9.toByte(),
+        )
+        val mp4 = ByteArray(80)
+        // ISO BMFF ftyp isom box at offset 0 of mp4
+        mp4[3] = 20
+        mp4[4] = 'f'.code.toByte(); mp4[5] = 't'.code.toByte(); mp4[6] = 'y'.code.toByte(); mp4[7] = 'p'.code.toByte()
+        mp4[8] = 'i'.code.toByte(); mp4[9] = 's'.code.toByte(); mp4[10] = 'o'.code.toByte(); mp4[11] = 'm'.code.toByte()
+        mp4[23] = 60
+        mp4[24] = 'm'.code.toByte(); mp4[25] = 'd'.code.toByte(); mp4[26] = 'a'.code.toByte(); mp4[27] = 't'.code.toByte()
+
+        val f = tmp.newFile("stripped_xmp_motion.jpg")
+        f.writeBytes(jpeg + mp4)
+        val detected = LivePhotoBinaryParser.inspectFile(f, f.name)
+        assertNotNull("Appended MP4 after JPEG EOI must still be detected even if XMP is missing", detected)
+        assertEquals(LivePhotoFormat.ANDROID_MOTION_PHOTO, detected!!.format)
+        assertEquals(80L, detected.mp4LengthBytes)
+    }
 }

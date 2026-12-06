@@ -266,7 +266,7 @@ class TimelinePlannerTest {
     }
 
     @Test
-    fun defaultLivePhotoPausesOnShutterPhotoWithZeroBoomerang() {
+    fun defaultLivePhotoPausesBrieflyOnShutterPhotoWithZeroBoomerang() {
         val defaultSettings = ExportSettings(targetDurationSec = 15.0, fps = 30)
         assertTrue("Bounce (IG Boomerang) must be OFF by default", FillMethod.BOUNCE !in defaultSettings.allowedFillMethods)
 
@@ -275,8 +275,23 @@ class TimelinePlannerTest {
         assertExactWithinOneFrame(15.0, plan.actualDurationUs, 30)
         assertTrue("No segment should bounce like an IG Boomerang by default", plan.segments.none { it.bounce })
         assertTrue(
-            "Every Live Photo should pause cleanly on its shutter photo (got ${plan.segments.map { it.holdDurationUs }})",
-            plan.segments.all { it.holdDurationUs >= 800_000L && it.speed == 1f },
+            "Shutter photo pause must stay snappy (<= 0.55 s per cycle, got ${plan.segments.map { it.holdDurationUs }})",
+            plan.segments.all { it.holdDurationUs in 350_000L..550_000L && it.speed >= 0.78f },
         )
+    }
+
+    @Test
+    fun singleLivePhotoTo12Seconds_repeatsFourTimesLiveWithSnappyPhotoPause() {
+        val clip = listOf(fakeClip(1, durationSec = 3.0))
+        val plan = TimelinePlanner.plan(
+            clip,
+            ExportSettings(targetDurationSec = 12.0, fps = 30, transition = TransitionKind.NONE),
+        )
+        assertExactWithinOneFrame(12.0, plan.actualDurationUs, 30)
+        val seg = plan.segments.first()
+        assertEquals(4, seg.loopCount)
+        assertEquals("4× live", seg.label)
+        assertTrue("Per-cycle photo pause must be short (~0.5 s), got ${seg.holdDurationUs}", seg.holdDurationUs in 350_000L..550_000L)
+        assertTrue("Must play forward (no boomerang)", !seg.bounce)
     }
 }

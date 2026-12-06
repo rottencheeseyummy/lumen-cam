@@ -40,6 +40,7 @@ class RenderPreviewUseCase @Inject constructor(
         val kenBurnsZoomA: Float,
         val stabA: ClipStabilizer.FrameTransform,
         val inStillHoldA: Boolean = false,
+        val cycleIndexA: Int = 0,
         val segmentB: TimelineSegment? = null,
         val sourceTimeBUs: Long = 0L,
         val kenBurnsZoomB: Float = 1f,
@@ -160,6 +161,7 @@ class RenderPreviewUseCase @Inject constructor(
                 kenBurnsZoomA = mappedA.kenBurnsZoom,
                 stabA = stabA,
                 inStillHoldA = mappedA.inStillHold,
+                cycleIndexA = mappedA.cycleIndex,
                 segmentB = nextSeg,
                 sourceTimeBUs = mappedB.sourceUs,
                 kenBurnsZoomB = mappedB.kenBurnsZoom,
@@ -177,6 +179,7 @@ class RenderPreviewUseCase @Inject constructor(
             kenBurnsZoomA = mappedA.kenBurnsZoom,
             stabA = stabA,
             inStillHoldA = mappedA.inStillHold,
+            cycleIndexA = mappedA.cycleIndex,
         )
     }
 
@@ -186,6 +189,7 @@ class RenderPreviewUseCase @Inject constructor(
         val interpAlpha: Float,
         val kenBurnsZoom: Float,
         val inStillHold: Boolean = false,
+        val cycleIndex: Int = 0,
     )
 
     private fun mapSegmentTime(
@@ -201,37 +205,45 @@ class RenderPreviewUseCase @Inject constructor(
         if (seg.source.stillOnlyFallback) {
             val p = (clampedLocal.toFloat() / seg.outputDurationUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
             val kb = if (settings.kenBurnsOnHold) 1f + settings.kenBurnsStrength * p else 1f
-            return MappedTime(0L, null, 0f, kb, inStillHold = true)
+            return MappedTime(0L, null, 0f, kb, inStillHold = true, cycleIndex = 0)
         }
 
-        // Shutter photo freeze ("cekrek -> diem dulu"): pause completely still on the crisp shutter photo!
+        // Support N repeated full Live Photo cycles ("2x live", "4x live", "5x live"...):
+        // Each cycle plays pre-roll -> brief ~0.5 s shutter photo freeze -> post-roll!
+        val cycles = seg.loopCount.coerceAtLeast(1)
+        val cycleDurUs = (seg.outputDurationUs / cycles).coerceAtLeast(1L)
+        val cycleIdx = (clampedLocal / cycleDurUs).toInt().coerceIn(0, cycles - 1)
+        val localInCycleUs = (clampedLocal - cycleIdx * cycleDurUs).coerceIn(0L, cycleDurUs)
+
+        // Per-cycle shutter photo freeze ("cekrek -> diem sebentar ~0.5s"):
         if (seg.holdDurationUs > 0L) {
-            val motionDurUs = (seg.outputDurationUs - seg.holdDurationUs).coerceAtLeast(1L)
+            val perCycleHoldUs = seg.holdDurationUs.coerceAtMost((cycleDurUs * 0.45).toLong())
+            val motionDurUs = (cycleDurUs - perCycleHoldUs).coerceAtLeast(1L)
             val keyFraction = ((keyUs - seg.inPointUs).toDouble() / spanUs.toDouble()).coerceIn(0.15, 0.85)
             val holdStartLocal = (motionDurUs * keyFraction).toLong()
-            val holdEndLocal = holdStartLocal + seg.holdDurationUs
-            if (clampedLocal in holdStartLocal..holdEndLocal) {
-                return MappedTime(keyUs, null, 0f, 1.0f, inStillHold = true)
+            val holdEndLocal = holdStartLocal + perCycleHoldUs
+            if (localInCycleUs in holdStartLocal..holdEndLocal) {
+                return MappedTime(keyUs, null, 0f, 1.0f, inStillHold = true, cycleIndex = cycleIdx)
             }
-            val effectiveLocal = if (clampedLocal > holdEndLocal) clampedLocal - seg.holdDurationUs else clampedLocal
-            return computePlayhead(seg, effectiveLocal, spanUs, keyUs)
+            val effectiveLocal = if (localInCycleUs > holdEndLocal) localInCycleUs - perCycleHoldUs else localInCycleUs
+            return computePlayhead(seg, effectiveLocal, motionDurUs, spanUs, cycleIdx)
         }
 
-        return computePlayhead(seg, clampedLocal, spanUs, keyUs)
+        return computePlayhead(seg, localInCycleUs, cycleDurUs, spanUs, cycleIdx)
     }
 
     private fun computePlayhead(
         seg: TimelineSegment,
         effectiveLocalUs: Long,
+        cycleMotionDurUs: Long,
         spanUs: Long,
-        keyUs: Long,
+        cycleIdx: Int,
     ): MappedTime {
         // Optional smooth speed ramp near the key frame (slow in -> slow out)
-        val rawAdvanceUs = if (seg.speedRamp && seg.outputDurationUs > 0L) {
-            val u = (effectiveLocalUs.toDouble() / seg.outputDurationUs.toDouble()).coerceIn(0.0, 1.0)
-            // Ease curve slows down smoothly around u = 0.5
+        val rawAdvanceUs = if (seg.speedRamp && cycleMotionDurUs > 0L) {
+            val u = (effectiveLocalUs.toDouble() / cycleMotionDurUs.toDouble()).coerceIn(0.0, 1.0)
             val eased = u - 0.12 * kotlin.math.sin(u * 2.0 * Math.PI) / (2.0 * Math.PI)
-            (eased * seg.outputDurationUs * seg.speed.toDouble()).toLong()
+            (eased * cycleMotionDurUs * seg.speed.toDouble()).toLong()
         } else {
             (effectiveLocalUs * seg.speed.toDouble()).toLong()
         }
@@ -242,7 +254,6 @@ class RenderPreviewUseCase @Inject constructor(
                 val m = rawAdvanceUs % cycle
                 if (m <= spanUs) m else cycle - m
             }
-            seg.loopCount > 1 -> rawAdvanceUs % spanUs
             else -> rawAdvanceUs.coerceIn(0L, spanUs)
         }
         if (seg.reversed) posInSpan = (spanUs - posInSpan).coerceIn(0L, spanUs)
@@ -258,6 +269,8 @@ class RenderPreviewUseCase @Inject constructor(
             nextFrameUs = if (needNext) nextFrameUs else null,
             interpAlpha = if (needNext) alpha else 0f,
             kenBurnsZoom = 1f,
+            inStillHold = false,
+            cycleIndex = cycleIdx,
         )
     }
 

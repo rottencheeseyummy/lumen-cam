@@ -27,6 +27,7 @@ import kotlin.math.roundToLong
 object TimelinePlanner {
 
     const val MIN_SEGMENT_US: Long = 500_000L // 0.5 s
+    const val SHUTTER_PHOTO_PAUSE_US: Long = 500_000L // 0.5 s snappy shutter-photo beat per cycle
     const val MAX_SPEED_UP: Float = 2.0f
     const val MAX_SLOW_WITH_INTERP: Float = 4.0f
     const val MAX_SLOW_NO_INTERP: Float = 2.0f
@@ -493,7 +494,7 @@ object TimelinePlanner {
             )
         }
 
-        // Case A: Raw clip matches target segment closely (within 6%)
+        // Case A: Raw clip matches target segment closely (within ~18%) -> 1x complete Live Photo cycle
         val ratio = outDurUs.toDouble() / rawDurUs.toDouble()
         val hasShutterPhoto = source.stillUri != null && source.keyFrameTimestampUs >= 0L
         val allowed = settings.allowedFillMethods
@@ -502,24 +503,22 @@ object TimelinePlanner {
         val allowBounce = FillMethod.BOUNCE in allowed
         val allowLoop = FillMethod.LOOP in allowed
 
-        if (ratio in 0.94..1.06) {
-            // For Live Photos with a shutter still (Smart/Equal/Natural with STILL_HOLD enabled),
-            // pause briefly (~0.9 s) right on the crisp shutter photo ("cekrek -> diem dulu")
-            // while keeping motion smooth at 1.0x!
-            if (hasShutterPhoto && allowHold && outDurUs >= 1_800_000L && settings.strategy != TimelineStrategy.NATURAL) {
-                val holdUs = min(900_000L, (outDurUs * 0.32).roundToLong())
+        if (ratio in 0.94..1.20) {
+            if (hasShutterPhoto && allowHold && outDurUs >= 1_500_000L && settings.strategy != TimelineStrategy.NATURAL) {
+                val holdUs = min(SHUTTER_PHOTO_PAUSE_US, (outDurUs * 0.22).roundToLong())
                 val motionUs = (outDurUs - holdUs).coerceAtLeast(600_000L)
                 val (inUs, outUs) = centeredWindow(rawDurUs, keyUs, min(rawDurUs, motionUs))
+                val spd = ((outUs - inUs).toDouble() / motionUs.toDouble()).toFloat().coerceIn(0.82f, 1.0f)
                 val holdFrames = ((holdUs.toDouble() * fps) / 1_000_000.0).roundToInt()
                 return TimelineSegment(
                     index = index, source = source, inPointUs = inUs, outPointUs = outUs,
-                    outputDurationUs = outDurUs, speed = 1f, holdFrames = holdFrames,
+                    outputDurationUs = outDurUs, speed = spd, holdFrames = holdFrames,
                     holdDurationUs = holdUs, bounce = false, loopCount = 1,
                     reversed = overrides.reversed, speedRamp = overrides.speedRampAtKeyFrame,
                     transitionIn = transIn, transitionInUs = transInUs,
                     transitionOut = transOut, transitionOutUs = transOutUs,
-                    playbackMode = SegmentPlaybackMode.STILL_HOLD,
-                    label = String.format(Locale.US, "photo %.1fs", holdUs / 1_000_000.0),
+                    playbackMode = SegmentPlaybackMode.NORMAL,
+                    label = "1× live",
                     overrides = overrides,
                     timelineStartUs = timelineStartUs, timelineEndUs = timelineEndUs,
                 )
@@ -571,52 +570,65 @@ object TimelinePlanner {
         }
 
         // Case C: Raw clip SHORTER than allotted segment ->
-        //   1. Smooth 1.0x Live Photo motion + crisp STILL PHOTO FREEZE right at the shutter moment
-        //      ("cekrek -> diem dulu", NEVER an IG boomerang unless user explicitly turns Bounce on!)
-        //   2. Optional gentle slow-mo (or deep slow-mo if user disabled Hold/Loop/Bounce)
-        //   3. Opt-in Bounce (off by default)
-        //   4. Smooth 1.0x Loop for very long targets (> 3.5x clip length, e.g. 1 clip -> 18 s or 2 -> 30 s)
+        //   Core Live-to-Video concept: repeat the complete Live Photo K times (2x, 3x, 4x, 5x...)
+        //   determined by the user's chosen duration T! Each cycle plays smooth ~1.0x Live motion
+        //   with a snappy 0.5 s shutter-photo freeze (NEVER a 5–12 s frozen photo, NEVER boomerang!).
         val slowOnlyMode = allowSlow && !allowHold && !allowBounce && !allowLoop
 
-        // 1. Primary default for Live Photos: play smooth 1.0x video + pause crisp on the shutter photo!
-        if (allowHold && ratio <= 3.5) {
-            val motionDurUs = min(outDurUs, rawDurUs)
-            val holdUs = (outDurUs - motionDurUs).coerceAtLeast(min(900_000L, outDurUs / 3L))
-            val effectiveMotionUs = (outDurUs - holdUs).coerceAtLeast(400_000L)
-            val (inUs, outUs) = centeredWindow(rawDurUs, keyUs, min(rawDurUs, effectiveMotionUs))
-            val holdFrames = ((holdUs.toDouble() * fps) / 1_000_000.0).roundToInt()
+        // 1. Default multi-cycle Live Photo repeat ("2x live", "4x live", "5x live"...)
+        if (allowLoop && ratio >= 1.45) {
+            val nominalCycleUs = rawDurUs.toDouble()
+            val loops = (outDurUs.toDouble() / nominalCycleUs).roundToInt().coerceAtLeast(2)
+            val cycleDurUs = (outDurUs / loops).coerceAtLeast(500_000L)
+            val perCycleHoldUs = if (hasShutterPhoto && allowHold && cycleDurUs >= 1_200_000L) {
+                min(SHUTTER_PHOTO_PAUSE_US, (cycleDurUs * 0.20).roundToLong())
+            } else 0L
+            val motionPerCycleUs = (cycleDurUs - perCycleHoldUs).coerceAtLeast(400_000L)
+            // Keep smooth ~1.0x speed inside each cycle (trim slightly if cycle < raw, or gentle 0.80..1.0x if slightly > raw)
+            val (inUs, outUs) = if (rawDurUs > motionPerCycleUs) {
+                centeredWindow(rawDurUs, keyUs, motionPerCycleUs)
+            } else {
+                0L to rawDurUs
+            }
+            val spd = ((outUs - inUs).toDouble() / motionPerCycleUs.toDouble()).toFloat()
+                .coerceIn(0.78f, 1.05f)
+            val holdFramesPerCycle = ((perCycleHoldUs.toDouble() * fps) / 1_000_000.0).roundToInt()
             return TimelineSegment(
                 index = index, source = source, inPointUs = inUs, outPointUs = outUs,
-                outputDurationUs = outDurUs, speed = 1f, holdFrames = holdFrames,
-                holdDurationUs = holdUs, bounce = false, loopCount = 1,
+                outputDurationUs = outDurUs, speed = spd, holdFrames = holdFramesPerCycle * loops,
+                holdDurationUs = perCycleHoldUs, bounce = false, loopCount = loops,
                 reversed = overrides.reversed, speedRamp = overrides.speedRampAtKeyFrame,
                 transitionIn = transIn, transitionInUs = transInUs,
                 transitionOut = transOut, transitionOutUs = transOutUs,
-                playbackMode = SegmentPlaybackMode.STILL_HOLD,
-                label = String.format(Locale.US, "photo %.1fs", holdUs / 1_000_000.0),
+                playbackMode = SegmentPlaybackMode.LOOP,
+                label = "${loops}× live",
                 overrides = overrides,
                 timelineStartUs = timelineStartUs, timelineEndUs = timelineEndUs,
             )
         }
 
-        // 2. Slow-motion when user disabled photo hold or selected slow-only mode
-        val effectiveAutoSlowCap = if (slowOnlyMode) maxSlowRatio.toDouble() else min(maxSlowRatio.toDouble(), 1.35)
-        if (allowSlow && ratio <= effectiveAutoSlowCap) {
-            val spd = (rawDurUs.toDouble() / outDurUs.toDouble()).toFloat().coerceIn(1f / maxSlowRatio, 0.99f)
+        // 2. Mild stretch (1.20x..1.45x): 1x Live Photo with snappy 0.5 s shutter photo pause + gentle speed fit
+        if (allowHold && ratio < 1.45) {
+            val holdUs = min(SHUTTER_PHOTO_PAUSE_US, (outDurUs - rawDurUs).coerceAtLeast(350_000L))
+            val motionUs = (outDurUs - holdUs).coerceAtLeast(500_000L)
+            val (inUs, outUs) = if (rawDurUs > motionUs) centeredWindow(rawDurUs, keyUs, motionUs) else (0L to rawDurUs)
+            val spd = ((outUs - inUs).toDouble() / motionUs.toDouble()).toFloat().coerceIn(0.80f, 1.0f)
+            val holdFrames = ((holdUs.toDouble() * fps) / 1_000_000.0).roundToInt()
             return TimelineSegment(
-                index = index, source = source, inPointUs = 0L, outPointUs = rawDurUs,
-                outputDurationUs = outDurUs, speed = spd, holdFrames = 0, holdDurationUs = 0L,
-                bounce = false, loopCount = 1, reversed = overrides.reversed,
-                speedRamp = overrides.speedRampAtKeyFrame,
+                index = index, source = source, inPointUs = inUs, outPointUs = outUs,
+                outputDurationUs = outDurUs, speed = spd, holdFrames = holdFrames,
+                holdDurationUs = holdUs, bounce = false, loopCount = 1,
+                reversed = overrides.reversed, speedRamp = overrides.speedRampAtKeyFrame,
                 transitionIn = transIn, transitionInUs = transInUs,
                 transitionOut = transOut, transitionOutUs = transOutUs,
-                playbackMode = SegmentPlaybackMode.SLOW_MOTION,
-                label = String.format(Locale.US, "%.2g× slow", spd), overrides = overrides,
+                playbackMode = SegmentPlaybackMode.STILL_HOLD,
+                label = "1× live",
+                overrides = overrides,
                 timelineStartUs = timelineStartUs, timelineEndUs = timelineEndUs,
             )
         }
 
-        // 3. Opt-in Bounce (ONLY when explicitly enabled by user)
+        // 3. Opt-in Bounce (ONLY when explicitly enabled by user and Loop disabled)
         if (allowBounce && ratio <= 3.0) {
             val bounceRawUs = rawDurUs * 2L
             val holdUs = (outDurUs - bounceRawUs).coerceAtLeast(0L)
@@ -634,18 +646,37 @@ object TimelinePlanner {
             )
         }
 
-        // 4. Smooth 1.0x loop for very long target durations (e.g. 1 clip -> 18 s or 2 clips -> 30 s)
-        if (allowLoop) {
-            val loops = ceil(outDurUs.toDouble() / rawDurUs.toDouble()).toInt().coerceAtLeast(2)
+        // 4. Slow-motion when user disabled Loop & Hold (or slow-only mode)
+        val effectiveAutoSlowCap = if (slowOnlyMode) maxSlowRatio.toDouble() else min(maxSlowRatio.toDouble(), 1.5)
+        if (allowSlow && ratio <= effectiveAutoSlowCap) {
+            val spd = (rawDurUs.toDouble() / outDurUs.toDouble()).toFloat().coerceIn(1f / maxSlowRatio, 0.99f)
             return TimelineSegment(
                 index = index, source = source, inPointUs = 0L, outPointUs = rawDurUs,
-                outputDurationUs = outDurUs, speed = 1f, holdFrames = 0, holdDurationUs = 0L,
-                bounce = false, loopCount = loops, reversed = overrides.reversed,
+                outputDurationUs = outDurUs, speed = spd, holdFrames = 0, holdDurationUs = 0L,
+                bounce = false, loopCount = 1, reversed = overrides.reversed,
                 speedRamp = overrides.speedRampAtKeyFrame,
                 transitionIn = transIn, transitionInUs = transInUs,
                 transitionOut = transOut, transitionOutUs = transOutUs,
-                playbackMode = SegmentPlaybackMode.LOOP,
-                label = "1.0× loop", overrides = overrides,
+                playbackMode = SegmentPlaybackMode.SLOW_MOTION,
+                label = String.format(Locale.US, "%.2g× slow", spd), overrides = overrides,
+                timelineStartUs = timelineStartUs, timelineEndUs = timelineEndUs,
+            )
+        }
+
+        // 5. Explicit Still-Hold only mode (when Loop was disabled by user)
+        if (allowHold) {
+            val holdUs = (outDurUs - rawDurUs).coerceAtLeast(0L)
+            val holdFrames = ((holdUs.toDouble() * fps) / 1_000_000.0).roundToInt()
+            return TimelineSegment(
+                index = index, source = source, inPointUs = 0L, outPointUs = rawDurUs,
+                outputDurationUs = outDurUs, speed = 1f, holdFrames = holdFrames,
+                holdDurationUs = holdUs, bounce = false, loopCount = 1,
+                reversed = overrides.reversed, speedRamp = overrides.speedRampAtKeyFrame,
+                transitionIn = transIn, transitionInUs = transInUs,
+                transitionOut = transOut, transitionOutUs = transOutUs,
+                playbackMode = SegmentPlaybackMode.STILL_HOLD,
+                label = String.format(Locale.US, "hold %.1f s", holdUs / 1_000_000.0),
+                overrides = overrides,
                 timelineStartUs = timelineStartUs, timelineEndUs = timelineEndUs,
             )
         }

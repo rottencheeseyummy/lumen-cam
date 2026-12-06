@@ -102,6 +102,7 @@ data class LiveToVideoUiState(
     val playing: Boolean = false,
     val loopPreview: Boolean = true,
     val playheadUs: Long = 0L,
+    val scrubToken: Int = 0,
     val previewFrame: RenderPreviewUseCase.PreviewFrame? = null,
     val holdToCompare: Boolean = false,
     val thermalWarning: String? = null,
@@ -582,7 +583,7 @@ class LiveToVideoViewModel @Inject constructor(
     fun scrubTo(fraction: Float) {
         val plan = _state.value.plan ?: return
         val targetUs = (plan.actualDurationUs * fraction.coerceIn(0f, 1f)).toLong()
-        _state.update { it.copy(playheadUs = targetUs) }
+        _state.update { it.copy(playheadUs = targetUs, scrubToken = it.scrubToken + 1) }
         refreshPreviewFrame(targetUs)
     }
 
@@ -601,9 +602,11 @@ class LiveToVideoViewModel @Inject constructor(
                 val st = _state.value
                 val curPlan = st.plan ?: break
                 var nextUs = st.playheadUs + dtUs
+                var wrapped = false
                 if (nextUs >= curPlan.actualDurationUs) {
                     if (st.loopPreview) {
                         nextUs = 0L
+                        wrapped = true
                     } else {
                         _state.update { it.copy(playing = false, playheadUs = curPlan.actualDurationUs) }
                         break
@@ -613,10 +616,13 @@ class LiveToVideoViewModel @Inject constructor(
                 if (sample != null) {
                     val seg = sample.segmentA
                     val videoPath = seg.source.videoFilePath.takeIf { !seg.source.stillOnlyFallback }
+                    val stillUri = seg.source.stillUri ?: seg.source.sourceUri.takeIf { seg.source.stillOnlyFallback }
+                    val inHold = sample.inStillHoldA || seg.source.stillOnlyFallback
                     val prev = st.previewFrame
-                    if (videoPath != null && prev != null && lastSegIndex == seg.index) {
-                        // Hardware ExoPlayer TextureView renders the live video smoothly at 30/60 fps;
-                        // only update playhead & transition/zoom state without blocking on bitmap seeks!
+                    if (prev != null && lastSegIndex == seg.index && !wrapped) {
+                        // Never block the 33ms play loop on MediaMetadataRetriever bitmap decodes!
+                        // Hardware ExoPlayer renders live video at full native 30/60 fps; still holds
+                        // & Photos render via Coil with smooth Ken Burns zoom.
                         _state.update {
                             it.copy(
                                 playheadUs = nextUs,
@@ -626,6 +632,8 @@ class LiveToVideoViewModel @Inject constructor(
                                     kenBurnsZoom = sample.kenBurnsZoomA,
                                     activeSegmentIndex = seg.index,
                                     activeVideoPath = videoPath,
+                                    activeStillUri = stillUri,
+                                    inStillHold = inHold,
                                     activeSourceTimeMs = sample.sourceTimeAUs / 1000L,
                                     activeSpeed = seg.speed,
                                     activeMuted = seg.overrides.muted,
@@ -635,7 +643,12 @@ class LiveToVideoViewModel @Inject constructor(
                         }
                     } else {
                         lastSegIndex = seg.index
-                        _state.update { it.copy(playheadUs = nextUs) }
+                        _state.update {
+                            it.copy(
+                                playheadUs = nextUs,
+                                scrubToken = if (wrapped) it.scrubToken + 1 else it.scrubToken,
+                            )
+                        }
                         renderPreviewFrameNow(nextUs)
                     }
                 } else {

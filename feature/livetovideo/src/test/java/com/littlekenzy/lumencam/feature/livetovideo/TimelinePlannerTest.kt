@@ -244,4 +244,24 @@ class TimelinePlannerTest {
         assertEquals(SegmentPlaybackMode.STILL_HOLD, plan.segments.first().playbackMode)
         assertEquals(1f, plan.segments.first().speed, 0.01f)
     }
+
+    @Test
+    fun smartDefaultAvoidsChoppyDeepSlowMoAndKeepsSmoothNaturalSpeed() {
+        // 3 Live Photos (3 s each = 9 s raw) stretched to 15 s -> must stay smooth (~1.0x + photo hold)
+        // instead of dropping to choppy 0.5x/0.25x slow-mo!
+        val clips = (1..3).map { fakeClip(it, durationSec = 3.0) }
+        val plan = TimelinePlanner.plan(
+            clips,
+            ExportSettings(
+                targetDurationSec = 15.0,
+                strategy = TimelineStrategy.SMART,
+                fps = 30,
+                transition = TransitionKind.CROSSFADE,
+                transitionDurationSec = 0.4,
+            ),
+        )
+        assertExactWithinOneFrame(15.0, plan.actualDurationUs, 30)
+        assertTrue("Smart default must stay >= 0.75x smooth speed (got ${plan.segments.map { it.speed }})",
+            plan.segments.all { it.speed >= 0.74f })
+    }
 }

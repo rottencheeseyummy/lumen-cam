@@ -133,7 +133,7 @@ fun LiveToVideoScreen(
     }
 
     val deviceFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
-        if (uris.isNotEmpty()) vm.addUris(uris.map { it.toString() })
+        if (uris.isNotEmpty()) vm.addUris(uris.map { it.toString() }, allowStillFallback = true)
     }
     val musicPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         uri?.let { vm.selectMusicTrack(it.toString()) }
@@ -289,26 +289,26 @@ fun LiveToVideoScreen(
                         ) {
                             val zoom = if (state.holdToCompare) 1f else frame.kenBurnsZoom * state.settings.stabilization.cropScale
                             val videoPath = frame.activeVideoPath
-                            // Always keep crisp decoded frame underneath so segment switches have zero black flashes
-                            Image(
-                                bitmap = remember(frame.primary) { frame.primary.asImageBitmap() },
-                                contentDescription = "Live video preview",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer {
-                                        scaleX = zoom
-                                        scaleY = zoom
-                                    },
-                            )
-                            // Real hardware-accelerated ExoPlayer moving video layer on top for Live Photos & videos!
-                            if (videoPath != null) {
-                                LiveSegmentVideoPreview(
-                                    videoPath = videoPath,
-                                    playing = state.playing,
-                                    sourceTimeMs = frame.activeSourceTimeMs,
-                                    speed = frame.activeSpeed,
-                                    muted = frame.activeMuted || state.settings.audioMode == AudioMode.MUTE,
+                            val showVideoLayer = videoPath != null && !frame.inStillHold
+
+                            // High-res Photo / Key-frame layer (always crisp for regular Photos AND Live Photo still-holds!)
+                            if (frame.activeStillUri != null && frame.inStillHold) {
+                                AsyncImage(
+                                    model = frame.activeStillUri,
+                                    contentDescription = "Photo preview",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            scaleX = zoom
+                                            scaleY = zoom
+                                        },
+                                )
+                            } else {
+                                Image(
+                                    bitmap = remember(frame.primary) { frame.primary.asImageBitmap() },
+                                    contentDescription = "Live video preview",
+                                    contentScale = ContentScale.Crop,
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .graphicsLayer {
@@ -317,6 +317,24 @@ fun LiveToVideoScreen(
                                         },
                                 )
                             }
+
+                            // Single reused hardware ExoPlayer TextureView — plays 100% freely at smooth
+                            // native 30/60 fps with ZERO periodic seekTo interrupts!
+                            LiveSegmentVideoPreview(
+                                videoPath = videoPath,
+                                visible = showVideoLayer,
+                                playing = state.playing && showVideoLayer,
+                                scrubToken = state.scrubToken,
+                                sourceTimeMs = frame.activeSourceTimeMs,
+                                speed = frame.activeSpeed,
+                                muted = frame.activeMuted || state.settings.audioMode == AudioMode.MUTE,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = zoom
+                                        scaleY = zoom
+                                    },
+                            )
                             if (frame.secondary != null && frame.transitionT > 0.01f) {
                                 Image(
                                     bitmap = remember(frame.secondary) { frame.secondary.asImageBitmap() },
@@ -525,32 +543,34 @@ fun LiveToVideoScreen(
 }
 
 /**
- * Hardware-accelerated ExoPlayer TextureView that plays the active Live Photo / Video clip
- * smoothly at native 30/60 fps with speed & seamless looping right inside the editor preview.
+ * Single reused hardware-accelerated ExoPlayer TextureView for buttery 30/60 fps Live Photo
+ * preview playback.
+ *
+ * CRITICAL: Never calls `seekTo` on the 33 ms playhead timer during normal playback (which would
+ * flush MediaCodec and cause slow-mo stutter). Only seeks when the clip changes, the user scrubs
+ * (`scrubToken` increments), or while paused.
  */
 @Composable
 private fun LiveSegmentVideoPreview(
-    videoPath: String,
+    videoPath: String?,
+    visible: Boolean,
     playing: Boolean,
+    scrubToken: Int,
     sourceTimeMs: Long,
     speed: Float,
     muted: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    var textureView by remember(videoPath) { mutableStateOf<TextureView?>(null) }
-    var videoW by remember(videoPath) { mutableIntStateOf(0) }
-    var videoH by remember(videoPath) { mutableIntStateOf(0) }
-    var hasFirstFrame by remember(videoPath) { mutableStateOf(false) }
+    var textureView by remember { mutableStateOf<TextureView?>(null) }
+    var videoW by remember { mutableIntStateOf(0) }
+    var videoH by remember { mutableIntStateOf(0) }
+    var hasFirstFrame by remember { mutableStateOf(false) }
+    var loadedPath by remember { mutableStateOf<String?>(null) }
 
-    val player = remember(videoPath) {
+    val player = remember {
         ExoPlayer.Builder(context).build().apply {
-            setMediaItem(ExoMediaItem.fromUri(Uri.fromFile(File(videoPath))))
             repeatMode = Player.REPEAT_MODE_ONE
-            volume = if (muted) 0f else 1f
-            playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4f))
-            playWhenReady = playing
-            prepare()
         }
     }
 
@@ -575,22 +595,38 @@ private fun LiveSegmentVideoPreview(
         }
     }
 
+    // Swap media ONLY when switching to a different video clip
+    LaunchedEffect(player, videoPath) {
+        if (videoPath == null) {
+            player.playWhenReady = false
+            loadedPath = null
+            hasFirstFrame = false
+        } else if (videoPath != loadedPath) {
+            loadedPath = videoPath
+            hasFirstFrame = false
+            player.setMediaItem(ExoMediaItem.fromUri(Uri.fromFile(File(videoPath))))
+            player.seekTo(sourceTimeMs.coerceAtLeast(0L))
+            player.prepare()
+            player.playWhenReady = playing
+        }
+    }
+
+    // Update speed/volume/play state without interrupting decoder buffer
     LaunchedEffect(player, playing, speed, muted) {
         player.volume = if (muted) 0f else 1f
         player.playbackParameters = PlaybackParameters(speed.coerceIn(0.25f, 4f))
-        player.playWhenReady = playing
+        player.playWhenReady = playing && videoPath != null
     }
 
-    // Sync seek when user scrubs or switches segments (> 320 ms drift)
-    LaunchedEffect(player, sourceTimeMs, playing) {
-        val drift = abs(player.currentPosition - sourceTimeMs)
-        if (!playing || drift > 320L) {
+    // Seek ONLY when user explicitly scrubs or timeline loops back (NEVER during normal playback!)
+    LaunchedEffect(player, scrubToken) {
+        if (scrubToken > 0 && videoPath != null) {
             player.seekTo(sourceTimeMs.coerceAtLeast(0L))
         }
     }
 
     AndroidView(
-        modifier = modifier.alpha(if (hasFirstFrame) 1f else 0f),
+        modifier = modifier.alpha(if (visible && hasFirstFrame) 1f else 0f),
         factory = { ctx ->
             TextureView(ctx).apply {
                 isOpaque = false
@@ -634,14 +670,17 @@ private fun LivePhotoLibraryPickerOverlay(
     onPickDeviceFiles: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var filter by remember { mutableIntStateOf(0) } // 0=Live, 1=Video, 2=All
+    // Default to All (0) so BOTH Live Photos, regular Photos, and Videos are immediately visible!
+    var filter by remember { mutableIntStateOf(0) } // 0=All, 1=Live, 2=Photos, 3=Videos
     val selectedOrder = remember { mutableStateListOf<Long>() }
 
     val filtered = remember(items, filter) {
+        val usable = items.filterNot { it.mimeType.contains("dng", true) }
         when (filter) {
-            0 -> items.filter { it.isLive }
-            1 -> items.filter { it.type == MediaType.VIDEO }
-            else -> items.filterNot { it.mimeType.contains("dng", true) }
+            1 -> usable.filter { it.isLive }
+            2 -> usable.filter { it.type == MediaType.PHOTO && !it.isLive }
+            3 -> usable.filter { it.type == MediaType.VIDEO }
+            else -> usable
         }
     }
 
@@ -686,11 +725,14 @@ private fun LivePhotoLibraryPickerOverlay(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                val usableCount = items.count { !it.mimeType.contains("dng", true) }
                 val liveCount = items.count { it.isLive }
+                val photoCount = items.count { it.type == MediaType.PHOTO && !it.isLive && !it.mimeType.contains("dng", true) }
                 val vidCount = items.count { it.type == MediaType.VIDEO }
-                GlassChip("Live Photos ($liveCount)", filter == 0, { filter = 0 }, overGpuGlass = false)
-                GlassChip("Videos ($vidCount)", filter == 1, { filter = 1 }, overGpuGlass = false)
-                GlassChip("All (${items.size})", filter == 2, { filter = 2 }, overGpuGlass = false)
+                GlassChip("All ($usableCount)", filter == 0, { filter = 0 }, overGpuGlass = false)
+                GlassChip("Live ($liveCount)", filter == 1, { filter = 1 }, overGpuGlass = false)
+                GlassChip("Photos ($photoCount)", filter == 2, { filter = 2 }, overGpuGlass = false)
+                GlassChip("Videos ($vidCount)", filter == 3, { filter = 3 }, overGpuGlass = false)
                 if (filtered.isNotEmpty()) {
                     GlassChip(
                         text = if (selectedOrder.size == filtered.size) "Clear" else "Select all",
@@ -776,6 +818,18 @@ private fun LivePhotoLibraryPickerOverlay(
                                         .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
                                         .padding(horizontal = 4.dp, vertical = 1.dp),
                                 )
+                            } else {
+                                Text(
+                                    "PHOTO",
+                                    color = Color.White,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(4.dp)
+                                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(4.dp))
+                                        .padding(horizontal = 4.dp, vertical = 1.dp),
+                                )
                             }
                             if (isPicked) {
                                 Box(
@@ -852,7 +906,14 @@ private fun TimelineSegmentCard(
                 bitmap = remember(thumbnail) { thumbnail.asImageBitmap() },
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize().alpha(0.85f),
+                modifier = Modifier.fillMaxSize().alpha(0.88f),
+            )
+        } else {
+            AsyncImage(
+                model = seg.source.stillUri ?: seg.source.sourceUri,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().alpha(0.88f),
             )
         }
         Text(

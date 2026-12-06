@@ -448,7 +448,15 @@ class VideoExportEngine @Inject constructor(
                 val segA = sample.segmentA
                 val ovA = segA.overrides
 
-                val (bmpA, recycleA) = decodeFrame(segA.source, sample.sourceTimeAUs)
+                val (bmpA, recycleA) = if (sample.inStillHoldA && segA.source.stillUri != null) {
+                    val still = stillCache.getOrPut(segA.source.id) {
+                        decodeStillBitmap(segA.source.stillUri, segA.source.rotationDegrees, maxOf(outW, outH))
+                            ?: decodeFrame(segA.source, sample.sourceTimeAUs).first
+                    }
+                    still to false
+                } else {
+                    decodeFrame(segA.source, sample.sourceTimeAUs)
+                }
                 var bmpANext: Bitmap? = null
                 var recycleANext = false
                 var mlInterpBmp: Bitmap? = null

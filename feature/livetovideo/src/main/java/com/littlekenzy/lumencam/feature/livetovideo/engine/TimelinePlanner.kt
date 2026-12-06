@@ -542,19 +542,23 @@ object TimelinePlanner {
             )
         }
 
-        // Case C: Raw clip SHORTER than allotted segment -> fill gap in preference order:
-        //   1. Slow motion (skipped in Natural strategy, which preserves 1.0x speed!)
-        //   2. Key-frame still hold
-        //   3. Bounce (forward + backward)
-        //   4. Loop
+        // Case C: Raw clip SHORTER than allotted segment -> keep smooth natural motion (never choppy
+        // extreme slow-mo by default!) and showcase both the moving video and crisp still photo:
+        //   1. Gentle slow motion (<= 1.35x stretch, i.e. 0.75x..0.99x speed) for subtle smoothness;
+        //      only allow deep slow-mo up to maxSlowRatio if user disabled Hold, Bounce, and Loop.
+        //   2. Smooth 1.0x video + crisp key-frame still-photo hold (with Ken Burns)
+        //   3. Smooth 1.0x bounce (forward + backward)
+        //   4. Smooth 1.0x loop (repeats moving video cleanly to fill long targets like 15 s / 30 s)
         val allowed = settings.allowedFillMethods
         val allowSlow = FillMethod.SLOW_MOTION in allowed && settings.strategy != TimelineStrategy.NATURAL
         val allowHold = FillMethod.STILL_HOLD in allowed
         val allowBounce = FillMethod.BOUNCE in allowed
         val allowLoop = FillMethod.LOOP in allowed
+        val slowOnlyMode = allowSlow && !allowHold && !allowBounce && !allowLoop
+        val effectiveAutoSlowCap = if (slowOnlyMode) maxSlowRatio.toDouble() else min(maxSlowRatio.toDouble(), 1.35)
 
-        // 1. Slow-motion within allowed slow limit
-        if (allowSlow && ratio <= maxSlowRatio.toDouble()) {
+        // 1. Gentle slow-motion (smooth 0.75x..0.99x; or deeper only when slow-only mode)
+        if (allowSlow && ratio <= effectiveAutoSlowCap) {
             val spd = (rawDurUs.toDouble() / outDurUs.toDouble()).toFloat().coerceIn(1f / maxSlowRatio, 0.99f)
             return TimelineSegment(
                 index = index, source = source, inPointUs = 0L, outPointUs = rawDurUs,
@@ -564,54 +568,49 @@ object TimelinePlanner {
                 transitionIn = transIn, transitionInUs = transInUs,
                 transitionOut = transOut, transitionOutUs = transOutUs,
                 playbackMode = SegmentPlaybackMode.SLOW_MOTION,
-                label = String.format(Locale.US, "%.1f× slow", spd), overrides = overrides,
+                label = String.format(Locale.US, "%.2g× slow", spd), overrides = overrides,
                 timelineStartUs = timelineStartUs, timelineEndUs = timelineEndUs,
             )
         }
 
-        // 2. Natural / moderate extension with still-frame hold (or combined slow + hold)
-        if (allowHold && ratio <= 2.2) {
-            val slowSpd = if (allowSlow) (1f / min(maxSlowRatio, 1.5f)) else 1f
-            val motionDurUs = min(outDurUs, (rawDurUs / slowSpd.toDouble()).roundToLong())
+        // 2. Smooth 1.0x moving video + crisp still-photo hold at the key frame
+        if (allowHold && ratio <= 2.0) {
+            val motionDurUs = min(outDurUs, rawDurUs)
             val holdUs = (outDurUs - motionDurUs).coerceAtLeast(0L)
             val holdFrames = ((holdUs.toDouble() * fps) / 1_000_000.0).roundToInt()
             return TimelineSegment(
                 index = index, source = source, inPointUs = 0L, outPointUs = rawDurUs,
-                outputDurationUs = outDurUs, speed = slowSpd, holdFrames = holdFrames,
+                outputDurationUs = outDurUs, speed = 1f, holdFrames = holdFrames,
                 holdDurationUs = holdUs, bounce = false, loopCount = 1,
                 reversed = overrides.reversed, speedRamp = overrides.speedRampAtKeyFrame,
                 transitionIn = transIn, transitionInUs = transInUs,
                 transitionOut = transOut, transitionOutUs = transOutUs,
                 playbackMode = SegmentPlaybackMode.STILL_HOLD,
-                label = String.format(Locale.US, "hold %.1f s", holdUs / 1_000_000.0),
+                label = String.format(Locale.US, "1.0× + photo %.1fs", holdUs / 1_000_000.0),
                 overrides = overrides,
                 timelineStartUs = timelineStartUs, timelineEndUs = timelineEndUs,
             )
         }
 
-        // 3. Bounce (forward then backward) for 2x..4x stretch
-        if (allowBounce && ratio <= 2.0 * (if (allowSlow) maxSlowRatio else 1.0f)) {
+        // 3. Smooth 1.0x bounce (forward + backward) when 2x..2.6x raw duration
+        if (allowBounce && ratio <= 2.6) {
             val bounceRawUs = rawDurUs * 2L
-            val spd = if (allowSlow && outDurUs > bounceRawUs) {
-                (bounceRawUs.toDouble() / outDurUs.toDouble()).toFloat().coerceIn(1f / maxSlowRatio, 1f)
-            } else 1f
-            val motionDurUs = (bounceRawUs / spd.toDouble()).roundToLong()
-            val holdUs = (outDurUs - motionDurUs).coerceAtLeast(0L)
+            val holdUs = (outDurUs - bounceRawUs).coerceAtLeast(0L)
             val holdFrames = ((holdUs.toDouble() * fps) / 1_000_000.0).roundToInt()
             return TimelineSegment(
                 index = index, source = source, inPointUs = 0L, outPointUs = rawDurUs,
-                outputDurationUs = outDurUs, speed = spd, holdFrames = holdFrames,
+                outputDurationUs = outDurUs, speed = 1f, holdFrames = holdFrames,
                 holdDurationUs = holdUs, bounce = true, loopCount = 1,
                 reversed = overrides.reversed, speedRamp = overrides.speedRampAtKeyFrame,
                 transitionIn = transIn, transitionInUs = transInUs,
                 transitionOut = transOut, transitionOutUs = transOutUs,
                 playbackMode = SegmentPlaybackMode.BOUNCE,
-                label = "bounce", overrides = overrides,
+                label = "1.0× bounce", overrides = overrides,
                 timelineStartUs = timelineStartUs, timelineEndUs = timelineEndUs,
             )
         }
 
-        // 4. Loop (for very long target T relative to raw clips, e.g. 2 clips -> 30 s)
+        // 4. Smooth 1.0x loop for longer target durations (e.g. 1–2 clips stretched to 15–30 s)
         if (allowLoop) {
             val loops = ceil(outDurUs.toDouble() / rawDurUs.toDouble()).toInt().coerceAtLeast(2)
             return TimelineSegment(
@@ -622,7 +621,7 @@ object TimelinePlanner {
                 transitionIn = transIn, transitionInUs = transInUs,
                 transitionOut = transOut, transitionOutUs = transOutUs,
                 playbackMode = SegmentPlaybackMode.LOOP,
-                label = "loop", overrides = overrides,
+                label = "1.0× loop", overrides = overrides,
                 timelineStartUs = timelineStartUs, timelineEndUs = timelineEndUs,
             )
         }

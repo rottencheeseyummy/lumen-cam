@@ -39,6 +39,7 @@ class RenderPreviewUseCase @Inject constructor(
         val interpAlpha: Float,
         val kenBurnsZoomA: Float,
         val stabA: ClipStabilizer.FrameTransform,
+        val inStillHoldA: Boolean = false,
         val segmentB: TimelineSegment? = null,
         val sourceTimeBUs: Long = 0L,
         val kenBurnsZoomB: Float = 1f,
@@ -55,6 +56,8 @@ class RenderPreviewUseCase @Inject constructor(
         val kenBurnsZoom: Float = 1f,
         val activeSegmentIndex: Int = 0,
         val activeVideoPath: String? = null,
+        val activeStillUri: String? = null,
+        val inStillHold: Boolean = false,
         val activeSourceTimeMs: Long = 0L,
         val activeSpeed: Float = 1f,
         val activeMuted: Boolean = false,
@@ -96,6 +99,7 @@ class RenderPreviewUseCase @Inject constructor(
                 interpAlpha = 0f,
                 kenBurnsZoomA = kb,
                 stabA = ClipStabilizer.FrameTransform(1f, 0f, 0f),
+                inStillHoldA = true,
             )
         }
 
@@ -113,6 +117,7 @@ class RenderPreviewUseCase @Inject constructor(
                 interpAlpha = 0f,
                 kenBurnsZoomA = kb,
                 stabA = ClipStabilizer.FrameTransform(1f, 0f, 0f),
+                inStillHoldA = true,
             )
         }
 
@@ -138,24 +143,25 @@ class RenderPreviewUseCase @Inject constructor(
             }
         }
 
-        val (srcUsA, nextUsA, alphaA, kbA) = mapSegmentTime(primarySeg, tUs - primarySeg.timelineStartUs, settings)
+        val mappedA = mapSegmentTime(primarySeg, tUs - primarySeg.timelineStartUs, settings)
         val progA = ((tUs - primarySeg.timelineStartUs).toFloat() / primarySeg.outputDurationUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
         val stabA = ClipStabilizer.transformForFrame(settings.stabilization, primarySeg.source.analysis, progA)
 
         if (nextSeg != null) {
-            val (srcUsB, _, _, kbB) = mapSegmentTime(nextSeg, (tUs - nextSeg.timelineStartUs).coerceAtLeast(0L), settings)
+            val mappedB = mapSegmentTime(nextSeg, (tUs - nextSeg.timelineStartUs).coerceAtLeast(0L), settings)
             val progB = ((tUs - nextSeg.timelineStartUs).toFloat() / nextSeg.outputDurationUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
             val stabB = ClipStabilizer.transformForFrame(settings.stabilization, nextSeg.source.analysis, progB)
             return TimelineFrameSample(
                 segmentA = primarySeg,
-                sourceTimeAUs = srcUsA,
-                sourceTimeANextUs = nextUsA,
-                interpAlpha = alphaA,
-                kenBurnsZoomA = kbA,
+                sourceTimeAUs = mappedA.sourceUs,
+                sourceTimeANextUs = mappedA.nextFrameUs,
+                interpAlpha = mappedA.interpAlpha,
+                kenBurnsZoomA = mappedA.kenBurnsZoom,
                 stabA = stabA,
+                inStillHoldA = mappedA.inStillHold,
                 segmentB = nextSeg,
-                sourceTimeBUs = srcUsB,
-                kenBurnsZoomB = kbB,
+                sourceTimeBUs = mappedB.sourceUs,
+                kenBurnsZoomB = mappedB.kenBurnsZoom,
                 stabB = stabB,
                 transition = transKind,
                 transitionT = transT,
@@ -164,11 +170,12 @@ class RenderPreviewUseCase @Inject constructor(
 
         return TimelineFrameSample(
             segmentA = primarySeg,
-            sourceTimeAUs = srcUsA,
-            sourceTimeANextUs = nextUsA,
-            interpAlpha = alphaA,
-            kenBurnsZoomA = kbA,
+            sourceTimeAUs = mappedA.sourceUs,
+            sourceTimeANextUs = mappedA.nextFrameUs,
+            interpAlpha = mappedA.interpAlpha,
+            kenBurnsZoomA = mappedA.kenBurnsZoom,
             stabA = stabA,
+            inStillHoldA = mappedA.inStillHold,
         )
     }
 
@@ -177,6 +184,7 @@ class RenderPreviewUseCase @Inject constructor(
         val nextFrameUs: Long?,
         val interpAlpha: Float,
         val kenBurnsZoom: Float,
+        val inStillHold: Boolean = false,
     )
 
     private fun mapSegmentTime(
@@ -192,10 +200,10 @@ class RenderPreviewUseCase @Inject constructor(
         if (seg.source.stillOnlyFallback) {
             val p = (clampedLocal.toFloat() / seg.outputDurationUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
             val kb = if (settings.kenBurnsOnHold) 1f + settings.kenBurnsStrength * p else 1f
-            return MappedTime(0L, null, 0f, kb)
+            return MappedTime(0L, null, 0f, kb, inStillHold = true)
         }
 
-        // Still-hold region centred around key frame
+        // Still-hold region centred around key frame -> showcase the crisp still photo!
         if (seg.holdDurationUs > 0L) {
             val motionDurUs = (seg.outputDurationUs - seg.holdDurationUs).coerceAtLeast(1L)
             val keyFraction = ((keyUs - seg.inPointUs).toDouble() / spanUs.toDouble()).coerceIn(0.15, 0.85)
@@ -204,7 +212,7 @@ class RenderPreviewUseCase @Inject constructor(
             if (clampedLocal in holdStartLocal..holdEndLocal) {
                 val hp = ((clampedLocal - holdStartLocal).toFloat() / seg.holdDurationUs.coerceAtLeast(1L)).coerceIn(0f, 1f)
                 val kb = if (settings.kenBurnsOnHold) 1f + settings.kenBurnsStrength * hp else 1f
-                return MappedTime(keyUs, null, 0f, kb)
+                return MappedTime(keyUs, null, 0f, kb, inStillHold = true)
             }
             val effectiveLocal = if (clampedLocal > holdEndLocal) clampedLocal - seg.holdDurationUs else clampedLocal
             return computePlayhead(seg, effectiveLocal, spanUs, keyUs)
@@ -274,6 +282,8 @@ class RenderPreviewUseCase @Inject constructor(
             kenBurnsZoom = sample.kenBurnsZoomA,
             activeSegmentIndex = sample.segmentA.index,
             activeVideoPath = sample.segmentA.source.videoFilePath.takeIf { !sample.segmentA.source.stillOnlyFallback },
+            activeStillUri = sample.segmentA.source.stillUri ?: sample.segmentA.source.sourceUri.takeIf { sample.segmentA.source.stillOnlyFallback },
+            inStillHold = sample.inStillHoldA || sample.segmentA.source.stillOnlyFallback,
             activeSourceTimeMs = sample.sourceTimeAUs / 1000L,
             activeSpeed = sample.segmentA.speed,
             activeMuted = sample.segmentA.overrides.muted,

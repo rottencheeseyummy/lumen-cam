@@ -110,14 +110,44 @@ class LiteRtSegmenter(
         return classicalColorRegionSegment(bitmap, normX, normY, maskW, maskH)
     }
 
+    private fun ensureSamInterpreter(file: java.io.File): Interpreter? {
+        samInterpreter?.let { return it }
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        val attempts = listOf<() -> Pair<Interpreter.Options, Delegate?>>(
+            { delegateSelector.createOptions(MlDelegateChoice.GPU) },
+            { delegateSelector.createOptions(MlDelegateChoice.CPU_XNNPACK) },
+            {
+                Interpreter.Options().apply {
+                    setNumThreads(threads)
+                    setUseXNNPACK(false)
+                } to null
+            },
+        )
+        for (factory in attempts) {
+            var candDel: Delegate? = null
+            var candInterp: Interpreter? = null
+            val ok = runCatching {
+                val (opts, del) = factory()
+                candDel = del
+                val interp = Interpreter(file, opts)
+                candInterp = interp
+                interp.allocateTensors()
+                samInterpreter = interp
+                samDelegate = del
+                true
+            }.onFailure {
+                runCatching { candInterp?.close() }
+                runCatching { candDel?.close() }
+            }.getOrDefault(false)
+            if (ok) return samInterpreter
+        }
+        return null
+    }
+
     private fun runMobileSam(bitmap: Bitmap, normX: Float, normY: Float, maskW: Int, maskH: Int): ByteArray? {
         val file = modelManager.installedFile(ModelKind.PROMPT_SEGMENT_SAM) ?: return null
         return runCatching {
-            val interp = samInterpreter ?: run {
-                val (opts, del) = delegateSelector.createOptions()
-                samDelegate = del
-                Interpreter(file, opts).also { samInterpreter = it }
-            }
+            val interp = ensureSamInterpreter(file) ?: return null
             val shape = interp.getInputTensor(0).shape()
             val ih = if (shape.size == 4) shape[1] else 512
             val iw = if (shape.size == 4) shape[2] else 512
@@ -132,7 +162,7 @@ class LiteRtSegmenter(
                 // Google MediaPipe MagicTouch contract: [1, 512, 512, 4] (RGB 0..1 + prompt disc) -> [1, 512, 512, 1]
                 val tapX = normX.coerceIn(0f, 1f) * iw
                 val tapY = normY.coerceIn(0f, 1f) * ih
-                val radiusSq = (minOf(iw, ih) * 0.016f).let { it * it }
+                val radiusSq = (minOf(iw, ih) * 0.018f).let { it * it }
                 val inBuf = ByteBuffer.allocateDirect(4 * iw * ih * 4).order(ByteOrder.nativeOrder())
                 for (y in 0 until ih) {
                     val dy = y - tapY
@@ -162,9 +192,11 @@ class LiteRtSegmenter(
                         val fg = outBuf.float
                         if (fg > bg) 1f else 0f
                     }
-                    raw[i] = if (prob >= 0.45f) 255.toByte() else 0
+                    raw[i] = if (prob >= 0.38f) 255.toByte() else 0
                 }
-                return@runCatching MaskEngine.resize(raw, ow, oh, maskW, maskH)
+                // Dilate slightly so anti-aliased object rims are fully captured
+                val clean = MaskEngine.dilate(raw, ow, oh, radiusPx = 3)
+                return@runCatching MaskEngine.resize(clean, ow, oh, maskW, maskH)
             }
 
             if (interp.inputTensorCount < 2) return null

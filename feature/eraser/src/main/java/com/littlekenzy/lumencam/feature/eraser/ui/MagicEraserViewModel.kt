@@ -70,7 +70,7 @@ data class MagicEraserUiState(
     val hasMask: Boolean = false,
     // Brush controls
     val brushSizeFraction: Float = 0.045f,
-    val brushHardness: Float = 0.72f,
+    val brushHardness: Float = 0.90f,
     val brushEraseMode: Boolean = false,
     val edgeSnapping: Boolean = true,
     val tapSelectMode: Boolean = false,
@@ -496,7 +496,7 @@ class MagicEraserViewModel @Inject constructor(
                     canTryAgain = true,
                     lastQualityReport = result.quality,
                     bannerMessage = result.quality.warningMessage
-                        ?: "Done in ${"%.1f".format(result.elapsedMs / 1000f)} s",
+                        ?: "${result.engineLabel} · ${"%.1f".format(result.elapsedMs / 1000f)} s",
                 )
             }
         }

@@ -94,14 +94,12 @@ void diffuseInitialize(std::vector<int32_t> &img, const uint8_t *mask, int w, in
     }
 }
 
-/**
- * PatchMatch randomized nearest-neighbour field + weighted patch voting (classical inpainting
- * fallback when LaMa/MI-GAN TFLite model is offline/not downloaded, or for quick variations).
- */
-void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int seed, int patchRadius) {
+void patchMatchLevel(int32_t *pixels, const uint8_t *mask, int w, int h, int seed, int patchRadius, bool alreadyInit) {
     const int n = w * h;
     std::vector<int32_t> work(pixels, pixels + n);
-    diffuseInitialize(work, mask, w, h, std::max(w, h));
+    if (!alreadyInit) {
+        diffuseInitialize(work, mask, w, h, std::max(w, h));
+    }
 
     // Build list of valid source centres (patches completely outside the mask)
     std::vector<uint8_t> validSrc(n, 0);
@@ -127,7 +125,6 @@ void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int s
         return;
     }
 
-    // Collect hole bounding box + halo so we only run NNF around the mask
     int minX = w, minY = h, maxX = -1, maxY = -1;
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
@@ -167,7 +164,6 @@ void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int s
         return sum;
     };
 
-    // Random initialisation of NNF inside hole region
     const int numValid = static_cast<int>(validIndices.size());
     for (int y = minY; y <= maxY; ++y) {
         for (int x = minX; x <= maxX; ++x) {
@@ -180,8 +176,8 @@ void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int s
         }
     }
 
-    const int emIters = 3;
-    const int pmIters = 3;
+    const int emIters = 5;
+    const int pmIters = 4;
     std::vector<float> accR(n), accG(n), accB(n), accW(n);
 
     for (int em = 0; em < emIters; ++em) {
@@ -199,7 +195,6 @@ void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int s
                     int idx = y * w + x;
                     int bestX = nnfX[idx], bestY = nnfY[idx], bestD = nnfD[idx];
 
-                    // Propagation along scanline & column
                     int nx = x - xStep;
                     if (nx >= minX && nx <= maxX) {
                         int cx = nnfX[y * w + nx] + xStep;
@@ -219,7 +214,6 @@ void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int s
                         }
                     }
 
-                    // Exponentially shrinking random search
                     int radius = std::max(w, h) / 2;
                     while (radius >= 2) {
                         int rx = clampInt(bestX + static_cast<int>(xorshift32(rng) % (radius * 2 + 1)) - radius, patchRadius, w - patchRadius - 1);
@@ -237,7 +231,7 @@ void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int s
             }
         }
 
-        // Weighted patch voting reconstruction inside the mask
+        // Sharp coherent voting (exponential penalty on bad patches prevents muddy blurring)
         std::fill(accR.begin(), accR.end(), 0.0f);
         std::fill(accG.begin(), accG.end(), 0.0f);
         std::fill(accB.begin(), accB.end(), 0.0f);
@@ -247,7 +241,8 @@ void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int s
             for (int x = minX; x <= maxX; ++x) {
                 int idx = y * w + x;
                 int sx = nnfX[idx], sy = nnfY[idx];
-                float weight = 1.0f / (1.0f + nnfD[idx] * 0.0005f);
+                float normD = nnfD[idx] / static_cast<float>((2 * patchRadius + 1) * (2 * patchRadius + 1) * 3);
+                float weight = std::exp(-normD / 450.0f) + 1e-4f;
                 for (int dy = -patchRadius; dy <= patchRadius; ++dy) {
                     int ty = y + dy;
                     const int32_t *srcRow = pixels + (sy + dy) * w;
@@ -276,21 +271,53 @@ void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int s
         }
     }
 
-    // Feathered boundary alpha-blend using soft mask [0..255]
     for (int i = 0; i < n; ++i) {
-        int m = mask[i];
-        if (m <= 0) continue;
-        if (m >= 250) {
-            pixels[i] = work[i];
-        } else {
-            float t = m / 255.0f;
-            int32_t o = pixels[i], f = work[i];
-            int r = static_cast<int>(argbR(o) * (1.0f - t) + argbR(f) * t);
-            int g = static_cast<int>(argbG(o) * (1.0f - t) + argbG(f) * t);
-            int b = static_cast<int>(argbB(o) * (1.0f - t) + argbB(f) * t);
-            pixels[i] = packArgb(255, r, g, b);
-        }
+        if (mask[i] >= 128) pixels[i] = work[i];
     }
+}
+
+/**
+ * Multi-scale coarse-to-fine PatchMatch inpainting pyramid: solves global structure at 1/2 scale
+ * first, upsamples into full-resolution holes, then refines fine textures at full resolution.
+ */
+void patchMatchInpaint(int32_t *pixels, const uint8_t *mask, int w, int h, int seed, int patchRadius) {
+    bool didCoarse = false;
+    if (w >= 160 && h >= 160) {
+        int cw = w / 2, ch = h / 2;
+        std::vector<int32_t> cPx(cw * ch);
+        std::vector<uint8_t> cMask(cw * ch);
+        for (int y = 0; y < ch; ++y) {
+            for (int x = 0; x < cw; ++x) {
+                int sx = x * 2, sy = y * 2;
+                int32_t p0 = pixels[sy * w + sx];
+                int32_t p1 = pixels[sy * w + sx + 1];
+                int32_t p2 = pixels[(sy + 1) * w + sx];
+                int32_t p3 = pixels[(sy + 1) * w + sx + 1];
+                cPx[y * cw + x] = packArgb(
+                    255,
+                    (argbR(p0) + argbR(p1) + argbR(p2) + argbR(p3)) >> 2,
+                    (argbG(p0) + argbG(p1) + argbG(p2) + argbG(p3)) >> 2,
+                    (argbB(p0) + argbB(p1) + argbB(p2) + argbB(p3)) >> 2
+                );
+                uint8_t m = std::max(std::max(mask[sy * w + sx], mask[sy * w + sx + 1]),
+                                     std::max(mask[(sy + 1) * w + sx], mask[(sy + 1) * w + sx + 1]));
+                cMask[y * cw + x] = m;
+            }
+        }
+        patchMatchLevel(cPx.data(), cMask.data(), cw, ch, seed, std::max(3, patchRadius), false);
+        // Upsample coarse fill into full-res hole pixels as warm structure prior
+        for (int y = 0; y < h; ++y) {
+            int cy = std::min(ch - 1, y / 2);
+            for (int x = 0; x < w; ++x) {
+                int idx = y * w + x;
+                if (mask[idx] >= 128) {
+                    pixels[idx] = cPx[cy * cw + std::min(cw - 1, x / 2)];
+                }
+            }
+        }
+        didCoarse = true;
+    }
+    patchMatchLevel(pixels, mask, w, h, seed + 17, patchRadius, didCoarse);
 }
 
 /**

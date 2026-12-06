@@ -428,7 +428,7 @@ fun SettingsScreen(
                 vm.update { it.copy(lutMostUsedEnabled = v) }
             }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Most Used shelf size: ${s.lutMostUsedShelfSize}", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                Text("Most Used shelf size: ${s.lutMostUsedShelfSize}", style = MaterialTheme.typography.bodySmall, color = onSurface, modifier = Modifier.weight(1f))
                 listOf(4, 6, 8).forEach { n ->
                     GlassChip("$n", s.lutMostUsedShelfSize == n, { vm.update { it.copy(lutMostUsedShelfSize = n) } }, overGpuGlass = false)
                 }

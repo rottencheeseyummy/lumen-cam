@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -48,11 +49,15 @@ import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -76,6 +81,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.rememberAsyncImagePainter
 import com.littlekenzy.lumencam.designsystem.components.GlassChip
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
+import com.littlekenzy.lumencam.designsystem.theme.CameraGlassTheme
+import com.littlekenzy.lumencam.designsystem.theme.LumenColors
+import com.littlekenzy.lumencam.designsystem.theme.LumenTheme
 import com.littlekenzy.lumencam.domain.model.ColorSpaceProfile
 import com.littlekenzy.lumencam.feature.lutstudio.domain.LookTemplate
 import com.littlekenzy.lumencam.feature.lutstudio.domain.StoredLutItem
@@ -129,114 +137,127 @@ fun LutStudioScreen(
         if (uris.isNotEmpty()) vm.stageUris(uris)
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding()
-            .dragAndDropTarget(
-                shouldStartDragAndDrop = { event ->
-                    event.toAndroidDragEvent().clipDescription?.hasMimeType(ClipDescription.MIMETYPE_TEXT_URILIST) == true ||
-                        event.toAndroidDragEvent().clipDescription?.mimeTypeCount?.let { it > 0 } == true
-                },
-                target = dropTarget,
-            ),
-    ) {
-        // Liquid Glass Header Bar
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier
-                    .size(40.dp)
-                    .liquidGlass(CircleShape),
+    LumenTheme(darkTheme = true) {
+        CameraGlassTheme {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = LumenColors.Graphite,
+                contentColor = Color.White,
             ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-            }
-            Column(Modifier.weight(1f)) {
-                Text("LUT Studio", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "${state.templates.size} templates · ${state.luts.size} imported LUTs · ${state.tier.name} GPU",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            GlassChip(
-                text = "Import",
-                selected = false,
-                onClick = { pickFilesLauncher.launch(arrayOf("*/*")) },
-                overGpuGlass = false,
-            )
-        }
+                CompositionLocalProvider(LocalContentColor provides Color.White) {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .background(LumenColors.Graphite)
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .dragAndDropTarget(
+                                shouldStartDragAndDrop = { event ->
+                                    event.toAndroidDragEvent().clipDescription?.hasMimeType(ClipDescription.MIMETYPE_TEXT_URILIST) == true ||
+                                        event.toAndroidDragEvent().clipDescription?.mimeTypeCount?.let { it > 0 } == true
+                                },
+                                target = dropTarget,
+                            ),
+                    ) {
+                        // Liquid Glass Header Bar
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            IconButton(
+                                onClick = onBack,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .liquidGlass(CircleShape),
+                            ) {
+                                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = Color.White)
+                            }
+                            Column(Modifier.weight(1f)) {
+                                Text("LUT Studio", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, color = Color.White)
+                                Text(
+                                    "${state.templates.size} templates · ${state.luts.size} imported LUTs · ${state.tier.name} GPU",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.White.copy(alpha = 0.75f),
+                                )
+                            }
+                            GlassChip(
+                                text = "Import",
+                                selected = false,
+                                onClick = { pickFilesLauncher.launch(arrayOf("*/*")) },
+                                overGpuGlass = false,
+                            )
+                        }
 
-        // Destination Glass Navigation Strip
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            StudioDestination.entries.forEach { dest ->
-                GlassChip(
-                    text = dest.label,
-                    selected = state.destination == dest,
-                    onClick = { vm.setDestination(dest) },
-                    overGpuGlass = false,
-                )
+                        // Destination Glass Navigation Strip
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            StudioDestination.entries.forEach { dest ->
+                                GlassChip(
+                                    text = dest.label,
+                                    selected = state.destination == dest,
+                                    onClick = { vm.setDestination(dest) },
+                                    overGpuGlass = false,
+                                )
+                            }
+                        }
+
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            when (state.destination) {
+                                StudioDestination.LIBRARY -> LibraryHomeContent(
+                                    state = state,
+                                    vm = vm,
+                                    onApplyDone = onBack,
+                                    onPickFiles = { pickFilesLauncher.launch(arrayOf("*/*")) },
+                                )
+                                StudioDestination.BUILDER -> LookBuilderContent(
+                                    state = state,
+                                    vm = vm,
+                                    onAppliedToCamera = onBack,
+                                )
+                                StudioDestination.IMPORTER -> LutImporterContent(
+                                    state = state,
+                                    vm = vm,
+                                    onPickFiles = { pickFilesLauncher.launch(arrayOf("*/*")) },
+                                )
+                                StudioDestination.EXPORTER -> LutExporterContent(
+                                    state = state,
+                                    vm = vm,
+                                )
+                                StudioDestination.COMMUNITY -> CommunityBrowserContent(
+                                    state = state,
+                                    vm = vm,
+                                )
+                            }
+                        }
+                    }
+
+                    // LUT Details & Metadata Edit Sheet (Section 9)
+                    state.detailsLut?.let { item ->
+                        LutDetailsDialog(
+                            item = item,
+                            onDismiss = { vm.openDetails(null) },
+                            onSave = { title, folder, tags, space, color ->
+                                vm.updateLutDetails(item, title, folder, tags, space, color)
+                            },
+                            onExport = {
+                                vm.openDetails(null)
+                                vm.setExportSourceLutId(item.id)
+                                vm.setDestination(StudioDestination.EXPORTER)
+                            },
+                            onDelete = { vm.deleteLut(item) },
+                        )
+                    }
+                }
             }
         }
-
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            when (state.destination) {
-                StudioDestination.LIBRARY -> LibraryHomeContent(
-                    state = state,
-                    vm = vm,
-                    onApplyDone = onBack,
-                    onPickFiles = { pickFilesLauncher.launch(arrayOf("*/*")) },
-                )
-                StudioDestination.BUILDER -> LookBuilderContent(
-                    state = state,
-                    vm = vm,
-                    onAppliedToCamera = onBack,
-                )
-                StudioDestination.IMPORTER -> LutImporterContent(
-                    state = state,
-                    vm = vm,
-                    onPickFiles = { pickFilesLauncher.launch(arrayOf("*/*")) },
-                )
-                StudioDestination.EXPORTER -> LutExporterContent(
-                    state = state,
-                    vm = vm,
-                )
-                StudioDestination.COMMUNITY -> CommunityBrowserContent(
-                    state = state,
-                    vm = vm,
-                )
-            }
-        }
-    }
-
-    // LUT Details & Metadata Edit Sheet (Section 9)
-    state.detailsLut?.let { item ->
-        LutDetailsDialog(
-            item = item,
-            onDismiss = { vm.openDetails(null) },
-            onSave = { title, folder, tags, space, color ->
-                vm.updateLutDetails(item, title, folder, tags, space, color)
-            },
-            onExport = {
-                vm.openDetails(null)
-                vm.setExportSourceLutId(item.id)
-                vm.setDestination(StudioDestination.EXPORTER)
-            },
-            onDelete = { vm.deleteLut(item) },
-        )
     }
 }
 
@@ -317,9 +338,16 @@ private fun LibraryHomeContent(
                     onValueChange = vm::setSearchQuery,
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    placeholder = { Text("Search templates, LUTs, tags, authors…") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    placeholder = { Text("Search templates, LUTs, tags, authors…", color = Color.White.copy(alpha = 0.6f)) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = Color.White.copy(alpha = 0.8f)) },
                     shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        cursorColor = LumenColors.Gold,
+                        focusedBorderColor = LumenColors.Gold,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.32f),
+                    ),
                 )
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()),

@@ -33,11 +33,12 @@ class GpuImageProcessor(
 ) : ImageProcessor {
 
     override suspend fun process(input: File, output: File, look: LookState, options: ProcessOptions) {
-        val maxGpu = gpu.queryMaxSize()
-        val bitmap = decodeUpright(input, minOf(options.maxLongEdge, maxGpu), options)
         val hasCustom3DLut = com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry.current
             ?.let { it.isValid && it.intensity > 0.001f } == true
-        val processed = if (look.isIdentity && !hasCustom3DLut) bitmap else gpu.render(bitmap, look, heavyShaders())
+        val needsGpu = !look.isIdentity || hasCustom3DLut
+        val maxEdge = if (needsGpu) minOf(options.maxLongEdge, gpu.queryMaxSize()) else options.maxLongEdge
+        val bitmap = decodeUpright(input, maxEdge, options)
+        val processed = if (!needsGpu) bitmap else gpu.render(bitmap, look, heavyShaders())
         if (processed !== bitmap) bitmap.recycle()
         withContext(Dispatchers.IO) {
             output.outputStream().use { processed.compress(Bitmap.CompressFormat.JPEG, options.jpegQuality.coerceIn(1, 100), it) }

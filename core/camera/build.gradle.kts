@@ -36,4 +36,5 @@ dependencies {
     implementation(libs.androidx.camera.extensions)
     implementation(libs.androidx.concurrent.futures.ktx)
     implementation(libs.androidx.exifinterface)
+    testImplementation(libs.junit)
 }

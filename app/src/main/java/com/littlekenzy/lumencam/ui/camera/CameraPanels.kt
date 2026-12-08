@@ -286,12 +286,12 @@ fun AdjustPanel(
             LabeledSlider("Highlight tint", a.highlightTint, { onAdjust(a.copy(highlightTint = it)) }, tintLabel(a.highlightTint, "Cool", "Gold"), onReset = { onAdjust(a.copy(highlightTint = 0f)) })
             LabeledSlider("Fade", a.fade, { onAdjust(a.copy(fade = it)) }, pct(a.fade), range = 0f..1f, onReset = { onAdjust(a.copy(fade = 0f)) })
             LabeledSlider("Vignette", a.vignette, { onAdjust(a.copy(vignette = it)) }, pct(a.vignette), range = 0f..1f, onReset = { onAdjust(a.copy(vignette = 0f)) })
+            LabeledSlider("Sharpen", a.sharpen, { onAdjust(a.copy(sharpen = it)) }, pct(a.sharpen), range = 0f..1f, onReset = { onAdjust(a.copy(sharpen = 0f)) })
             if (heavyAvailable) {
                 LabeledSlider("Grain", a.grain, { onAdjust(a.copy(grain = it)) }, pct(a.grain), range = 0f..1f, onReset = { onAdjust(a.copy(grain = 0f)) })
-                LabeledSlider("Sharpen", a.sharpen, { onAdjust(a.copy(sharpen = it)) }, pct(a.sharpen), range = 0f..1f, onReset = { onAdjust(a.copy(sharpen = 0f)) })
             } else {
                 Text(
-                    "Grain & sharpen are disabled on this quality tier to keep the preview smooth.",
+                    "Film grain is disabled on this quality tier to keep the preview smooth.",
                     style = MaterialTheme.typography.bodySmall,
                     color = LocalGlassStyle.current.contentMuted,
                 )

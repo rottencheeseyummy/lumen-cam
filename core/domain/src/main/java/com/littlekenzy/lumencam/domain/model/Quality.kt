@@ -41,7 +41,7 @@ data class QualityProfile(
                 histogram = false,
                 maxVideoLongEdge = 1280,
                 allow60FpsVideo = false,
-                maxProcessLongEdge = 2560,
+                maxProcessLongEdge = 4096,
             )
             DeviceTier.MID -> QualityProfile(
                 tier = tier,
@@ -55,7 +55,7 @@ data class QualityProfile(
                 histogram = true,
                 maxVideoLongEdge = 3840,
                 allow60FpsVideo = true,
-                maxProcessLongEdge = 4096,
+                maxProcessLongEdge = 6144,
             )
             DeviceTier.HIGH -> QualityProfile(
                 tier = tier,

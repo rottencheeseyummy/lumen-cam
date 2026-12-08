@@ -2,10 +2,13 @@ package com.littlekenzy.lumencam.camera.util
 
 import android.hardware.camera2.params.RggbChannelVector
 import android.util.Range
+import android.util.Size
 import android.view.Surface
 import com.littlekenzy.lumencam.domain.model.IntSpan
+import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /** Shared helpers for both camera backends. */
 object CameraMath {
@@ -60,6 +63,86 @@ object CameraMath {
     }
 
     fun IntSpan.toRange(): Range<Int> = Range(lower, upper)
+
+    /**
+     * Ranks still JPEG resolutions so photos NEVER collapse to low-res 1080p/720p when the
+     * user selects 16:9 or Full on an OEM HAL whose full sensor resolution is only exposed in 4:3.
+     *
+     * Rule:
+     *  - If the largest size matching [targetAspect] (within 4%) has at least 55% of the sensor's
+     *    maximum JPEG pixel area (e.g. 4000×2250 = 9 MP vs 4000×3000 = 12 MP -> 75%), prefer
+     *    high-res aspect-matching sizes first (largest -> smallest), followed by the rest.
+     *  - Otherwise (e.g. HAL only exposes 1920×1080 = 2 MP for 16:9 while offering 4000×3000 =
+     *    12 MP in 4:3), put full-sensor high-res sizes first so capture stays razor sharp and
+     *    post-processing cleanly crops to the requested aspect ratio.
+     */
+    fun rankStillSizes(
+        sizes: List<Pair<Int, Int>>,
+        targetAspect: Float,
+        minAreaFraction: Float = 0.55f,
+    ): List<Pair<Int, Int>> {
+        if (sizes.size <= 1) return sizes
+        fun area(s: Pair<Int, Int>) = s.first.toLong() * s.second.toLong()
+        fun ratio(s: Pair<Int, Int>): Float {
+            val lo = minOf(s.first, s.second).coerceAtLeast(1)
+            val hi = maxOf(s.first, s.second)
+            return hi.toFloat() / lo.toFloat()
+        }
+        val maxArea = sizes.maxOf { area(it) }.coerceAtLeast(1L)
+        val minAcceptable = (maxArea * minAreaFraction).toLong()
+        val matchingHighRes = sizes
+            .filter { abs(ratio(it) - targetAspect) / targetAspect <= 0.04f && area(it) >= minAcceptable }
+            .sortedByDescending { area(it) }
+        val remaining = sizes
+            .filterNot { it in matchingHighRes }
+            .sortedWith(
+                compareByDescending<Pair<Int, Int>> { area(it) }
+                    .thenBy { abs(ratio(it) - targetAspect) },
+            )
+        return matchingHighRes + remaining
+    }
+
+    /** Convenience overload for Android [Size] lists (CameraX ResolutionFilter / Camera2). */
+    fun rankStillAndroidSizes(sizes: List<Size>, targetAspect: Float): List<Size> {
+        if (sizes.size <= 1) return sizes
+        val ranked = rankStillSizes(sizes.map { it.width to it.height }, targetAspect)
+        val byDim = sizes.groupBy { it.width to it.height }
+        val out = ArrayList<Size>(sizes.size)
+        val seen = HashSet<Pair<Int, Int>>(sizes.size)
+        for (dim in ranked) {
+            if (seen.add(dim)) byDim[dim]?.let { out.addAll(it) }
+        }
+        return out
+    }
+
+    /**
+     * Computes a Camera2 active-array metering rectangle `[left, top, width, height]` from
+     * normalized preview buffer coordinates `(bufferX, bufferY)`, accounting for digital zoom
+     * and clamping strictly inside `[0..activeW, 0..activeH]` so HALs never reject out-of-bounds
+     * AF/AE regions.
+     */
+    fun computeMeteringRect(
+        activeW: Int,
+        activeH: Int,
+        bufferX: Float,
+        bufferY: Float,
+        zoomRatio: Float = 1f,
+        boxFraction: Float = 0.08f,
+    ): IntArray {
+        val w = activeW.coerceAtLeast(2)
+        val h = activeH.coerceAtLeast(2)
+        val z = zoomRatio.coerceAtLeast(1f)
+        val cropW = (w / z).coerceAtLeast(2f)
+        val cropH = (h / z).coerceAtLeast(2f)
+        val cropLeft = (w - cropW) * 0.5f
+        val cropTop = (h - cropH) * 0.5f
+        val cx = cropLeft + bufferX.coerceIn(0f, 1f) * cropW
+        val cy = cropTop + bufferY.coerceIn(0f, 1f) * cropH
+        val box = (minOf(cropW, cropH) * boxFraction.coerceIn(0.03f, 0.35f)).roundToInt().coerceIn(2, minOf(w, h))
+        val left = (cx - box * 0.5f).roundToInt().coerceIn(0, (w - box).coerceAtLeast(0))
+        val top = (cy - box * 0.5f).roundToInt().coerceIn(0, (h - box).coerceAtLeast(0))
+        return intArrayOf(left, top, box, box)
+    }
 
     /**
      * Approximate per-channel white balance gains for a colour temperature (Kelvin), from the

@@ -73,6 +73,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlin.math.roundToInt
 
@@ -224,7 +225,8 @@ class CameraViewModel @Inject constructor(
                 if (before.settings.aspectRatio != s.aspectRatio || before.quality != after.quality ||
                     before.settings.saveRawWithJpeg != s.saveRawWithJpeg || before.settings.preferCamera2 != s.preferCamera2 ||
                     before.settings.videoResolution != s.videoResolution || before.settings.videoFps != s.videoFps ||
-                    before.settings.stabilization != s.stabilization || before.settings.livePhoto != s.livePhoto
+                    before.settings.stabilization != s.stabilization || before.settings.livePhoto != s.livePhoto ||
+                    before.settings.jpegQuality != s.jpegQuality
                 ) requestBind()
                 updateLivePhoto()
             }
@@ -398,6 +400,7 @@ class CameraViewModel @Inject constructor(
             useExtensions = flags.cameraXExtensions,
             hdr = st.hdr,
             livePhoto = st.mode == CaptureMode.PHOTO && st.settings.livePhoto && st.quality.livePhoto,
+            jpegQuality = st.settings.jpegQuality,
         )
     }
 
@@ -530,6 +533,7 @@ class CameraViewModel @Inject constructor(
     fun onZoomTo(ratio: Float) = onZoomBy(ratio / _state.value.zoom)
 
     fun onTapToFocus(viewX: Float, viewY: Float) {
+        val prevEv = _state.value.manual.evIndex
         val (bx, by) = renderer.viewToBuffer(viewX, viewY)
         controller?.focusAndMeter(bx, by, lock = false)
         _state.update {
@@ -541,11 +545,12 @@ class CameraViewModel @Inject constructor(
                 look = if (it.mode == CaptureMode.PORTRAIT) it.look.copy(portrait = it.look.portrait.copy(focusX = viewX, focusY = viewY)) else it.look,
             )
         }
-        controller?.setManualSettings(_state.value.manual)
+        if (prevEv != 0) controller?.setManualSettings(_state.value.manual)
     }
 
     /** Long-press on the viewfinder: meters onto the tapped spot and locks AE/AF there. */
     fun onLongPressLock(viewX: Float, viewY: Float) {
+        val prevEv = _state.value.manual.evIndex
         val (bx, by) = renderer.viewToBuffer(viewX, viewY)
         controller?.focusAndMeter(bx, by, lock = true)
         _state.update {
@@ -557,7 +562,7 @@ class CameraViewModel @Inject constructor(
                 look = if (it.mode == CaptureMode.PORTRAIT) it.look.copy(portrait = it.look.portrait.copy(focusX = viewX, focusY = viewY)) else it.look,
             )
         }
-        controller?.setManualSettings(_state.value.manual)
+        if (prevEv != 0) controller?.setManualSettings(_state.value.manual)
         _events.tryEmit(CameraEvent.LightHaptic(strong = true))
     }
 
@@ -885,8 +890,15 @@ class CameraViewModel @Inject constructor(
         if (st.capturing && !fromBurst) return
         val liveActive = !fromBurst && live.isArmed.value
         _state.update { it.copy(capturing = true, liveCapturing = liveActive) }
-        _events.tryEmit(CameraEvent.ShutterFeedback)
-        renderer.triggerShutterFlash()
+        // Fire shutter sound/haptic/blink at the exact moment sensor exposure starts (after AF
+        // settles) so the user never moves/lowers the phone mid-exposure from a premature click.
+        val feedbackFired = AtomicBoolean(false)
+        val emitShutterFeedback = {
+            if (feedbackFired.compareAndSet(false, true)) {
+                _events.tryEmit(CameraEvent.ShutterFeedback)
+                renderer.triggerShutterFlash()
+            }
+        }
         try {
             val saved = capturePhoto(
                 controller = c,
@@ -896,6 +908,7 @@ class CameraViewModel @Inject constructor(
                     captureRaw = c.backend == CameraBackend.CAMERA2 && st.settings.saveRawWithJpeg,
                     jpegQuality = st.settings.jpegQuality,
                     burst = fromBurst,
+                    onCaptureStarted = emitShutterFeedback,
                 ),
                 look = st.look.copy(portrait = st.effectiveLook().portrait),
                 settings = st.settings,
@@ -905,6 +918,7 @@ class CameraViewModel @Inject constructor(
                 liveRecorder = if (liveActive) live else null,
                 flash = st.flash,
             )
+            emitShutterFeedback()
             if (!fromBurst) {
                 showQuickErasePreview(saved.uri)
                 val activeId = st.settings.activeLutStudioTemplateId

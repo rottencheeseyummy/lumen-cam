@@ -83,6 +83,8 @@ data class SessionConfig(
     val hdr: Boolean = false,
     /** Keep a smooth 30–60 fps AE floor in Photo mode when Live Photo is armed. */
     val livePhoto: Boolean = false,
+    /** Hardware JPEG encoder quality (70..100) for CameraX ImageCapture. */
+    val jpegQuality: Int = 95,
 )
 
 data class PhotoRequest(
@@ -96,4 +98,6 @@ data class PhotoRequest(
     val captureRaw: Boolean,
     val jpegQuality: Int,
     val burst: Boolean = false,
+    /** Invoked at the exact moment sensor still exposure starts (after AF convergence). */
+    val onCaptureStarted: (() -> Unit)? = null,
 )

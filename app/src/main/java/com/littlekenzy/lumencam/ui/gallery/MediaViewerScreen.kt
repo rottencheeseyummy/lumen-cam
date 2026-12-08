@@ -58,6 +58,9 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
+import coil.size.Scale
 import com.littlekenzy.lumencam.designsystem.components.Badge
 import com.littlekenzy.lumencam.designsystem.components.GlassIconButton
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
@@ -287,8 +290,20 @@ private fun ZoomablePhoto(
             .transformable(transform, canPan = { scale > 1f }),
         contentAlignment = Alignment.Center,
     ) {
+        val viewerContext = LocalContext.current
+        // Decode up to 4096px native resolution instead of screen viewport size (~1080px) so
+        // zooming 2.5x-6x onto small text/numbers stays crisp instead of stretching a thumbnail.
+        val fullResRequest = remember(item.uri) {
+            ImageRequest.Builder(viewerContext)
+                .data(item.uri)
+                .size(4096, 4096)
+                .scale(Scale.FIT)
+                .precision(Precision.INEXACT)
+                .crossfade(false)
+                .build()
+        }
         AsyncImage(
-            model = item.uri,
+            model = fullResRequest,
             contentDescription = item.displayName,
             contentScale = ContentScale.Fit,
             modifier = Modifier

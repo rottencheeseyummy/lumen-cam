@@ -286,7 +286,7 @@ void main() {
         }
     }
 
-#ifdef HEAVY
+    // Unsharp-mask sharpening (runs on all tiers whenever uSharpen > 0; zero cost at 0.0)
     if (uSharpen > 0.0) {
         vec3 n = sampleInput(vTex + vec2(uInputTexel.x, 0.0))
                + sampleInput(vTex - vec2(uInputTexel.x, 0.0))
@@ -295,7 +295,6 @@ void main() {
         vec3 detail = clamp(c - n * 0.25, vec3(-0.14), vec3(0.24));
         c = clamp(c + detail * uSharpen * 1.5, 0.0, 1.0);
     }
-#endif
 
     // Linear-light exposure with C1-continuous photographic highlight shoulder
     if (uExposure != 0.0) {

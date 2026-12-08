@@ -61,6 +61,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
@@ -114,6 +115,7 @@ class Camera2Controller(
     @Volatile private var effectiveTargetFps = 30
     @Volatile private var displayRotation = Surface.ROTATION_0
     @Volatile private var lastAeState: Int? = null
+    @Volatile private var lastAfState: Int? = null
     @Volatile private var aeAfLocked = false
     @Volatile private var evRelockTemporarilyUnlocked = false
     private var meteringRegion: MeteringRectangle? = null
@@ -167,7 +169,9 @@ class Camera2Controller(
             )
 
             if (!config.mode.isVideo) {
-                val jpegSize = chooseSize(map.getOutputSizes(ImageFormat.JPEG), aspect, Int.MAX_VALUE)
+                val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
+                val jpegSize = CameraMath.rankStillAndroidSizes(jpegSizes, aspect).firstOrNull()
+                    ?: chooseSize(map.getOutputSizes(ImageFormat.JPEG), aspect, Int.MAX_VALUE)
                 jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
                 if (config.captureRaw && caps?.supportsRaw == true) {
                     map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }?.let {
@@ -264,6 +268,8 @@ class Camera2Controller(
         pendingLockRunnable = null
         aeAfLocked = false
         evRelockTemporarilyUnlocked = false
+        lastAeState = null
+        lastAfState = null
         runCatching { session?.close() }
         runCatching { device?.close() }
         runCatching { jpegReader?.close() }
@@ -488,6 +494,32 @@ class Camera2Controller(
 
         applyZoom(b, ch, c)
 
+        if (still) {
+            // Request full-detail hardware ISP sharpening, noise reduction, shading & aberration
+            // correction for crisp fine text and edges.
+            val edgeModes = ch.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
+            if (CameraMetadata.EDGE_MODE_HIGH_QUALITY in edgeModes) {
+                b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+            }
+            val nrModes = ch.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
+            if (CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY in nrModes) {
+                b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            }
+            val shadingModes = ch.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: intArrayOf()
+            if (CameraMetadata.SHADING_MODE_HIGH_QUALITY in shadingModes) {
+                b.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+            }
+            val aberrationModes = ch.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: intArrayOf()
+            if (CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY in aberrationModes) {
+                b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+            }
+        }
+        if (!cfg.mode.isVideo) {
+            val antibanding = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: intArrayOf()
+            if (CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO in antibanding) {
+                b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+            }
+        }
         if (!still && c != null) {
             val hsRange = highSpeedRange
             if (hsRange != null) {
@@ -561,6 +593,8 @@ class Camera2Controller(
     private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             lastAeState = result.get(CaptureResult.CONTROL_AE_STATE)
+            val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+            lastAfState = afState
             val now = System.currentTimeMillis()
             if (now - lastExposureUpdate < 200) return
             lastExposureUpdate = now
@@ -568,7 +602,7 @@ class Camera2Controller(
                 iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
                 exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
                 focusDistanceDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE),
-                afLocked = result.get(CaptureResult.CONTROL_AF_STATE) == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
+                afLocked = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
                 rollingShutterSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
             )
         }
@@ -603,6 +637,10 @@ class Camera2Controller(
             delay(180)
         }
 
+        val didLockAf = if (!request.burst && manual.focusDiopters == null && !aeAfLocked && (caps?.minFocusDistanceDiopters ?: 0f) > 0f) {
+            runAfConvergenceIfNeeded(sess, h)
+        } else false
+
         val needsPrecapture = caps?.hasFlash == true && (flash == FlashMode.AUTO || flash == FlashMode.ON) &&
             !(caps?.supportsManualExposure == true && (manual.iso != null || manual.exposureTimeNs != null))
         if (needsPrecapture) runPrecapture(sess, h)
@@ -624,15 +662,21 @@ class Camera2Controller(
         val jpegImage = CompletableDeferred<Image>()
         val rawImage = CompletableDeferred<Image>()
         val result = CompletableDeferred<TotalCaptureResult>()
+        val startedNotified = AtomicBoolean(false)
         jpeg.setOnImageAvailableListener({ r -> r.acquireNextImage()?.let { if (!jpegImage.complete(it)) it.close() } }, h)
         raw?.setOnImageAvailableListener({ r -> r.acquireNextImage()?.let { if (!rawImage.complete(it)) it.close() } }, h)
 
         sess.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
-            override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, r: TotalCaptureResult) {
+            override fun onCaptureStarted(session: CameraCaptureSession, request2: CaptureRequest, timestamp: Long, frameNumber: Long) {
+                if (startedNotified.compareAndSet(false, true)) request.onCaptureStarted?.invoke()
+            }
+
+            override fun onCaptureCompleted(session: CameraCaptureSession, request2: CaptureRequest, r: TotalCaptureResult) {
+                if (startedNotified.compareAndSet(false, true)) request.onCaptureStarted?.invoke()
                 result.complete(r)
             }
 
-            override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            override fun onCaptureFailed(session: CameraCaptureSession, request2: CaptureRequest, failure: CaptureFailure) {
                 result.completeExceptionally(CameraOperationException("The capture failed (reason ${failure.reason})."))
                 jpegImage.completeExceptionally(CameraOperationException("The capture failed."))
                 rawImage.completeExceptionally(CameraOperationException("The capture failed."))
@@ -675,12 +719,57 @@ class Camera2Controller(
             rawFile?.delete()
             throw (t as? CameraOperationException) ?: CameraOperationException("Photo capture failed: ${t.message}", t)
         } finally {
-            if (needsPrecapture || instantFlash) {
+            if (didLockAf) {
+                previewBuilder?.let { pb ->
+                    runCatching {
+                        pb.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
+                        sess.capture(pb.build(), previewCallback, h)
+                        pb.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+                    }
+                }
+            }
+            if (needsPrecapture || instantFlash || didLockAf) {
                 previewBuilder?.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
                 refreshRepeating()
             }
         }
         CapturedPhoto(jpegFile = jpegFile, rawFile = rawFile, timestampMs = ts, facing = cfg.lens.facing)
+    }
+
+    /**
+     * Ensures AF has settled before firing TEMPLATE_STILL_CAPTURE.
+     * Returns `true` if an explicit AF lock trigger was sent and must be cancelled after capture.
+     */
+    private suspend fun runAfConvergenceIfNeeded(sess: CameraCaptureSession, h: Handler): Boolean {
+        fun isFocused(s: Int?) =
+            s == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || s == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+        fun isScanning(s: Int?) =
+            s == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN || s == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
+
+        if (isFocused(lastAfState)) return false
+        if (isScanning(lastAfState)) {
+            val scanDeadline = System.currentTimeMillis() + 600L
+            while (System.currentTimeMillis() < scanDeadline && isScanning(lastAfState)) {
+                delay(25)
+            }
+            if (isFocused(lastAfState)) return false
+        }
+        val b = previewBuilder ?: return false
+        runCatching {
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
+            sess.capture(b.build(), previewCallback, h)
+            b.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+        }.onFailure { return false }
+        val lockDeadline = System.currentTimeMillis() + 850L
+        delay(50)
+        while (System.currentTimeMillis() < lockDeadline) {
+            val s = lastAfState
+            if (s == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED || s == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
+                break
+            }
+            delay(25)
+        }
+        return true
     }
 
     /** Standard AE precapture metering sequence so flash exposures are correct. */
@@ -729,13 +818,16 @@ class Camera2Controller(
             aeAfLocked = false
             evRelockTemporarilyUnlocked = false
 
-            val cx = (bufferX * active.width()).toInt()
-            val cy = (bufferY * active.height()).toInt()
-            val half = (minOf(active.width(), active.height()) * 0.06f).toInt()
+            val rect = CameraMath.computeMeteringRect(
+                activeW = active.width(),
+                activeH = active.height(),
+                bufferX = bufferX,
+                bufferY = bufferY,
+                zoomRatio = zoom,
+                boxFraction = 0.08f,
+            )
             meteringRegion = MeteringRectangle(
-                (cx - half).coerceIn(0, active.width() - 1),
-                (cy - half).coerceIn(0, active.height() - 1),
-                half * 2, half * 2, MeteringRectangle.METERING_WEIGHT_MAX - 1,
+                rect[0], rect[1], rect[2], rect[3], MeteringRectangle.METERING_WEIGHT_MAX - 1,
             )
             runCatching {
                 applyCommon(b, still = false)

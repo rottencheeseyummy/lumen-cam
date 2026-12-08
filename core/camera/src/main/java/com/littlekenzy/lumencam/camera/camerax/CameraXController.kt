@@ -3,6 +3,8 @@ package com.littlekenzy.lumencam.camera.camerax
 import android.annotation.SuppressLint
 import android.content.Context
 import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
@@ -73,6 +75,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -122,6 +125,8 @@ class CameraXController(
     private var hasManualInterop = false
     private var lastMeterPoint: Pair<Float, Float>? = null
     private var aeLockJob: Job? = null
+    private var lastAppliedEvIndex: Int? = null
+    @Volatile private var lastAfState: Int? = null
     @Volatile private var displayRotation = android.view.Surface.ROTATION_0
 
     override fun setDisplayRotation(surfaceRotation: Int) {
@@ -182,6 +187,8 @@ class CameraXController(
             evRelockTemporarilyUnlocked = false
             hasManualInterop = false
             lastMeterPoint = null
+            lastAppliedEvIndex = null
+            lastAfState = null
             flash = config.flash
             applyFlash()
             applyManual(manual)
@@ -224,6 +231,7 @@ class CameraXController(
 
         val extender = Camera2Interop.Extender(previewBuilder)
         extender.setSessionCaptureCallback(exposureCallback)
+        val ch = if (tuned) characteristicsFor(config.lens.cameraId) else null
         if (tuned && caps != null) {
             val fpsRange = when (config.mode) {
                 CaptureMode.NIGHT -> CameraMath.pickFpsRange(caps.aeFpsRanges, 30, lowLight = true)
@@ -245,6 +253,18 @@ class CameraXController(
                     CaptureRequest.CONTROL_CAPTURE_INTENT,
                     CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD,
                 )
+            } else {
+                // Enable 50/60 Hz antibanding for backlit laptop screens / indoor lighting.
+                // (Never set CONTROL_AF_MODE via Camera2Interop.Extender — ALWAYS_OVERRIDE would
+                // clobber FocusMeteringControl tap-to-focus and Pro manual focus; CameraX already
+                // defaults still sessions to CONTROL_AF_MODE_CONTINUOUS_PICTURE.)
+                val antibanding = ch?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: intArrayOf()
+                if (CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO in antibanding) {
+                    extender.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                        CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO,
+                    )
+                }
             }
             // Hardware Preview EIS + OIS for STANDARD: on Android 13+ (API 33+), PREVIEW_STABILIZATION
             // actually stabilizes the Preview SurfaceTexture stream that our GL recorder captures.
@@ -284,19 +304,57 @@ class CameraXController(
         val useCases = mutableListOf<UseCase>(pv)
         imageCapture = null
         if (!config.mode.isVideo) {
+            val targetAspectFloat = if (ratio == AspectRatio.RATIO_16_9) 16f / 9f else 4f / 3f
             val captureSelector = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(aspectStrategy)
                 .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                .setResolutionFilter { sizes, _ -> CameraMath.rankStillAndroidSizes(sizes, targetAspectFloat) }
                 .build()
-            val ic = ImageCapture.Builder()
-                .setCaptureMode(
-                    if (config.mode == CaptureMode.PHOTO) ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                    else ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY,
-                )
+            val icBuilder = ImageCapture.Builder()
+                // Always maximize still image quality: enables CameraX AfTask + full OEM multi-frame
+                // ISP detail/sharpening instead of MINIMIZE_LATENCY's skipped AF & fast single-frame path.
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setResolutionSelector(captureSelector)
                 .setTargetRotation(displayRotation)
-                .setJpegQuality(95)
-                .build()
+                .setJpegQuality(config.jpegQuality.coerceIn(70, 100))
+            if (tuned && caps != null) {
+                val icExt = Camera2Interop.Extender(icBuilder)
+                val edgeModes = ch?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: intArrayOf()
+                if (CameraMetadata.EDGE_MODE_HIGH_QUALITY in edgeModes) {
+                    icExt.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+                }
+                val nrModes = ch?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: intArrayOf()
+                if (CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY in nrModes) {
+                    icExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                }
+                val shadingModes = ch?.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: intArrayOf()
+                if (CameraMetadata.SHADING_MODE_HIGH_QUALITY in shadingModes) {
+                    icExt.setCaptureRequestOption(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+                }
+                val aberrationModes = ch?.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: intArrayOf()
+                if (CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY in aberrationModes) {
+                    icExt.setCaptureRequestOption(
+                        CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                        CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY,
+                    )
+                }
+                val antibanding = ch?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: intArrayOf()
+                if (CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO in antibanding) {
+                    icExt.setCaptureRequestOption(
+                        CaptureRequest.CONTROL_AE_ANTIBANDING_MODE,
+                        CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO,
+                    )
+                }
+                if (caps.supportsOis) {
+                    val wantOis = config.stabilization != StabilizationMode.OFF
+                    icExt.setCaptureRequestOption(
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        if (wantOis) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                        else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+                    )
+                }
+            }
+            val ic = icBuilder.build()
             imageCapture = ic
             useCases.add(ic)
         }
@@ -323,6 +381,8 @@ class CameraXController(
 
     private val exposureCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+            lastAfState = afState
             val now = System.currentTimeMillis()
             if (now - lastExposureUpdate < 200) return
             lastExposureUpdate = now
@@ -330,11 +390,16 @@ class CameraXController(
                 iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
                 exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
                 focusDistanceDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE),
-                afLocked = result.get(CaptureResult.CONTROL_AF_STATE) == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
+                afLocked = afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
                 rollingShutterSkewNs = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW),
             )
         }
     }
+
+    private fun characteristicsFor(cameraId: String): CameraCharacteristics? = runCatching {
+        val mgr = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        mgr.getCameraCharacteristics(cameraId)
+    }.getOrNull()
 
     private fun observeState(cam: Camera, config: SessionConfig, ext: String?) {
         stateObserver?.let { camera?.cameraInfo?.cameraState?.removeObserver(it) }
@@ -365,6 +430,8 @@ class CameraXController(
         aeAfLocked = false
         evRelockTemporarilyUnlocked = false
         lastMeterPoint = null
+        lastAppliedEvIndex = null
+        lastAfState = null
         stateObserver?.let { camera?.cameraInfo?.cameraState?.removeObserver(it) }
         stateObserver = null
         owner.pause()
@@ -390,6 +457,11 @@ class CameraXController(
             delay(180)
         }
 
+        // Ensure autofocus has actually locked on close/detailed subjects (e.g. text/numbers on
+        // a laptop screen) before taking the still. Zero wait when AF is already focused.
+        val caps = capabilitiesProvider(cfg.lens.cameraId)
+        ensureAutofocusReady(cam, preview, caps, request.burst)
+
         ic.flashMode = when (flash) {
             FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
             FlashMode.ON -> ImageCapture.FLASH_MODE_ON
@@ -400,10 +472,16 @@ class CameraXController(
         val options = ImageCapture.OutputFileOptions.Builder(file)
             .setMetadata(ImageCapture.Metadata().apply { isReversedHorizontal = false })
             .build()
+        val startedNotified = AtomicBoolean(false)
         try {
             suspendCancellableCoroutine { cont ->
                 ic.takePicture(options, captureExecutor, object : ImageCapture.OnImageSavedCallback {
+                    override fun onCaptureStarted() {
+                        if (startedNotified.compareAndSet(false, true)) request.onCaptureStarted?.invoke()
+                    }
+
                     override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                        if (startedNotified.compareAndSet(false, true)) request.onCaptureStarted?.invoke()
                         cont.resume(Unit)
                     }
 
@@ -419,6 +497,50 @@ class CameraXController(
             }
         }
         CapturedPhoto(jpegFile = file, rawFile = null, timestampMs = ts, facing = cfg.lens.facing)
+    }
+
+    /**
+     * Prevents out-of-focus still captures when continuous AF is mid-scan or settled unfocused
+     * (common on backlit screens and close-up text). Returns immediately with 0 ms overhead if
+     * the lens is already focused, locked by user, manual-focus, fixed-focus, or in burst mode.
+     */
+    private suspend fun ensureAutofocusReady(
+        cam: Camera?,
+        pv: Preview?,
+        caps: CameraCapabilities?,
+        burst: Boolean,
+    ) {
+        if (burst || cam == null || pv == null || aeAfLocked || manual.focusDiopters != null) return
+        if ((caps?.minFocusDistanceDiopters ?: 0f) <= 0f) return
+
+        fun isFocused(s: Int?) =
+            s == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED || s == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+
+        fun isScanning(s: Int?) =
+            s == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN || s == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN
+
+        if (isFocused(lastAfState)) return
+
+        if (isScanning(lastAfState)) {
+            val deadline = System.currentTimeMillis() + 600L
+            while (System.currentTimeMillis() < deadline && isScanning(lastAfState)) {
+                delay(25)
+            }
+            if (isFocused(lastAfState)) return
+        }
+
+        // AF is INACTIVE, PASSIVE_UNFOCUSED, or NOT_FOCUSED_LOCKED: trigger a crisp AF-only sweep
+        // (FLAG_AF only so good exposure is untouched) before releasing the shutter.
+        runCatching {
+            val pt = lastMeterPoint ?: (0.5f to 0.5f)
+            val afPoint = SurfaceOrientedMeteringPointFactory(1f, 1f, pv).createPoint(pt.first, pt.second, 0.08f)
+            val action = FocusMeteringAction.Builder(afPoint, FocusMeteringAction.FLAG_AF)
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+            if (cam.cameraInfo.isFocusMeteringSupported(action)) {
+                withTimeoutOrNull(850L) { cam.cameraControl.startFocusAndMetering(action).await() }
+            }
+        }.onFailure { Log.w(TAG, "pre-capture AF sweep failed", it) }
     }
 
     private fun captureMessage(e: ImageCaptureException) = when (e.imageCaptureError) {
@@ -445,8 +567,13 @@ class CameraXController(
         aeAfLocked = false
         applyManual(manual)
         runCatching {
-            val point = SurfaceOrientedMeteringPointFactory(1f, 1f, pv).createPoint(bufferX, bufferY)
-            val builder = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+            val factory = SurfaceOrientedMeteringPointFactory(1f, 1f, pv)
+            // Tight 8% AF spot locks accurately onto small text/numbers instead of background walls,
+            // while a wider 16% AE box keeps scene exposure smooth.
+            val afPoint = factory.createPoint(bufferX, bufferY, 0.08f)
+            val aePoint = factory.createPoint(bufferX, bufferY, 0.16f)
+            val builder = FocusMeteringAction.Builder(afPoint, FocusMeteringAction.FLAG_AF)
+                .addPoint(aePoint, FocusMeteringAction.FLAG_AE)
             if (lock) {
                 builder.disableAutoCancel()
             } else {
@@ -479,8 +606,11 @@ class CameraXController(
             val pt = lastMeterPoint ?: (0.5f to 0.5f)
             if (pv != null) {
                 runCatching {
-                    val point = SurfaceOrientedMeteringPointFactory(1f, 1f, pv).createPoint(pt.first, pt.second)
-                    val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                    val factory = SurfaceOrientedMeteringPointFactory(1f, 1f, pv)
+                    val afPoint = factory.createPoint(pt.first, pt.second, 0.08f)
+                    val aePoint = factory.createPoint(pt.first, pt.second, 0.16f)
+                    val action = FocusMeteringAction.Builder(afPoint, FocusMeteringAction.FLAG_AF)
+                        .addPoint(aePoint, FocusMeteringAction.FLAG_AE)
                         .disableAutoCancel()
                         .build()
                     if (cam.cameraInfo.isFocusMeteringSupported(action)) {
@@ -547,7 +677,11 @@ class CameraXController(
         val caps = config?.let { capabilitiesProvider(it.lens.cameraId) }
         val evRange = cam.cameraInfo.exposureState.exposureCompensationRange
         if (cam.cameraInfo.exposureState.isExposureCompensationSupported) {
-            cam.cameraControl.setExposureCompensationIndex(s.evIndex.coerceIn(evRange.lower, evRange.upper))
+            val clampedEv = s.evIndex.coerceIn(evRange.lower, evRange.upper)
+            if (clampedEv != lastAppliedEvIndex) {
+                cam.cameraControl.setExposureCompensationIndex(clampedEv)
+                lastAppliedEvIndex = clampedEv
+            }
         }
         if (caps == null) return
         val c2 = Camera2CameraControl.from(cam.cameraControl)

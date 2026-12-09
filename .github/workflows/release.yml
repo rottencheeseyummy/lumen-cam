@@ -1,0 +1,128 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to v<versionName>)'
+        required: false
+        type: string
+      title:
+        description: 'Release title (optional)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests
+        run: ./gradlew --no-daemon testDebugUnitTest
+
+      - name: Build release APK
+        run: ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Package APK & verification metadata
+        id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
+        run: |
+          VERSION_NAME=$(grep -m1 'versionName =' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -m1 'versionCode =' app/build.gradle.kts | sed -E 's/.*=[[:space:]]*([0-9]+).*/\1/')
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="v${VERSION_NAME}"
+          fi
+
+          mkdir -p dist
+          APK_NAME="LumenCam-${TAG}-release.apk"
+          APK_PATH="dist/${APK_NAME}"
+          cp app/build/outputs/apk/release/app-release.apk "${APK_PATH}"
+
+          unzip -l "${APK_PATH}" | grep -q "lib/arm64-v8a/liblumen_superres_native.so"
+          unzip -l "${APK_PATH}" | grep -q "lib/armeabi-v7a/liblumen_superres_native.so"
+
+          SIZE_BYTES=$(stat -c%s "${APK_PATH}")
+          SIZE_MB=$(awk -v b="${SIZE_BYTES}" 'BEGIN { printf "%.2f", b / 1048576 }')
+          SHA256=$(sha256sum "${APK_PATH}" | awk '{ print toupper($1) }')
+
+          RAW_MSG=""
+          if git show-ref --verify --quiet "refs/tags/${TAG}"; then
+            RAW_MSG=$(git for-each-ref "refs/tags/${TAG}" --format='%(contents)')
+          fi
+          TITLE=""
+          TAG_BODY=""
+          if [ -n "${RAW_MSG}" ]; then
+            TITLE=$(printf '%s\n' "${RAW_MSG}" | head -n1 | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
+            TAG_BODY=$(printf '%s\n' "${RAW_MSG}" | tail -n +2 | sed '/./,$!d')
+          fi
+          if [ -n "${INPUT_TITLE}" ]; then
+            TITLE="${INPUT_TITLE}"
+          fi
+          if [ -z "${TITLE}" ]; then
+            TITLE="Lumen Cam ${TAG}"
+          fi
+
+          NOTES_FILE="dist/release-notes.md"
+          if [ -n "${TAG_BODY}" ]; then
+            printf '%s\n\n' "${TAG_BODY}" > "${NOTES_FILE}"
+          else
+            printf '## %s\n\n' "${TITLE}" > "${NOTES_FILE}"
+          fi
+          {
+            printf '### Verification\n'
+            printf -- '- `./gradlew --no-daemon testDebugUnitTest` passed.\n'
+            printf -- '- `:app:assembleRelease` (`versionCode = %s`, `versionName = "%s"`, R8 + `lintVitalRelease`) succeeded cleanly — `%s MB` (`%s` bytes), packaging `liblumen_superres_native.so` for both `arm64-v8a` and `armeabi-v7a`.\n' "${VERSION_CODE}" "${VERSION_NAME}" "${SIZE_MB}" "${SIZE_BYTES}"
+            printf -- '- **SHA-256 (`%s`)**: `%s`\n' "${APK_NAME}" "${SHA256}"
+          } >> "${NOTES_FILE}"
+
+          {
+            echo "tag=${TAG}"
+            echo "title=${TITLE}"
+            echo "apk_path=${APK_PATH}"
+            echo "notes_file=${NOTES_FILE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          TITLE: ${{ steps.pkg.outputs.title }}
+          APK_PATH: ${{ steps.pkg.outputs.apk_path }}
+          NOTES_FILE: ${{ steps.pkg.outputs.notes_file }}
+        run: |
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${APK_PATH}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --notes-file "${NOTES_FILE}" --latest
+          else
+            gh release create "${TAG}" "${APK_PATH}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${TITLE}" \
+              --notes-file "${NOTES_FILE}" \
+              --latest
+          fi

@@ -45,9 +45,12 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import com.littlekenzy.lumencam.feature.superres.domain.SuperResPhase
+import com.littlekenzy.lumencam.feature.superres.domain.SuperResProgress
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -382,6 +385,61 @@ fun LiveCaptureBanner(
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.0.sp,
+            )
+        }
+    }
+}
+
+/** Floating Crystal Liquid Glass pill showing handheld Super-Resolution Zoom burst & fusion progress. */
+@Composable
+fun SuperResCaptureBanner(
+    progress: SuperResProgress,
+    modifier: Modifier = Modifier,
+) {
+    val reduceMotion = rememberReduceMotion()
+    AnimatedVisibility(
+        visible = progress.active,
+        modifier = modifier,
+        enter = if (reduceMotion) fadeIn(tween(120)) else fadeIn(tween(140)) + scaleIn(liquidJellySpring(), initialScale = 0.84f),
+        exit = if (reduceMotion) fadeOut(tween(120)) else fadeOut(tween(140)) + scaleOut(targetScale = 0.88f),
+    ) {
+        val label = when (progress.phase) {
+            SuperResPhase.CAPTURING -> "SUPER-RES ${progress.capturedFrames}/${progress.targetFrames}"
+            SuperResPhase.ALIGNING -> "ALIGNING ${progress.capturedFrames} FRAMES"
+            SuperResPhase.FUSING -> "FUSING ${progress.capturedFrames} FRAMES · ${progress.upscaleFactor}× SR"
+            SuperResPhase.SAVING -> progress.statusText.uppercase()
+            SuperResPhase.IDLE -> ""
+        }
+        val fraction = if (progress.targetFrames > 0) {
+            (progress.capturedFrames.toFloat() / progress.targetFrames.toFloat()).coerceIn(0f, 1f)
+        } else 0f
+        Column(
+            modifier = Modifier
+                .liquidGlass(RoundedCornerShape(18.dp), overGpuGlass = false, rimWidth = 1.2.dp)
+                .background(LumenColors.Gold.copy(alpha = 0.92f), RoundedCornerShape(18.dp))
+                .padding(horizontal = 14.dp, vertical = 6.dp)
+                .semantics { contentDescription = progress.statusText.ifBlank { "Super-Resolution Zoom processing" } },
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(Modifier.size(7.dp).background(Color.Black, CircleShape))
+                Text(
+                    text = label,
+                    color = Color.Black,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp,
+                )
+            }
+            LinearProgressIndicator(
+                progress = { if (progress.phase == SuperResPhase.CAPTURING) fraction else 1f },
+                modifier = Modifier.width(128.dp).height(2.5.dp).clip(CircleShape),
+                color = Color.Black,
+                trackColor = Color.Black.copy(alpha = 0.22f),
             )
         }
     }

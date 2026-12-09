@@ -55,6 +55,7 @@ import com.littlekenzy.lumencam.domain.model.DeviceTier
 import com.littlekenzy.lumencam.domain.model.ProcessingQuality
 import com.littlekenzy.lumencam.domain.model.ShutterSoundStyle
 import com.littlekenzy.lumencam.domain.model.StabilizationMode
+import com.littlekenzy.lumencam.domain.model.SuperResZoomMode
 import com.littlekenzy.lumencam.domain.model.ThemeMode
 import com.littlekenzy.lumencam.domain.model.VideoResolution
 import com.littlekenzy.lumencam.feature.eraser.data.ModelCatalog
@@ -132,6 +133,23 @@ fun SettingsScreen(
 
         Section("Photo") {
             ToggleRow("Live Photos", s.livePhoto) { v -> vm.update { it.copy(livePhoto = v) } }
+            Text("Super-Resolution Zoom", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SuperResZoomMode.entries.forEach { mode ->
+                    GlassChip(
+                        text = mode.label,
+                        selected = s.superResZoomMode == mode,
+                        onClick = { vm.update { it.copy(superResZoomMode = mode) } },
+                        overGpuGlass = false,
+                        contentDescription = "Super-Resolution Zoom ${mode.label}",
+                    )
+                }
+            }
+            Text(
+                "Captures a rapid handheld burst and fuses natural sub-pixel hand-shake shifts for crisp 2×–3× optical-grade digital zoom.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             ToggleRow("Save RAW (DNG) + JPEG in Pro mode", s.saveRawWithJpeg) { v -> vm.update { it.copy(saveRawWithJpeg = v) } }
             ToggleRow("Prefer Camera2 engine in Pro mode", s.preferCamera2) { v -> vm.update { it.copy(preferCamera2 = v) } }
             ToggleRow("Mirror front camera photos", s.mirrorFrontPhotos) { v -> vm.update { it.copy(mirrorFrontPhotos = v) } }

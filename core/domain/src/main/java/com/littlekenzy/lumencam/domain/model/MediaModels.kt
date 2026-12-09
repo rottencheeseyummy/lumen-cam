@@ -72,6 +72,12 @@ enum class ProcessingQuality(val label: String) {
     BEST("Best"),
 }
 
+enum class SuperResZoomMode(val label: String) {
+    AUTO("Auto (≥1.5×)"),
+    ALWAYS("Always"),
+    OFF("Off"),
+}
+
 /**
  * Persisted user settings. [tierOverride] = null means "auto-detect".
  */
@@ -83,6 +89,7 @@ data class AppSettings(
     val showLevel: Boolean = true,
     val stabilization: StabilizationMode = StabilizationMode.STANDARD,
     val livePhoto: Boolean = false,
+    val superResZoomMode: SuperResZoomMode = SuperResZoomMode.AUTO,
     val videoResolution: VideoResolution = VideoResolution.FHD,
     val videoFps: Int = 30,
     val shutterSound: Boolean = true,

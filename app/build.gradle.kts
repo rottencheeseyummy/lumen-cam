@@ -13,8 +13,8 @@ android {
         applicationId = "com.littlekenzy.lumencam"
         minSdk = 24
         targetSdk = 36
-        versionCode = 31
-        versionName = "1.4.2"
+        versionCode = 32
+        versionName = "1.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
     }
@@ -80,6 +80,7 @@ dependencies {
     implementation(project(":feature:cleanshot"))
     implementation(project(":feature:livetovideo"))
     implementation(project(":feature:lutstudio"))
+    implementation(project(":feature:superres"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

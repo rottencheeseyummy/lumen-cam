@@ -21,6 +21,7 @@ data class FeatureFlags(
     val focusPeaking: Boolean = true,
     val magicEraser: Boolean = true,
     val cleanShot: Boolean = true,
+    val superResZoom: Boolean = true,
     /** Vulkan renderer is a stub; kept off until implemented. */
     val vulkanRenderer: Boolean = false,
 )

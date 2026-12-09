@@ -124,6 +124,7 @@ import com.littlekenzy.lumencam.domain.model.AspectRatioMode
 import com.littlekenzy.lumencam.domain.model.CameraBackend
 import com.littlekenzy.lumencam.domain.model.CaptureMode
 import com.littlekenzy.lumencam.domain.model.FlashMode
+import com.littlekenzy.lumencam.domain.model.SuperResZoomMode
 import com.littlekenzy.lumencam.domain.model.TimerMode
 import com.littlekenzy.lumencam.feature.cleanshot.ui.CleanShotCaptureOverlay
 import com.littlekenzy.lumencam.rendering.GlassRegion
@@ -134,6 +135,7 @@ import com.littlekenzy.lumencam.ui.permissions.Permissions
 import com.littlekenzy.lumencam.util.ShutterSoundEngine
 import com.littlekenzy.lumencam.ui.permissions.findActivity
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun CameraRoute(
@@ -344,18 +346,37 @@ private fun CameraScreen(
                     .padding(top = topInset + 72.dp),
             )
 
+            SuperResCaptureBanner(
+                progress = state.superResProgress,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = topInset + if (state.aeAfLocked) 110.dp else 72.dp),
+            )
+
             LiveCaptureBanner(
                 active = state.liveCapturing,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = topInset + if (state.aeAfLocked) 110.dp else 72.dp),
+                    .padding(
+                        top = topInset + when {
+                            state.aeAfLocked && state.superResProgress.active -> 162.dp
+                            state.aeAfLocked || state.superResProgress.active -> 120.dp
+                            else -> 72.dp
+                        },
+                    ),
             )
 
             MessageBanner(
                 state.message,
                 Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = topInset + if (state.aeAfLocked || state.liveCapturing) 114.dp else 70.dp),
+                    .padding(
+                        top = topInset + when {
+                            state.aeAfLocked && state.superResProgress.active -> 166.dp
+                            state.aeAfLocked || state.liveCapturing || state.superResProgress.active -> 124.dp
+                            else -> 70.dp
+                        },
+                    ),
             )
 
             state.lensDirtBanner?.let { dirtMsg ->
@@ -511,7 +532,12 @@ private fun Modifier.viewfinderGestures(
 
 @Composable
 private fun ModeHint(state: CameraUiState, modifier: Modifier = Modifier) {
+    val zoomRound = (state.zoom * 10f).roundToInt() / 10f
+    val zoomLabel = if (zoomRound == zoomRound.toInt().toFloat()) "${zoomRound.toInt()}×" else "$zoomRound×"
     val text = when (state.mode) {
+        CaptureMode.PHOTO -> if (state.superResZoomArmed && !state.superResProgress.active) {
+            "Super-Res Zoom · $zoomLabel"
+        } else null
         CaptureMode.NIGHT -> if (state.activeExtension == "NIGHT") "Night · device processing" else "Night · hold steady"
         CaptureMode.CLEAN_SHOT -> "Hold steady. Moving people will be removed."
         CaptureMode.PORTRAIT -> when {
@@ -762,9 +788,10 @@ private fun BottomControls(
             }
         }
 
-        // Dynamic lens switcher: only lenses the device really has.
+        // Dynamic lens switcher: physical lenses + single-lens digital zoom presets + SR toggle.
         val lenses = state.lensesForFacing
-        if (lenses.size > 1 || (state.caps?.zoomRange?.upper ?: 1f) > 1.05f) {
+        val maxZoom = state.caps?.zoomRange?.upper ?: 1f
+        if (lenses.size > 1 || maxZoom > 1.05f) {
             Row(
                 Modifier
                     .glassRegion("lenses", 22.dp, order = 3)
@@ -775,15 +802,45 @@ private fun BottomControls(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val activeLens = state.lens
-                if (lenses.size > 1) lenses.forEach { lens ->
-                    val selected = lens.key == activeLens?.key
-                    val label = if (selected && lens.cameraId == activeLens.cameraId && abs(state.zoom - lens.zoomRatio) > 0.05f) {
-                        vm.formatZoom(state.zoom)
-                    } else if (lens.kind == com.littlekenzy.lumencam.domain.model.LensKind.FRONT) "1×" else "${lens.label}×"
-                    GlassChip(label, selected, { vm.onLensSelected(lens) }, contentDescription = "${lens.kind.name.lowercase().replace('_', ' ')} lens", textRotation = iconRotation)
+                if (lenses.size > 1) {
+                    lenses.forEach { lens ->
+                        val selected = lens.key == activeLens?.key
+                        val label = if (selected && lens.cameraId == activeLens.cameraId && abs(state.zoom - lens.zoomRatio) > 0.05f) {
+                            vm.formatZoom(state.zoom)
+                        } else if (lens.kind == com.littlekenzy.lumencam.domain.model.LensKind.FRONT) "1×" else "${lens.label}×"
+                        GlassChip(label, selected, { vm.onLensSelected(lens) }, contentDescription = "${lens.kind.name.lowercase().replace('_', ' ')} lens", textRotation = iconRotation)
+                    }
+                } else {
+                    val presets = buildList {
+                        add(1f)
+                        if (maxZoom >= 1.9f) add(2f) else if (maxZoom >= 1.2f) add(((maxZoom * 10f).toInt() / 10f))
+                        if (maxZoom >= 3.9f) add(4f)
+                        if (maxZoom >= 7.9f) add(8f)
+                    }
+                    val closestIdx = presets.indices.minByOrNull { abs(presets[it] - state.zoom) } ?: 0
+                    presets.forEachIndexed { idx, preset ->
+                        val selected = idx == closestIdx
+                        val label = if (selected && abs(state.zoom - preset) > 0.08f) vm.formatZoom(state.zoom) else vm.formatZoom(preset)
+                        GlassChip(
+                            text = label,
+                            selected = selected,
+                            onClick = { vm.onZoomTo(preset) },
+                            contentDescription = "Zoom ${vm.formatZoom(preset)}",
+                            textRotation = iconRotation,
+                        )
+                    }
                 }
-                if (lenses.size <= 1) {
-                    GlassChip(vm.formatZoom(state.zoom), true, { vm.onZoomTo(if (state.zoom < 1.9f) 2f else 1f) }, contentDescription = "Zoom ${vm.formatZoom(state.zoom)}")
+                if ((state.mode == CaptureMode.PHOTO || state.mode == CaptureMode.PRO) &&
+                    (state.effectiveDigitalZoom >= 1.5f || state.settings.superResZoomMode == SuperResZoomMode.ALWAYS)
+                ) {
+                    val srOn = state.settings.superResZoomMode != SuperResZoomMode.OFF
+                    GlassChip(
+                        text = "SR",
+                        selected = srOn,
+                        onClick = vm::onToggleSuperResZoom,
+                        contentDescription = if (srOn) "Super-Resolution Zoom on" else "Super-Resolution Zoom off",
+                        textRotation = iconRotation,
+                    )
                 }
             }
         }

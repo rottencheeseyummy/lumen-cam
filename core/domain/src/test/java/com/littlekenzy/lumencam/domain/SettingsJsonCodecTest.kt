@@ -10,6 +10,7 @@ import com.littlekenzy.lumencam.domain.model.LookAdjustments
 import com.littlekenzy.lumencam.domain.model.SettingsJsonCodec
 import com.littlekenzy.lumencam.domain.model.ShutterSoundStyle
 import com.littlekenzy.lumencam.domain.model.StabilizationMode
+import com.littlekenzy.lumencam.domain.model.SuperResZoomMode
 import com.littlekenzy.lumencam.domain.model.ThemeMode
 import com.littlekenzy.lumencam.domain.model.TimerMode
 import com.littlekenzy.lumencam.domain.model.ToneCurve
@@ -30,6 +31,7 @@ class SettingsJsonCodecTest {
             showLevel = false,
             stabilization = StabilizationMode.GYRO_EIS,
             livePhoto = true,
+            superResZoomMode = SuperResZoomMode.ALWAYS,
             videoResolution = VideoResolution.UHD,
             videoFps = 60,
             shutterSound = true,
@@ -78,5 +80,6 @@ class SettingsJsonCodecTest {
         // New fields default cleanly without wiping old preferences
         assertEquals(CaptureMode.PHOTO, decoded.lastCaptureMode)
         assertEquals(ShutterSoundStyle.CLASSIC, decoded.shutterSoundStyle)
+        assertEquals(SuperResZoomMode.AUTO, decoded.superResZoomMode)
     }
 }

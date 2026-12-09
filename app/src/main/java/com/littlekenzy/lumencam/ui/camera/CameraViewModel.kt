@@ -30,6 +30,7 @@ import com.littlekenzy.lumencam.domain.model.ManualSettings
 import com.littlekenzy.lumencam.domain.model.PhotoRequest
 import com.littlekenzy.lumencam.domain.model.SessionConfig
 import com.littlekenzy.lumencam.domain.model.StabilizationMode
+import com.littlekenzy.lumencam.domain.model.SuperResZoomMode
 import com.littlekenzy.lumencam.domain.model.TimerMode
 import com.littlekenzy.lumencam.domain.model.ToneCurve
 import com.littlekenzy.lumencam.domain.model.VideoResolution
@@ -50,6 +51,9 @@ import com.littlekenzy.lumencam.feature.lutstudio.domain.LookTemplate
 import com.littlekenzy.lumencam.feature.lutstudio.domain.StoredLutItem
 import com.littlekenzy.lumencam.feature.lutstudio.domain.TrackUsageUseCase
 import com.littlekenzy.lumencam.feature.lutstudio.worker.RecordingGuard
+import com.littlekenzy.lumencam.feature.superres.domain.CaptureSuperResZoomUseCase
+import com.littlekenzy.lumencam.feature.superres.domain.SuperResBudget
+import com.littlekenzy.lumencam.feature.superres.domain.SuperResProgress
 import com.littlekenzy.lumencam.rendering.GlassRegion
 import com.littlekenzy.lumencam.rendering.PreviewRect
 import com.littlekenzy.lumencam.util.HardwareKeyBus
@@ -112,6 +116,7 @@ class CameraViewModel @Inject constructor(
     private val keyBus: HardwareKeyBus,
     private val detector: CameraCapabilityDetector,
     private val captureCleanShotBurst: CaptureBurstUseCase,
+    private val captureSuperResZoom: CaptureSuperResZoomUseCase,
     private val lutStudioRepo: LutStudioRepository,
     private val applyLook: ApplyLookUseCase,
     private val trackLutUsage: TrackUsageUseCase,
@@ -635,6 +640,18 @@ class CameraViewModel @Inject constructor(
         viewModelScope.launch { settingsRepo.update { it.copy(livePhoto = !it.livePhoto) } }
     }
 
+    fun onToggleSuperResZoom() {
+        val next = if (_state.value.settings.superResZoomMode == SuperResZoomMode.OFF) {
+            SuperResZoomMode.AUTO
+        } else {
+            SuperResZoomMode.OFF
+        }
+        _state.update { it.copy(settings = it.settings.copy(superResZoomMode = next)) }
+        viewModelScope.launch { settingsRepo.update { it.copy(superResZoomMode = next) } }
+        _events.tryEmit(CameraEvent.LightHaptic())
+        showMessage(if (next == SuperResZoomMode.OFF) "Super-Res Zoom: Off" else "Super-Res Zoom: Auto")
+    }
+
     fun onToggleVideoFps() {
         val next = if (_state.value.settings.videoFps >= 60) 30 else 60
         _state.update { it.copy(settings = it.settings.copy(videoFps = next)) }
@@ -889,6 +906,9 @@ class CameraViewModel @Inject constructor(
         val c = controller ?: return
         if (st.capturing && !fromBurst) return
         val liveActive = !fromBurst && live.isArmed.value
+        val useSuperRes = !fromBurst &&
+            SuperResBudget.shouldActivate(st.settings.superResZoomMode, st.mode, st.effectiveDigitalZoom, flags.superResZoom) &&
+            !(st.mode == CaptureMode.PRO && c.backend == CameraBackend.CAMERA2 && st.settings.saveRawWithJpeg)
         _state.update { it.copy(capturing = true, liveCapturing = liveActive) }
         // Fire shutter sound/haptic/blink at the exact moment sensor exposure starts (after AF
         // settles) so the user never moves/lowers the phone mid-exposure from a premature click.
@@ -900,24 +920,54 @@ class CameraViewModel @Inject constructor(
             }
         }
         try {
-            val saved = capturePhoto(
-                controller = c,
-                request = PhotoRequest(
-                    deviceOrientationDegrees = deviceOrientation,
-                    renderedFrameRotation = renderedFrameRotation,
-                    captureRaw = c.backend == CameraBackend.CAMERA2 && st.settings.saveRawWithJpeg,
-                    jpegQuality = st.settings.jpegQuality,
-                    burst = fromBurst,
-                    onCaptureStarted = emitShutterFeedback,
-                ),
-                look = st.look.copy(portrait = st.effectiveLook().portrait),
-                settings = st.settings,
-                quality = st.quality,
-                mode = st.mode,
-                nightExtensionActive = st.activeExtension == "NIGHT",
-                liveRecorder = if (liveActive) live else null,
-                flash = st.flash,
-            )
+            val saved = if (useSuperRes) {
+                val tier = st.settings.tierOverride ?: st.profile?.detectedTier ?: DeviceTier.MID
+                val res = captureSuperResZoom(
+                    controller = c,
+                    request = PhotoRequest(
+                        deviceOrientationDegrees = deviceOrientation,
+                        renderedFrameRotation = renderedFrameRotation,
+                        captureRaw = false,
+                        jpegQuality = st.settings.jpegQuality,
+                        burst = false,
+                        onCaptureStarted = emitShutterFeedback,
+                    ),
+                    look = st.look.copy(portrait = st.effectiveLook().portrait),
+                    settings = st.settings,
+                    quality = st.quality,
+                    tier = tier,
+                    digitalZoom = st.effectiveDigitalZoom,
+                    displayZoom = st.zoom,
+                    hasFlash = st.caps?.hasFlash == true,
+                    flash = st.flash,
+                    wasAeAfLocked = st.aeAfLocked,
+                    liveRecorder = if (liveActive) live else null,
+                    onProgress = { p -> _state.update { it.copy(superResProgress = p) } },
+                )
+                res.metrics?.takeIf { it.fusedFrames >= 2 }?.let { m ->
+                    showMessage("Super-Res ${formatZoom(st.zoom)} · ${m.fusedFrames} frames (${m.outputWidth}×${m.outputHeight})")
+                }
+                res.saved
+            } else {
+                capturePhoto(
+                    controller = c,
+                    request = PhotoRequest(
+                        deviceOrientationDegrees = deviceOrientation,
+                        renderedFrameRotation = renderedFrameRotation,
+                        captureRaw = c.backend == CameraBackend.CAMERA2 && st.settings.saveRawWithJpeg,
+                        jpegQuality = st.settings.jpegQuality,
+                        burst = fromBurst,
+                        onCaptureStarted = emitShutterFeedback,
+                    ),
+                    look = st.look.copy(portrait = st.effectiveLook().portrait),
+                    settings = st.settings,
+                    quality = st.quality,
+                    mode = st.mode,
+                    nightExtensionActive = st.activeExtension == "NIGHT",
+                    liveRecorder = if (liveActive) live else null,
+                    flash = st.flash,
+                )
+            }
             emitShutterFeedback()
             if (!fromBurst) {
                 showQuickErasePreview(saved.uri)
@@ -931,7 +981,7 @@ class CameraViewModel @Inject constructor(
         } catch (t: Throwable) {
             showMessage(t.message ?: "Capture failed")
         } finally {
-            _state.update { it.copy(capturing = false, liveCapturing = false) }
+            _state.update { it.copy(capturing = false, liveCapturing = false, superResProgress = SuperResProgress()) }
         }
     }
 

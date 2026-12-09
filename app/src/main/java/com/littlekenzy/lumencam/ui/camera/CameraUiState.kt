@@ -20,6 +20,8 @@ import com.littlekenzy.lumencam.domain.model.TimerMode
 import com.littlekenzy.lumencam.feature.cleanshot.domain.CleanShotCaptureProgress
 import com.littlekenzy.lumencam.feature.lutstudio.domain.LookTemplate
 import com.littlekenzy.lumencam.feature.lutstudio.domain.StoredLutItem
+import com.littlekenzy.lumencam.feature.superres.domain.SuperResBudget
+import com.littlekenzy.lumencam.feature.superres.domain.SuperResProgress
 
 enum class CameraPanel { NONE, FILTERS, ADJUST, CURVES, PRO, QUICK }
 
@@ -61,6 +63,8 @@ data class CameraUiState(
     val iconRotation: Float = 0f,
     /** Live Clean Shot Mode burst progress & cleanliness heatmap overlay. */
     val cleanShotProgress: CleanShotCaptureProgress = CleanShotCaptureProgress(),
+    /** Live Super-Resolution Zoom multi-frame burst & fusion progress. */
+    val superResProgress: SuperResProgress = SuperResProgress(),
     /** Brief post-capture preview URI offering a one-tap "Erase" jump into Magic Eraser. */
     val quickEraseUri: String? = null,
     /** One-per-session lens smudge/haze warning banner when persistent haze is detected. */
@@ -80,6 +84,15 @@ data class CameraUiState(
         get() = profile?.lenses?.filter { it.facing == (lens?.facing ?: LensFacing.BACK) }.orEmpty()
     val canFlip: Boolean get() = profile?.let { p -> p.backLenses.isNotEmpty() && p.frontLenses.isNotEmpty() } == true
     val ready: Boolean get() = session is CameraSessionState.Ready
+    val effectiveDigitalZoom: Float
+        get() = SuperResBudget.computeEffectiveDigitalZoom(zoom, lens, lensesForFacing)
+    val superResZoomArmed: Boolean
+        get() = SuperResBudget.shouldActivate(
+            mode = settings.superResZoomMode,
+            captureMode = mode,
+            effectiveDigitalZoom = effectiveDigitalZoom,
+            flagEnabled = true,
+        )
 
     /** Look actually sent to the GPU: synthetic bokeh only in Portrait without an OEM Bokeh extension. */
     fun effectiveLook(): LookState {

@@ -23,6 +23,7 @@ object SettingsJsonCodec {
             "showLevel" to s.showLevel.toString(),
             "stabilization" to quote(encodeStabilization(s.stabilization)),
             "livePhoto" to s.livePhoto.toString(),
+            "superResZoomMode" to quote(encodeSuperResZoomMode(s.superResZoomMode)),
             "videoResolution" to quote(encodeResolution(s.videoResolution)),
             "videoFps" to s.videoFps.toString(),
             "shutterSound" to s.shutterSound.toString(),
@@ -105,6 +106,7 @@ object SettingsJsonCodec {
             showLevel = map["showLevel"]?.toBooleanStrictOrNull() ?: d.showLevel,
             stabilization = map["stabilization"]?.let(::decodeStabilization) ?: d.stabilization,
             livePhoto = map["livePhoto"]?.toBooleanStrictOrNull() ?: d.livePhoto,
+            superResZoomMode = map["superResZoomMode"]?.let(::decodeSuperResZoomMode) ?: d.superResZoomMode,
             videoResolution = map["videoResolution"]?.let(::decodeResolution) ?: d.videoResolution,
             videoFps = map["videoFps"]?.toIntOrNull()?.coerceIn(24, 120) ?: d.videoFps,
             shutterSound = map["shutterSound"]?.toBooleanStrictOrNull() ?: d.shutterSound,
@@ -209,6 +211,18 @@ object SettingsJsonCodec {
         "HD" -> VideoResolution.HD
         "FHD" -> VideoResolution.FHD
         "UHD" -> VideoResolution.UHD
+        else -> null
+    }
+
+    fun encodeSuperResZoomMode(v: SuperResZoomMode): String = when (v) {
+        SuperResZoomMode.AUTO -> "AUTO"
+        SuperResZoomMode.ALWAYS -> "ALWAYS"
+        SuperResZoomMode.OFF -> "OFF"
+    }
+    fun decodeSuperResZoomMode(s: String): SuperResZoomMode? = when (s.uppercase(Locale.US)) {
+        "AUTO" -> SuperResZoomMode.AUTO
+        "ALWAYS" -> SuperResZoomMode.ALWAYS
+        "OFF" -> SuperResZoomMode.OFF
         else -> null
     }
 

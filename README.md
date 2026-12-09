@@ -64,6 +64,7 @@ Legend: ✅ implemented & compiled · 🧪 verified on emulator (API 37) · ⚠�
 | Mode | Implementation |
 |---|---|
 | Photo | CameraX `ImageCapture`, zero-shutter-lag mode, burst on long-press (20 frames), 3 s / 10 s timer, flash auto/on/torch, HDR extension toggle | ✅ 🧪 |
+| Super-Res Zoom | Handheld multi-frame super-resolution (`:feature:superres`) — rapid burst with locked AE/AF, sub-pixel Lucas-Kanade registration, patch-mean ghost rejection, anisotropic splatting & Iterative Back-Projection ([docs/super-res-zoom.md](docs/super-res-zoom.md)) | ✅ |
 | Clean Shot | Multi-frame aligned burst that removes moving people, detects tripod/handheld stability, live cleanliness heatmap, ghost repair, AI gap fill & Review screen (Compare, Keep Subject, Fix Area, Save/Save All) | ✅ ⚠️ |
 | Night | OEM Night extension when present, else low-fps AE range (longer exposure) + GPU shadow-lift curve on save | ✅ |
 | Portrait | OEM Bokeh extension when present, else **synthetic GPU bokeh** with tap-to-place elliptical focus mask + bokeh highlight boost | ✅ 🧪 |

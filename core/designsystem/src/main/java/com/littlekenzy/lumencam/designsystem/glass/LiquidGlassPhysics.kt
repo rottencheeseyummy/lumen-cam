@@ -43,6 +43,15 @@ object GlassSprings {
     /** Dragged glass lens tracking the finger tightly with zero lag jitter. */
     val DRAG = SpringSpec(omega = 40f, zeta = 0.999f)
 
+    /** Ultra-responsive segmented-nav lens drag tracking (~1 frame catch-up at 60/120 Hz, zero overshoot). */
+    val LENS_DRAG = SpringSpec(omega = 120f, zeta = 1f)
+
+    /** Smooth tab-width morph while scrubbing across narrow/wide mode labels. */
+    val LENS_WIDTH = SpringSpec(omega = 38f, zeta = 0.85f)
+
+    /** Brisk lens swell/collapse when pressing or releasing the active nav pill (~110 ms peak). */
+    val LENS_PRESS = SpringSpec(omega = 28f, zeta = 0.68f)
+
     /** Switch knob crossing the track (`omega = 15, knobBounce = 0.3 -> zeta = 0.7`). */
     val SWITCH_TRAVEL = SpringSpec(omega = 15f, zeta = 0.70f)
 

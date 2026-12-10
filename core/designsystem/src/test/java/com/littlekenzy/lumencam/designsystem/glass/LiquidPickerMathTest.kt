@@ -47,4 +47,17 @@ class LiquidPickerMathTest {
         assertTrue("Expected edge scale ($nearEdge) between 1.0 and center ($atCenter)", nearEdge > 1.0f && nearEdge < atCenter)
         assertEquals(1f, farAway, 1e-4f)
     }
+
+    @Test
+    fun resolveScrubTabIndex_arrayOverloadMatchesListOverload() {
+        val lefts = floatArrayOf(0f, 80f, 170f, 245f)
+        val widths = floatArrayOf(80f, 90f, 75f, 65f)
+        assertEquals(0, resolveScrubTabIndex(-20f, lefts, widths, 4))
+        assertEquals(0, resolveScrubTabIndex(40f, lefts, widths, 4))
+        assertEquals(1, resolveScrubTabIndex(120f, lefts, widths, 4))
+        assertEquals(2, resolveScrubTabIndex(200f, lefts, widths, 4))
+        assertEquals(3, resolveScrubTabIndex(290f, lefts, widths, 4))
+        assertEquals(3, resolveScrubTabIndex(600f, lefts, widths, 4))
+        assertEquals(0, resolveScrubTabIndex(40f, lefts, widths, 0))
+    }
 }

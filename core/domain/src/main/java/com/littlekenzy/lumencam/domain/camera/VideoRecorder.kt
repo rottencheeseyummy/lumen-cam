@@ -47,8 +47,8 @@ sealed interface RecordingState {
 }
 
 /**
- * Keeps a rolling ~1.5 s encoded buffer of the preview so a Live Photo can contain motion
- * from *before* the shutter press.
+ * Keeps the Live Photo H.264 encoder warm while armed for instant, zero-latency motion capture.
+ * By default (`preRollMs = 0L`), clips start strictly on shutter press (no pre-shutter motion).
  */
 interface LivePhotoRecorder {
     val isArmed: StateFlow<Boolean>
@@ -56,14 +56,14 @@ interface LivePhotoRecorder {
     fun disarm()
 
     /**
-     * Writes pre-roll + post-roll to [output]. [orientationHint] is the clockwise rotation
+     * Writes the captured motion clip to [output]. [orientationHint] is the clockwise rotation
      * written into the MP4. Returns the shutter presentation timestamp (µs) inside the clip,
      * or null if not armed / no frames.
      */
     suspend fun capture(
         output: File,
         orientationHint: Int,
-        postRollMs: Long = 1500L,
-        preRollMs: Long = 1500L,
+        postRollMs: Long = 2_000L,
+        preRollMs: Long = 0L,
     ): Long?
 }

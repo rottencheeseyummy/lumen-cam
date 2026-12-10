@@ -91,15 +91,14 @@ class CapturePhotoUseCase(
         val armedRecorder = liveRecorder?.takeIf { it.isArmed.value }
         val usesFlashPulse = armedRecorder != null && (flash == FlashMode.ON || flash == FlashMode.AUTO)
 
-        // Without a flash pulse, start the 3 s Live Photo capture (1.5 s pre + 1.5 s post)
-        // right on shutter press so pre-roll is centred on the tap.
-        // With flash ON/AUTO, capture the flash-lit still FIRST so the LED fires immediately
-        // on press and the Live Photo continues recording ~1.8 s AFTER the flash finishes
-        // (~3 s total clip, primary still 100% flash-lit).
+        // Without a flash pulse, start strict post-shutter Live Photo capture (preRollMs = 0,
+        // ~2.0 s forward) right on shutter press so zero pre-shutter motion leaks into the clip.
+        // With flash ON/AUTO, capture the flash-lit still FIRST so the LED fires immediately on
+        // press, then record ~2.0 s cleanly after the flash finishes (zero dark pre-flash frames).
         var liveJob = if (armedRecorder != null && !usesFlashPulse) {
             async {
                 val clip = File(cacheDir(), "live_${System.nanoTime()}.mp4")
-                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 1_500L, preRollMs = 1_500L)
+                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 2_000L, preRollMs = 0L)
                 if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
                     clip.delete()
                     null
@@ -113,12 +112,11 @@ class CapturePhotoUseCase(
         val baseName = MediaNames.base(photo.timestampMs)
 
         if (armedRecorder != null && usesFlashPulse) {
-            // Flash just finished & the flash-lit JPEG is secured: keep capturing ~1.8 s of
-            // smooth Live Photo post-roll (with ~1.2 s pre-roll leading into/through the flash
-            // -> ~3.0 s total Live Photo, never cut off when the flash turns off).
+            // Flash just finished & the flash-lit JPEG is secured: record ~2.0 s strictly after
+            // flash completion so no pre-shutter or dark pre-flash motion enters the Live Photo.
             liveJob = async {
                 val clip = File(cacheDir(), "live_${System.nanoTime()}.mp4")
-                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 1_800L, preRollMs = 1_200L)
+                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 2_000L, preRollMs = 0L)
                 if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
                     clip.delete()
                     null

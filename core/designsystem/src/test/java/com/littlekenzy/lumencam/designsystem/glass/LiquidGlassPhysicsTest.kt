@@ -103,4 +103,23 @@ class LiquidGlassPhysicsTest {
         assertFalse(moving)
         assertTrue(abs(s.x - 100f) < 1e-5f)
     }
+
+    @Test
+    fun lensDragSpring_tracksRapidlyWithoutOvershoot() {
+        val s = GlassSpring(0f, 0f)
+        repeat(3) {
+            stepSpring(s, 100f, GlassSprings.LENS_DRAG, 1f / 60f)
+            assertTrue("Critically damped LENS_DRAG must never overshoot (got ${s.x})", s.x <= 100.05f)
+        }
+        assertTrue("LENS_DRAG should cover > 95% in 3 frames at 60Hz (got ${s.x})", s.x > 95f)
+    }
+
+    @Test
+    fun lensPressSpring_opensBrisklyWithSubtleBounce() {
+        val s = GlassSpring(0f, 0f)
+        repeat(8) {
+            stepSpring(s, 1f, GlassSprings.LENS_PRESS, 1f / 60f)
+        }
+        assertTrue("LENS_PRESS should reach >= 0.95 within ~133ms (got ${s.x})", s.x >= 0.95f)
+    }
 }

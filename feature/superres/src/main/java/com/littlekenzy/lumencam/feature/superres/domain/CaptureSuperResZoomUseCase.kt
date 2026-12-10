@@ -109,8 +109,8 @@ class CaptureSuperResZoomUseCase(
                 val shutterUs = armedRecorder.capture(
                     clip,
                     request.renderedFrameRotation,
-                    postRollMs = 1_500L,
-                    preRollMs = 1_500L,
+                    postRollMs = 2_000L,
+                    preRollMs = 0L,
                 )
                 if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
                     clip.delete()
@@ -190,15 +190,15 @@ class CaptureSuperResZoomUseCase(
             }
         }
 
-        // Start post-flash Live Photo capture if armed with flash ON
+        // Start strict post-flash Live Photo capture if armed with flash ON
         if (armedRecorder != null && usesFlashTorch && liveJob == null) {
             liveJob = async {
                 val clip = File(context.cacheDir, "live_sr_${System.nanoTime()}.mp4")
                 val shutterUs = armedRecorder.capture(
                     clip,
                     request.renderedFrameRotation,
-                    postRollMs = 1_800L,
-                    preRollMs = 1_200L,
+                    postRollMs = 2_000L,
+                    preRollMs = 0L,
                 )
                 if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
                     clip.delete()

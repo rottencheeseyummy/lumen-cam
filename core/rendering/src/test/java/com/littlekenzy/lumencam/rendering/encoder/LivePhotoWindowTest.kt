@@ -58,4 +58,52 @@ class LivePhotoWindowTest {
         assertTrue("Expected >= 2.8 s duration, got ${duration / 1e6} s", duration >= 2_800_000L)
         assertEquals(shutterUs, w.anchorPtsUs)
     }
+
+    @Test
+    fun postShutterLivePhoto_excludesAllPreShutterFramesAndStartsOnPostShutterKeyframe() {
+        val (pts, keys) = makeRing(seconds = 6, fps = 30)
+        // Simulate requestSyncFrame() emitting an IDR keyframe right after shutter tap at t = 2.50 s.
+        val shutterTapUs = 2_500_000L
+        val syncIdx = pts.indexOfFirst { it > shutterTapUs }
+        keys[syncIdx] = true
+
+        val w = LivePhotoRingRecorder.selectLiveClipWindow(
+            ptsUs = pts,
+            isKey = keys,
+            requestedAnchorUs = shutterTapUs + 1L,
+            preRollUs = 0L,
+            postRollUs = 2_000_000L,
+        )
+        assertNotNull(w)
+        w!!
+        assertTrue("Clip must start on an IDR keyframe", keys[w.startIndex])
+        assertTrue(
+            "Start PTS (${pts[w.startIndex]}) must be strictly after shutter tap ($shutterTapUs) — zero pre-shutter motion",
+            pts[w.startIndex] > shutterTapUs,
+        )
+        assertEquals("Anchor should align with clip start (0 us offset)", pts[w.startIndex], w.anchorPtsUs)
+        val duration = pts[w.endIndexInclusive] - pts[w.startIndex]
+        assertTrue("Expected full ~2.0 s post-roll duration, got ${duration / 1e6} s", duration in 1_900_000L..2_050_000L)
+    }
+
+    @Test
+    fun postShutterLivePhoto_waitsForNextPeriodicKeyframeWithoutLeakingPriorFrames() {
+        val (pts, keys) = makeRing(seconds = 6, fps = 30)
+        // Even if an OEM encoder ignores requestSyncFrame, the next 1.0 s periodic keyframe at t = 3.0 s
+        // must be chosen rather than walking backwards to t = 2.0 s (pre-shutter!).
+        val shutterTapUs = 2_400_000L
+        val w = LivePhotoRingRecorder.selectLiveClipWindow(
+            ptsUs = pts,
+            isKey = keys,
+            requestedAnchorUs = shutterTapUs + 1L,
+            preRollUs = 0L,
+            postRollUs = 2_000_000L,
+        )
+        assertNotNull(w)
+        w!!
+        assertTrue("Clip must start on a keyframe", keys[w.startIndex])
+        assertTrue("Must NEVER walk backwards before shutter tap", pts[w.startIndex] > shutterTapUs)
+        val duration = pts[w.endIndexInclusive] - pts[w.startIndex]
+        assertTrue("Expected full ~2.0 s post-roll after keyframe, got ${duration / 1e6} s", duration >= 1_950_000L)
+    }
 }

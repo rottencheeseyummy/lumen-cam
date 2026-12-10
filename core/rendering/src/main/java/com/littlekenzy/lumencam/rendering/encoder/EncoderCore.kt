@@ -5,6 +5,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Build
+import android.os.Bundle
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -96,6 +97,17 @@ class SurfaceVideoEncoder(
             Log.w(TAG, "video drain stopped", t)
         } finally {
             drained.countDown()
+        }
+    }
+
+    /** Requests an immediate IDR keyframe from the hardware encoder on the next rendered frame. */
+    fun requestSyncFrame() {
+        if (!running) return
+        runCatching {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            codec.setParameters(params)
         }
     }
 

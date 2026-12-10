@@ -21,11 +21,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.channels.Channel
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
@@ -144,42 +144,44 @@ fun Modifier.liquidTouchStretch(
     val maxPx = with(density) { maxTranslateDp.toPx() }
 
     val sim = remember { PullState() }
-    val wakeTick = remember { mutableIntStateOf(0) }
+    val wakeChannel = remember { Channel<Unit>(Channel.CONFLATED) }
     val tx = remember { mutableFloatStateOf(0f) }
     val ty = remember { mutableFloatStateOf(0f) }
     val scaleXState = remember { mutableFloatStateOf(1f) }
     val scaleYState = remember { mutableFloatStateOf(1f) }
 
-    LaunchedEffect(wakeTick.intValue, maxScaleDelta) {
-        if (wakeTick.intValue == 0) return@LaunchedEffect
-        var lastNs = 0L
+    LaunchedEffect(maxScaleDelta) {
         while (true) {
-            val stillMoving = withFrameNanos { now ->
-                val dt = if (lastNs == 0L) 1f / 60f else ((now - lastNs) * 1e-9f).coerceIn(1e-4f, 0.05f)
-                lastNs = now
-                val held = sim.held
-                val sizeDp = max(sim.widthPx, sim.heightPx) / densityVal
-                val spec = if (held) GlassSprings.pullFollow(sizeDp) else GlassSprings.PULL_RELEASE
-                val mx = stepSpring(sim.sx, if (held) sim.targetX else 0f, spec, dt)
-                val my = stepSpring(sim.sy, if (held) sim.targetY else 0f, spec, dt)
+            wakeChannel.receive()
+            var lastNs = 0L
+            while (true) {
+                val stillMoving = withFrameNanos { now ->
+                    val dt = if (lastNs == 0L) 1f / 60f else ((now - lastNs) * 1e-9f).coerceIn(1e-4f, 0.05f)
+                    lastNs = now
+                    val held = sim.held
+                    val sizeDp = max(sim.widthPx, sim.heightPx) / densityVal
+                    val spec = if (held) GlassSprings.pullFollow(sizeDp) else GlassSprings.PULL_RELEASE
+                    val mx = stepSpring(sim.sx, if (held) sim.targetX else 0f, spec, dt)
+                    val my = stepSpring(sim.sy, if (held) sim.targetY else 0f, spec, dt)
 
-                tx.floatValue = sim.sx.x
-                ty.floatValue = sim.sy.x
-                val (csx, csy) = computePullScale(
-                    pullX = sim.sx.x,
-                    velX = sim.sx.v,
-                    pullY = sim.sy.x,
-                    velY = sim.sy.v,
-                    widthPx = sim.widthPx,
-                    heightPx = sim.heightPx,
-                    density = densityVal,
-                    maxScaleDeltaCap = maxScaleDelta.coerceAtLeast(0.01f),
-                )
-                scaleXState.floatValue = csx
-                scaleYState.floatValue = csy
-                held || mx || my
+                    tx.floatValue = sim.sx.x
+                    ty.floatValue = sim.sy.x
+                    val (csx, csy) = computePullScale(
+                        pullX = sim.sx.x,
+                        velX = sim.sx.v,
+                        pullY = sim.sy.x,
+                        velY = sim.sy.v,
+                        widthPx = sim.widthPx,
+                        heightPx = sim.heightPx,
+                        density = densityVal,
+                        maxScaleDeltaCap = maxScaleDelta.coerceAtLeast(0.01f),
+                    )
+                    scaleXState.floatValue = csx
+                    scaleYState.floatValue = csy
+                    held || mx || my
+                }
+                if (!stillMoving) break
             }
-            if (!stillMoving) break
         }
     }
 
@@ -227,7 +229,7 @@ fun Modifier.liquidTouchStretch(
 
                 sim.held = true
                 updateTarget(down.position)
-                wakeTick.intValue++
+                wakeChannel.trySend(Unit)
 
                 do {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -238,7 +240,7 @@ fun Modifier.liquidTouchStretch(
                 sim.held = false
                 sim.targetX = 0f
                 sim.targetY = 0f
-                wakeTick.intValue++
+                wakeChannel.trySend(Unit)
             }
         }
 }
@@ -362,24 +364,26 @@ fun Modifier.liquidGlass(
 
     // Internal press light (LIGHT from bilalgursen/liquid-glass engine.ts).
     val lightSim = if (pressLight && !reduceMotion) remember { PressLightState() } else null
-    val lightWake = if (pressLight && !reduceMotion) remember { mutableIntStateOf(0) } else null
+    val lightWake = if (pressLight && !reduceMotion) remember { Channel<Unit>(Channel.CONFLATED) } else null
     val lightLevel = if (pressLight && !reduceMotion) remember { mutableFloatStateOf(0f) } else null
 
     if (lightSim != null && lightWake != null && lightLevel != null) {
-        LaunchedEffect(lightWake.intValue) {
-            if (lightWake.intValue == 0) return@LaunchedEffect
-            var lastNs = 0L
+        LaunchedEffect(lightSim) {
             while (true) {
-                val moving = withFrameNanos { now ->
-                    val dt = if (lastNs == 0L) 1f / 60f else ((now - lastNs) * 1e-9f).coerceIn(1e-4f, 0.05f)
-                    lastNs = now
-                    val held = lightSim.held
-                    val spec = if (held) GlassSprings.LIGHT_RISE else GlassSprings.LIGHT_FADE
-                    val m = stepSpring(lightSim.glow, if (held) 1f else 0f, spec, dt)
-                    lightLevel.floatValue = lightSim.glow.x.coerceIn(0f, 1.15f)
-                    held || m
+                lightWake.receive()
+                var lastNs = 0L
+                while (true) {
+                    val moving = withFrameNanos { now ->
+                        val dt = if (lastNs == 0L) 1f / 60f else ((now - lastNs) * 1e-9f).coerceIn(1e-4f, 0.05f)
+                        lastNs = now
+                        val held = lightSim.held
+                        val spec = if (held) GlassSprings.LIGHT_RISE else GlassSprings.LIGHT_FADE
+                        val m = stepSpring(lightSim.glow, if (held) 1f else 0f, spec, dt)
+                        lightLevel.floatValue = lightSim.glow.x.coerceIn(0f, 1.15f)
+                        held || m
+                    }
+                    if (!moving) break
                 }
-                if (!moving) break
             }
         }
     }
@@ -433,12 +437,12 @@ fun Modifier.liquidGlass(
                     lightSim.x = down.position.x
                     lightSim.y = down.position.y
                     lightSim.held = true
-                    lightWake.intValue++
+                    lightWake.trySend(Unit)
                     do {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
                     } while (event.changes.any { it.pressed })
                     lightSim.held = false
-                    lightWake.intValue++
+                    lightWake.trySend(Unit)
                 }
             }
     } else {

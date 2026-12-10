@@ -17,10 +17,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.channels.Channel
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -87,10 +87,11 @@ fun GlassSlider(
     val latestSteps by rememberUpdatedState(steps)
 
     val sim = remember { SliderSim(rawFraction) }
-    val wakeTick = remember { mutableIntStateOf(0) }
+    val wakeChannel = remember { Channel<Unit>(Channel.CONFLATED) }
     val renderFraction = remember { mutableFloatStateOf(rawFraction) }
     val renderPress = remember { mutableFloatStateOf(0f) }
     val renderStretch = remember { mutableFloatStateOf(0f) }
+    val lensPath = remember { Path() }
 
     LaunchedEffect(rawFraction, reduceMotion) {
         sim.targetFraction = rawFraction
@@ -100,12 +101,11 @@ fun GlassSlider(
             renderFraction.floatValue = rawFraction
             renderStretch.floatValue = 0f
         } else if (abs(sim.value.x - rawFraction) > 5e-4f || abs(sim.value.v) > 5e-3f) {
-            wakeTick.intValue++
+            wakeChannel.trySend(Unit)
         }
     }
 
-    LaunchedEffect(wakeTick.intValue, reduceMotion) {
-        if (wakeTick.intValue == 0) return@LaunchedEffect
+    LaunchedEffect(reduceMotion) {
         if (reduceMotion) {
             sim.value.snap(sim.targetFraction)
             sim.press.snap(if (sim.pressed) 1f else 0f)
@@ -115,24 +115,27 @@ fun GlassSlider(
             renderStretch.floatValue = 0f
             return@LaunchedEffect
         }
-        var lastNs = 0L
         while (true) {
-            val keepRunning = withFrameNanos { now ->
-                val dt = if (lastNs == 0L) 1f / 60f else ((now - lastNs) * 1e-9f).coerceIn(1e-4f, 0.05f)
-                lastNs = now
-                val movingVal = stepSpring(sim.value, sim.targetFraction, GlassSprings.SLIDER_VALUE, dt)
-                val targetStretch = (sim.value.v * 0.032f).coerceIn(-0.045f, 0.045f)
-                sim.stretch += (targetStretch - sim.stretch) * (dt * 18f).coerceAtMost(1f)
-                if (abs(sim.stretch) < 1e-4f && !movingVal) sim.stretch = 0f
-                val movingPress = stepSpring(sim.press, if (sim.pressed) 1f else 0f, GlassSprings.PRESS, dt)
+            wakeChannel.receive()
+            var lastNs = 0L
+            while (true) {
+                val keepRunning = withFrameNanos { now ->
+                    val dt = if (lastNs == 0L) 1f / 60f else ((now - lastNs) * 1e-9f).coerceIn(1e-4f, 0.05f)
+                    lastNs = now
+                    val movingVal = stepSpring(sim.value, sim.targetFraction, GlassSprings.SLIDER_VALUE, dt)
+                    val targetStretch = (sim.value.v * 0.032f).coerceIn(-0.045f, 0.045f)
+                    sim.stretch += (targetStretch - sim.stretch) * (dt * 18f).coerceAtMost(1f)
+                    if (abs(sim.stretch) < 1e-4f && !movingVal) sim.stretch = 0f
+                    val movingPress = stepSpring(sim.press, if (sim.pressed) 1f else 0f, GlassSprings.PRESS, dt)
 
-                renderFraction.floatValue = sim.value.x
-                renderPress.floatValue = sim.press.x
-                renderStretch.floatValue = sim.stretch
+                    renderFraction.floatValue = sim.value.x
+                    renderPress.floatValue = sim.press.x
+                    renderStretch.floatValue = sim.stretch
 
-                movingVal || movingPress || sim.pressed || abs(sim.stretch) > 1e-4f
+                    movingVal || movingPress || sim.pressed || abs(sim.stretch) > 1e-4f
+                }
+                if (!keepRunning) break
             }
-            if (!keepRunning) break
         }
     }
 
@@ -165,7 +168,7 @@ fun GlassSlider(
                     val startedOnThumb = abs(down.position.x - currentThumbX) <= thumbHalfRestPx * 1.4f
 
                     sim.pressed = true
-                    wakeTick.intValue++
+                    wakeChannel.trySend(Unit)
 
                     var decided = false
                     var isHorizontal = false
@@ -208,12 +211,12 @@ fun GlassSlider(
                                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             }
                             emitFraction(f)
-                            wakeTick.intValue++
+                            wakeChannel.trySend(Unit)
                         }
                     }
 
                     sim.pressed = false
-                    wakeTick.intValue++
+                    wakeChannel.trySend(Unit)
                 }
             },
     ) {
@@ -262,17 +265,16 @@ fun GlassSlider(
 
             // 2. Optical track refraction inside the clear glass lens (magnifies & bends track bar!).
             if (lens.clear > 0.03f) {
-                val lensPath = Path().apply {
-                    addRoundRect(
-                        RoundRect(
-                            left = thumbCx - hw,
-                            top = cy - hh,
-                            right = thumbCx + hw,
-                            bottom = cy + hh,
-                            cornerRadius = CornerRadius(hh),
-                        ),
-                    )
-                }
+                lensPath.rewind()
+                lensPath.addRoundRect(
+                    RoundRect(
+                        left = thumbCx - hw,
+                        top = cy - hh,
+                        right = thumbCx + hw,
+                        bottom = cy + hh,
+                        cornerRadius = CornerRadius(hh),
+                    ),
+                )
                 clipPath(lensPath) {
                     val magTrackH = trackH * (1f + 0.45f * lens.clear)
                     drawRoundRect(
@@ -343,9 +345,10 @@ fun GlassSwitch(
     val latestOnChange by rememberUpdatedState(onCheckedChange)
 
     val sim = remember { SwitchSim(checked) }
-    val wakeTick = remember { mutableIntStateOf(0) }
+    val wakeChannel = remember { Channel<Unit>(Channel.CONFLATED) }
     val renderPos = remember { mutableFloatStateOf(if (checked) 1f else 0f) }
     val renderPress = remember { mutableFloatStateOf(0f) }
+    val lensPath = remember { Path() }
 
     LaunchedEffect(checked, reduceMotion) {
         sim.checked = checked
@@ -357,13 +360,12 @@ fun GlassSwitch(
         } else {
             val goal = if (checked) 1f else 0f
             if (abs(sim.pos.x - goal) > 5e-4f || abs(sim.pos.v) > 5e-3f) {
-                wakeTick.intValue++
+                wakeChannel.trySend(Unit)
             }
         }
     }
 
-    LaunchedEffect(wakeTick.intValue, reduceMotion) {
-        if (wakeTick.intValue == 0) return@LaunchedEffect
+    LaunchedEffect(reduceMotion) {
         if (reduceMotion) {
             sim.pos.snap(sim.dragPos ?: if (sim.checked) 1f else 0f)
             sim.press.snap(if (sim.pressed) 1f else 0f)
@@ -371,27 +373,30 @@ fun GlassSwitch(
             renderPress.floatValue = sim.press.x
             return@LaunchedEffect
         }
-        var lastNs = 0L
         while (true) {
-            val keepRunning = withFrameNanos { now ->
-                val dt = if (lastNs == 0L) 1f / 60f else ((now - lastNs) * 1e-9f).coerceIn(1e-4f, 0.05f)
-                lastNs = now
-                val dp = sim.dragPos
-                val target = dp ?: if (sim.checked) 1f else 0f
-                val travelling = dp == null && abs(sim.pos.x - target) > 0.08f
-                val movingPos = if (dp != null) {
-                    stepSpring(sim.pos, target, 40f, 1f, dt)
-                } else {
-                    stepSpring(sim.pos, target, GlassSprings.SWITCH_TRAVEL, dt)
+            wakeChannel.receive()
+            var lastNs = 0L
+            while (true) {
+                val keepRunning = withFrameNanos { now ->
+                    val dt = if (lastNs == 0L) 1f / 60f else ((now - lastNs) * 1e-9f).coerceIn(1e-4f, 0.05f)
+                    lastNs = now
+                    val dp = sim.dragPos
+                    val target = dp ?: if (sim.checked) 1f else 0f
+                    val travelling = dp == null && abs(sim.pos.x - target) > 0.08f
+                    val movingPos = if (dp != null) {
+                        stepSpring(sim.pos, target, 90f, 1f, dt)
+                    } else {
+                        stepSpring(sim.pos, target, GlassSprings.SWITCH_TRAVEL, dt)
+                    }
+                    val movingPress = stepSpring(sim.press, if (sim.pressed || travelling) 1f else 0f, GlassSprings.LENS_PRESS, dt)
+
+                    renderPos.floatValue = sim.pos.x
+                    renderPress.floatValue = sim.press.x
+
+                    movingPos || movingPress || sim.pressed || dp != null
                 }
-                val movingPress = stepSpring(sim.press, if (sim.pressed || travelling) 1f else 0f, GlassSprings.PRESS, dt)
-
-                renderPos.floatValue = sim.pos.x
-                renderPress.floatValue = sim.press.x
-
-                movingPos || movingPress || sim.pressed || dp != null
+                if (!keepRunning) break
             }
-            if (!keepRunning) break
         }
     }
 
@@ -422,7 +427,7 @@ fun GlassSwitch(
                     trail.addLast(startX to down.uptimeMillis)
 
                     sim.pressed = true
-                    wakeTick.intValue++
+                    wakeChannel.trySend(Unit)
 
                     while (true) {
                         val event = awaitPointerEvent()
@@ -443,14 +448,14 @@ fun GlassSwitch(
                         if (moved) {
                             change.consume()
                             sim.dragPos = (startPos + dx / travelPx).coerceIn(0f, 1f)
-                            wakeTick.intValue++
+                            wakeChannel.trySend(Unit)
                         }
                     }
 
                     sim.pressed = false
                     val finalDrag = sim.dragPos
                     sim.dragPos = null
-                    wakeTick.intValue++
+                    wakeChannel.trySend(Unit)
 
                     if (!cancelled) {
                         val first = trail.first()
@@ -503,17 +508,16 @@ fun GlassSwitch(
 
             // 2. Optical magnified track shine seen inside the clear glass lens while crossing.
             if (lens.clear > 0.03f) {
-                val lensPath = Path().apply {
-                    addRoundRect(
-                        RoundRect(
-                            left = knobCx - lens.halfW,
-                            top = knobCy - lens.halfH,
-                            right = knobCx + lens.halfW,
-                            bottom = knobCy + lens.halfH,
-                            cornerRadius = CornerRadius(lens.halfH),
-                        ),
-                    )
-                }
+                lensPath.rewind()
+                lensPath.addRoundRect(
+                    RoundRect(
+                        left = knobCx - lens.halfW,
+                        top = knobCy - lens.halfH,
+                        right = knobCx + lens.halfW,
+                        bottom = knobCy + lens.halfH,
+                        cornerRadius = CornerRadius(lens.halfH),
+                    ),
+                )
                 clipPath(lensPath) {
                     val magH = h * (1f + 0.16f * lens.clear)
                     drawRoundRect(

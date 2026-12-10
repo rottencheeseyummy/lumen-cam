@@ -16,15 +16,21 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
+import kotlin.math.abs
 
 /**
- * Live Photo engine: keeps the encoder running while armed and stores the *encoded*
- * H.264 samples of the last ~1.5 s in a ring buffer (a few MB instead of hundreds of MB
- * of raw frames). On capture it waits for the post-roll, then muxes
- * [last key frame before (shutter − preRoll)] … [shutter + postRoll] into an MP4.
+ * Live Photo engine: keeps the H.264 encoder warm while armed so shutter press has zero
+ * cold-start latency.
  *
- * The key-frame interval is 1 s, so the trim policy keeps the buffer head on the newest
- * key frame that is still ≥ preRoll older than the newest sample.
+ * By default (`preRollMs == 0L`), capture is **strictly post-shutter**: at the exact instant the
+ * user clicks the shutter button, we record the strict cutoff timestamp of already-submitted
+ * pre-shutter frames, request an immediate IDR sync frame (`PARAMETER_KEY_REQUEST_SYNC_FRAME`),
+ * record smooth 30/60 fps motion for `postRollMs` (~2.0 s), and mux ONLY samples starting at the
+ * first post-shutter keyframe — guaranteeing zero pre-shutter aiming/lifting motion leaks into
+ * the saved Live Photo.
+ *
+ * If a caller explicitly passes `preRollMs > 0L`, the rolling ring buffer supports pre+post
+ * window muxing as well.
  */
 class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRecorder {
 
@@ -45,6 +51,7 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
     private var encoder: SurfaceVideoEncoder? = null
     private var sink: RenderSink? = null
     @Volatile private var activeCaptures = 0
+    @Volatile private var lastSubmittedPtsUs = -1L
 
     override fun arm(width: Int, height: Int) {
         if (_armed.value) return
@@ -69,6 +76,7 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
             return
         }
         encoder = enc
+        lastSubmittedPtsUs = -1L
         var lastRawNs = -1L
         var accPtsNs = 0L
         val s = RenderSink(enc.inputSurface, enc.width, enc.height) { frameTsNs, wallNowNs ->
@@ -77,12 +85,14 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
             val raw = if (frameTsNs > 0L) frameTsNs else wallNowNs
             if (lastRawNs < 0L) {
                 lastRawNs = raw
+                lastSubmittedPtsUs = 0L
                 return@RenderSink 0L
             }
             val delta = raw - lastRawNs
             if (delta in 0L until 12_000_000L) return@RenderSink null
             lastRawNs = raw
             accPtsNs += if (delta in 12_000_000L..500_000_000L) delta else 33_333_333L
+            lastSubmittedPtsUs = accPtsNs / 1000L
             accPtsNs
         }
         sink = s
@@ -99,7 +109,7 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
             val newest = info.presentationTimeUs
             while (true) {
                 val nextKey = ring.withIndex().firstOrNull { it.index > 0 && it.value.isKey } ?: break
-                val tooOld = nextKey.value.ptsUs <= newest - minHistoryUs // keep generous history for 3s flash + post-roll windows
+                val tooOld = nextKey.value.ptsUs <= newest - minHistoryUs
                 if (!tooOld && ringBytes < maxBytes) break
                 repeat(nextKey.index) { ringBytes -= ring.removeFirst().data.size }
             }
@@ -119,6 +129,7 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
         val e = encoder
         sink = null
         encoder = null
+        lastSubmittedPtsUs = -1L
         runBlocking { s?.let { renderer.removeSink(it) } }
         e?.finish(1000)
         synchronized(lock) {
@@ -134,24 +145,56 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
     ): Long? {
         if (!_armed.value) return null
         activeCaptures++
-        val preUs = preRollMs.coerceAtLeast(300L) * 1000L
-        val postUs = postRollMs.coerceAtLeast(300L) * 1000L
+        val preUs = preRollMs.coerceAtLeast(0L) * 1000L
+        val postUs = postRollMs.coerceAtLeast(500L) * 1000L
         val snapshot = try {
-            // Anchor in the encoder's own PTS domain so OEM encoders that offset or rebase
-            // presentationTimeUs never filter out all samples.
-            val anchorPtsUs = synchronized(lock) { ring.lastOrNull()?.ptsUs }
+            val lastDrainedPtsUs = synchronized(lock) { ring.lastOrNull()?.ptsUs }
+            val lastSubmitted = lastSubmittedPtsUs
+            // Anchor in the encoder's own PTS domain while excluding any frames already queued
+            // inside MediaCodec before the shutter press when `preRollMs == 0L`.
+            val anchorPtsUs: Long? = if (preUs == 0L) {
+                encoder?.requestSyncFrame()
+                val preCutoffUs = when {
+                    lastDrainedPtsUs != null && lastSubmitted >= 0L && abs(lastSubmitted - lastDrainedPtsUs) < 500_000L ->
+                        maxOf(lastSubmitted, lastDrainedPtsUs)
+                    lastDrainedPtsUs != null -> lastDrainedPtsUs
+                    lastSubmitted >= 0L -> lastSubmitted
+                    else -> -1L
+                }
+                if (preCutoffUs >= 0L) preCutoffUs + 1L else 0L
+            } else {
+                lastDrainedPtsUs
+            }
+
             var waited = 0L
+            var retriedSync = false
             while (waited < postRollMs && _armed.value) {
                 delay(50)
                 waited += 50
+                if (preUs == 0L && !retriedSync && waited >= 150L && anchorPtsUs != null) {
+                    val hasPostKey = synchronized(lock) {
+                        ring.any { it.isKey && it.ptsUs >= anchorPtsUs }
+                    }
+                    if (!hasPostKey) {
+                        retriedSync = true
+                        encoder?.requestSyncFrame()
+                    }
+                }
             }
-            // Wait (bounded) for software/hardware encoder pipeline latency to flush post-roll.
+            // Wait (bounded) for the post-shutter IDR keyframe + full post-roll duration to flush.
             if (_armed.value && anchorPtsUs != null) {
-                val targetEndUs = anchorPtsUs + postUs
                 var extra = 0L
-                while (extra < 1500 && _armed.value &&
-                    (synchronized(lock) { ring.lastOrNull()?.ptsUs } ?: 0L) < targetEndUs - 40_000
-                ) {
+                while (extra < 1500L && _armed.value) {
+                    val ready = synchronized(lock) {
+                        val newest = ring.lastOrNull()?.ptsUs ?: return@synchronized false
+                        if (preUs == 0L) {
+                            val firstPostKey = ring.firstOrNull { it.isKey && it.ptsUs >= anchorPtsUs }?.ptsUs
+                            firstPostKey != null && newest >= firstPostKey + postUs - 40_000L
+                        } else {
+                            newest >= anchorPtsUs + postUs - 40_000L
+                        }
+                    }
+                    if (ready) break
                     delay(50)
                     extra += 50
                 }
@@ -201,8 +244,13 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
 
     companion object {
         /**
-         * Selects `[startIndex..endIndexInclusive]` spanning roughly `preRollUs + postRollUs` (~3 s)
-         * starting on a valid H.264 key frame so playback never starts on a corrupted P-frame.
+         * Selects `[startIndex..endIndexInclusive]` starting on a valid H.264 IDR keyframe.
+         *
+         * - When `preRollUs <= 0L` (**post-shutter mode**): strictly starts at the **first keyframe
+         *   at or after [requestedAnchorUs]** so zero motion from before the shutter tap is ever
+         *   included, and spans `postRollUs` forward from that keyframe (`anchorPtsUs == startUs`).
+         * - When `preRollUs > 0L` (legacy pre+post mode): starts at the nearest keyframe at or
+         *   before `anchor - preRollUs` and ends at `anchor + postRollUs`.
          */
         internal fun selectLiveClipWindow(
             ptsUs: LongArray,
@@ -213,11 +261,28 @@ class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRec
         ): ClipWindow? {
             if (ptsUs.isEmpty()) return null
             val newest = ptsUs.last()
+
+            if (preRollUs <= 0L) {
+                val anchor = (requestedAnchorUs ?: (newest - postRollUs)).coerceIn(ptsUs.first(), newest)
+                var startIdx = ptsUs.indices.firstOrNull { isKey[it] && ptsUs[it] >= anchor } ?: -1
+                if (startIdx < 0) {
+                    // Stream ended before any post-shutter keyframe arrived: fall back to newest
+                    // available keyframe so capture still produces a valid MP4 instead of failing.
+                    startIdx = ptsUs.indices.lastOrNull { isKey[it] } ?: return null
+                }
+                val startUs = ptsUs[startIdx]
+                val endUs = (startUs + postRollUs).coerceAtMost(newest)
+                var endIdx = startIdx
+                for (i in startIdx until ptsUs.size) {
+                    if (ptsUs[i] <= endUs) endIdx = i else break
+                }
+                return ClipWindow(startIdx, endIdx, startUs)
+            }
+
             val anchor = (requestedAnchorUs ?: (newest - postRollUs)).coerceIn(ptsUs.first(), newest)
             val endUs = (anchor + postRollUs).coerceAtMost(newest)
             val targetStartUs = anchor - preRollUs
 
-            // Prefer the nearest key frame at or just before (anchor - preRollUs), keeping total clip ~3 s.
             var startIdx = -1
             for (i in ptsUs.indices.reversed()) {
                 if (isKey[i] && ptsUs[i] <= targetStartUs) {

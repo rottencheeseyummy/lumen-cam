@@ -92,13 +92,13 @@ class CapturePhotoUseCase(
         val usesFlashPulse = armedRecorder != null && (flash == FlashMode.ON || flash == FlashMode.AUTO)
 
         // Without a flash pulse, start strict post-shutter Live Photo capture (preRollMs = 0,
-        // ~2.0 s forward) right on shutter press so zero pre-shutter motion leaks into the clip.
+        // ~2.5 s forward) right on shutter press so zero pre-shutter motion leaks into the clip.
         // With flash ON/AUTO, capture the flash-lit still FIRST so the LED fires immediately on
-        // press, then record ~2.0 s cleanly after the flash finishes (zero dark pre-flash frames).
+        // press, then record ~2.5 s cleanly after the flash finishes (zero dark pre-flash frames).
         var liveJob = if (armedRecorder != null && !usesFlashPulse) {
             async {
                 val clip = File(cacheDir(), "live_${System.nanoTime()}.mp4")
-                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 2_000L, preRollMs = 0L)
+                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 2_500L, preRollMs = 0L)
                 if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
                     clip.delete()
                     null
@@ -112,17 +112,22 @@ class CapturePhotoUseCase(
         val baseName = MediaNames.base(photo.timestampMs)
 
         if (armedRecorder != null && usesFlashPulse) {
-            // Flash just finished & the flash-lit JPEG is secured: record ~2.0 s strictly after
+            // Flash just finished & the flash-lit JPEG is secured: record ~2.5 s strictly after
             // flash completion so no pre-shutter or dark pre-flash motion enters the Live Photo.
             liveJob = async {
                 val clip = File(cacheDir(), "live_${System.nanoTime()}.mp4")
-                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 2_000L, preRollMs = 0L)
+                val shutterUs = armedRecorder.capture(clip, request.renderedFrameRotation, postRollMs = 2_500L, preRollMs = 0L)
                 if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
                     clip.delete()
                     null
                 }
             }
         }
+
+        // Finish Live Photo 60 fps CFR motion recording BEFORE launching heavy full-res GPU JPEG
+        // processing so the GPU & RAM bus stay 100% dedicated to silky Live Photo encoding with
+        // zero competing EGL context / 12 MP bitmap decode stalls!
+        val liveClip = liveJob?.await()
 
         val geo = if (settings.geotag) location.currentLocation() else null
         val nightBoost = mode == CaptureMode.NIGHT && !nightExtensionActive
@@ -166,7 +171,6 @@ class CapturePhotoUseCase(
 
         // Embed Live Photo MP4 inside the JPEG as a single Android Motion Photo 1.0 file
         // (no separate .mp4 file polluting the gallery).
-        val liveClip = liveJob?.await()
         val saved = if (liveClip != null) {
             val (clipFile, shutterUs) = liveClip
             val merged = File(cacheDir(), "${baseName}$MOTION_SUFFIX.jpg")

@@ -165,9 +165,6 @@ private fun CameraScreen(
     onOpenLutStudio: () -> Unit,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
-    val stats by vm.renderStats.collectAsStateWithLifecycle()
-    val histogram by vm.histogram.collectAsStateWithLifecycle()
-    val exposure by vm.exposure.collectAsStateWithLifecycle()
     val rendererError by vm.rendererError.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val view = LocalView.current
@@ -321,6 +318,7 @@ private fun CameraScreen(
             }
 
             if (state.settings.showPerformanceHud) {
+                val stats by vm.renderStats.collectAsStateWithLifecycle()
                 val uiFps = rememberUiFps(true)
                 PerformanceHud(
                     stats, uiFps, state.eisActive, state.backend.name,
@@ -425,8 +423,6 @@ private fun CameraScreen(
             BottomControls(
                 vm = vm,
                 state = state,
-                histogram = histogram,
-                exposure = exposure,
                 iconRotation = iconRotation,
                 landscape = landscape,
                 maxPanelHeight = maxHeight * 0.42f,
@@ -655,8 +651,6 @@ private fun TopBar(
 private fun BottomControls(
     vm: CameraViewModel,
     state: CameraUiState,
-    histogram: IntArray?,
-    exposure: com.littlekenzy.lumencam.domain.camera.ExposureInfo?,
     iconRotation: Float,
     landscape: Boolean,
     maxPanelHeight: Dp,
@@ -713,22 +707,26 @@ private fun BottomControls(
                     modifier = panelModifier,
                 )
                 CameraPanel.CURVES -> CurvesPanel(state.look.curve, vm::onCurve, panelModifier)
-                CameraPanel.PRO -> ProPanel(
-                    caps = state.caps,
-                    manual = state.manual,
-                    exposure = exposure,
-                    histogram = histogram,
-                    peaking = state.peaking,
-                    zebra = state.zebra,
-                    histogramOn = state.histogram,
-                    rawEnabled = state.settings.saveRawWithJpeg,
-                    rawAvailable = state.caps?.supportsRaw == true,
-                    backendLabel = if (state.backend == CameraBackend.CAMERA2) "Camera2 engine" else "CameraX engine",
-                    onManual = vm::onManualSettings,
-                    onAssist = { p, z, h -> vm.onToggleAssist(p, z, h) },
-                    onToggleRaw = vm::onToggleRaw,
-                    modifier = panelModifier,
-                )
+                CameraPanel.PRO -> {
+                    val histogram by vm.histogram.collectAsStateWithLifecycle()
+                    val exposure by vm.exposure.collectAsStateWithLifecycle()
+                    ProPanel(
+                        caps = state.caps,
+                        manual = state.manual,
+                        exposure = exposure,
+                        histogram = histogram,
+                        peaking = state.peaking,
+                        zebra = state.zebra,
+                        histogramOn = state.histogram,
+                        rawEnabled = state.settings.saveRawWithJpeg,
+                        rawAvailable = state.caps?.supportsRaw == true,
+                        backendLabel = if (state.backend == CameraBackend.CAMERA2) "Camera2 engine" else "CameraX engine",
+                        onManual = vm::onManualSettings,
+                        onAssist = { p, z, h -> vm.onToggleAssist(p, z, h) },
+                        onToggleRaw = vm::onToggleRaw,
+                        modifier = panelModifier,
+                    )
+                }
                 else -> Spacer(Modifier.height(1.dp))
             }
         }

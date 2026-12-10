@@ -1176,13 +1176,18 @@ class CameraViewModel @Inject constructor(
             _state.update { it.copy(liveArmed = false) }
             return
         }
-        if (live.isArmed.value) return
+        val targetFps = if (st.quality.allow60FpsVideo) 60 else 30
+        if (live.isArmed.value) {
+            // Re-arm cleanly if quality tier switched between 30 fps and 60 fps CFR.
+            val currentFps = (live as? com.littlekenzy.lumencam.rendering.encoder.LivePhotoRingRecorder)?.currentFps ?: targetFps
+            if (currentFps == targetFps) return
+        }
         viewModelScope.launch {
             // Wait for the renderer to know the scene size (first camera frame).
             repeat(30) {
                 val (w, h) = renderer.sceneSize
                 if (w > 0 && h > 0) {
-                    live.arm(w, h)
+                    live.arm(w, h, targetFps)
                     _state.update { it.copy(liveArmed = live.isArmed.value) }
                     return@launch
                 }

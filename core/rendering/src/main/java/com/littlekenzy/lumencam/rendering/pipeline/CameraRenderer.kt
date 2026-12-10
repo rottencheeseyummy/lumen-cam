@@ -70,6 +70,13 @@ class RenderSink(
      */
     val forcedCfrFps: Int = 0,
     val slotsFor: ((frameTimestampNs: Long, wallNowNs: Long) -> List<PacedSlot>)? = null,
+    /**
+     * Always-on background sink (Live Photo warm encoder). Background sinks never block the
+     * viewfinder histogram/blur while idle; [isActive] reports when a Live Photo clip is actively
+     * being recorded so the renderer can temporarily skip `glReadPixels` histogram stalls.
+     */
+    val background: Boolean = false,
+    val isActive: () -> Boolean = { true },
     val ptsFor: (frameTimestampNs: Long, wallNowNs: Long) -> Long?,
 ) {
     internal var eglSurface: EGLSurface? = null
@@ -132,6 +139,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private val texMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
     private val uvMatrix = FloatArray(16)
     private val uvMatrixB = FloatArray(16)
+    private val normS = FloatArray(16)
+    private val normOut = FloatArray(16)
+    private val displayDensity = context.resources.displayMetrics.density
     private var frameTimestampNs = 0L
 
     @Volatile private var rotationDeg = 0
@@ -340,8 +350,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             .getOrNull()
         if (sink.eglSurface != null) {
             sinks.add(sink)
-            recordingActive = sinks.isNotEmpty()
-            highFpsRecording = sinks.any { it.forcedCfrFps >= 60 }
+            recordingActive = sinks.any { !it.background }
+            highFpsRecording = sinks.any { !it.background && it.forcedCfrFps >= 60 }
         }
     }
 
@@ -350,8 +360,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         val done = CompletableDeferred<Unit>()
         handler.post {
             sinks.remove(sink)
-            recordingActive = sinks.isNotEmpty()
-            highFpsRecording = sinks.any { it.forcedCfrFps >= 60 }
+            recordingActive = sinks.any { !it.background }
+            highFpsRecording = sinks.any { !it.background && it.forcedCfrFps >= 60 }
             val core = egl
             sink.eglSurface?.let { s ->
                 core?.let { c ->
@@ -490,13 +500,13 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         val ra = r(a); val rb = r(b); val rc = r(c); val rd = r(d)
         val s00 = ra; val s01 = -rc; val s10 = rb; val s11 = -rd
         if (s00 == 1f && s11 == 1f && s01 == 0f && s10 == 0f) return // already a pure flip
-        val s = FloatArray(16)
+        val s = normS
+        s.fill(0f)
         s[0] = s00; s[1] = s10; s[4] = s01; s[5] = s11; s[10] = 1f; s[15] = 1f
         s[12] = 0.5f - (s00 * 0.5f + s01 * 0.5f)
         s[13] = 0.5f - (s10 * 0.5f + s11 * 0.5f)
-        val out = FloatArray(16)
-        Matrix.multiplyMM(out, 0, m, 0, s, 0)
-        out.copyInto(m)
+        Matrix.multiplyMM(normOut, 0, m, 0, s, 0)
+        normOut.copyInto(m)
     }
 
     private fun drawFrame(newCameraFrame: Boolean = false) {
@@ -622,11 +632,13 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             }
 
             // [4]+[5] backdrop blur + liquid glass composite to screen on EVERY camera frame (full 60 fps
-            // smooth viewfinder!). While recording 60 fps, update the frosted 1/4-res blur backdrop every
-            // 3rd frame (visually identical behind the 2 small recording pills) so we save 2 FBO passes/frame
-            // while keeping the live uScene viewfinder & MediaCodec encoder both rock-solid at 60 fps.
+            // smooth viewfinder!). While actively encoding 60 fps (video or active Live Photo burst),
+            // update the frosted 1/4-res blur backdrop every 3rd frame (visually identical behind the
+            // small glass pills) to save 2 FBO passes/frame and keep encoder pacing rock-solid at 60 fps.
+            val activeEncodeNow = recordingActive || sinks.any { it.background && it.isActive() }
+            val highFpsEncodeNow = highFpsRecording || sinks.any { it.background && it.forcedCfrFps >= 60 && it.isActive() }
             if (target != null && windowW > 0 && windowH > 0) {
-                val needBlur = !highFpsRecording || cachedBackdropTex == 0 || (blurFrameCounter % 3 == 0)
+                val needBlur = !highFpsEncodeNow || cachedBackdropTex == 0 || (blurFrameCounter % 3 == 0)
                 blurFrameCounter++
                 val backdrop = if (needBlur) {
                     blur(scene, spread = 1.6f, iterations = 1).also { cachedBackdropTex = it }
@@ -648,9 +660,9 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 hasPrevGraded = true
             }
 
-            // [6] histogram (skip glReadPixels flush during ANY active video recording so GPU never stalls!)
+            // [6] histogram (skip glReadPixels flush during ANY active video/Live Photo capture so GPU never stalls!)
             frameCount++
-            if (histogramEnabled && !recordingActive && frameCount % 6 == 0) readHistogram(scene)
+            if (histogramEnabled && !activeEncodeNow && frameCount % 6 == 0) readHistogram(scene)
         } catch (t: Throwable) {
             Log.e(TAG, "drawFrame failed", t)
         }
@@ -772,11 +784,11 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         GLES30.glUniform1i(u["uRectCount"], n)
         GLES30.glUniform1f(u["uRefraction"], if (q.glassRefraction) 1f else 0f)
         // COHESION.reachMax = 6 CSS px (bilalgursen/liquid-glass v3.2): crisp liquid bridge when controls touch.
-        GLES30.glUniform1f(u["uMerge"], 6f * context.resources.displayMetrics.density)
+        GLES30.glUniform1f(u["uMerge"], 6f * displayDensity)
         val tint = glassTint
         GLES30.glUniform4f(u["uGlassTint"], tint.r, tint.g, tint.b, tint.amount)
         GLES30.glUniform1f(u["uReflectivity"], glassReflectivity)
-        GLES30.glUniform1f(u["uDensity"], context.resources.displayMetrics.density)
+        GLES30.glUniform1f(u["uDensity"], displayDensity)
         GLES30.glUniform1f(u["uAmbientDim"], 0.42f)
         GLES30.glUniform1f(u["uPeaking"], if (peaking && q.focusPeaking) 1f else 0f)
         GLES30.glUniform1f(u["uZebra"], if (zebra) 1f else 0f)

@@ -106,4 +106,25 @@ class LivePhotoWindowTest {
         val duration = pts[w.endIndexInclusive] - pts[w.startIndex]
         assertTrue("Expected full ~2.0 s post-roll after keyframe, got ${duration / 1e6} s", duration >= 1_950_000L)
     }
+
+    @Test
+    fun postShutterLivePhoto_60fpsCfrProducesFull2500msSmoothClip() {
+        val (pts, keys) = makeRing(seconds = 4, fps = 60)
+        // Fresh capture-gated 60 fps session starting at pts = 0 with immediate IDR keyframe.
+        val w = LivePhotoRingRecorder.selectLiveClipWindow(
+            ptsUs = pts,
+            isKey = keys,
+            requestedAnchorUs = 0L,
+            preRollUs = 0L,
+            postRollUs = 2_500_000L,
+        )
+        assertNotNull(w)
+        w!!
+        assertEquals(0, w.startIndex)
+        assertTrue(keys[w.startIndex])
+        val frameCount = w.endIndexInclusive - w.startIndex + 1
+        assertTrue("Expected ~150 frames at locked 60 fps over 2.5 s, got $frameCount", frameCount >= 149)
+        val duration = pts[w.endIndexInclusive] - pts[w.startIndex]
+        assertTrue("Expected ~2.5 s duration, got ${duration / 1e6} s", duration in 2_450_000L..2_550_000L)
+    }
 }

@@ -60,4 +60,28 @@ class CameraMathTest {
         assertTrue(bottomRight[0] + bottomRight[2] <= w)
         assertTrue(bottomRight[1] + bottomRight[3] <= h)
     }
+
+    @Test
+    fun pickSmoothPhotoFpsRange_prefers60FpsRangesForLivePhoto() {
+        val withVar60 = listOf(
+            com.littlekenzy.lumencam.domain.model.IntSpan(15, 30),
+            com.littlekenzy.lumencam.domain.model.IntSpan(30, 30),
+            com.littlekenzy.lumencam.domain.model.IntSpan(24, 60),
+            com.littlekenzy.lumencam.domain.model.IntSpan(30, 60),
+        )
+        assertEquals(com.littlekenzy.lumencam.domain.model.IntSpan(30, 60), CameraMath.pickSmoothPhotoFpsRange(withVar60))
+
+        val only15to60 = listOf(
+            com.littlekenzy.lumencam.domain.model.IntSpan(15, 30),
+            com.littlekenzy.lumencam.domain.model.IntSpan(15, 60),
+            com.littlekenzy.lumencam.domain.model.IntSpan(30, 30),
+        )
+        assertEquals(com.littlekenzy.lumencam.domain.model.IntSpan(15, 60), CameraMath.pickSmoothPhotoFpsRange(only15to60))
+
+        val only30 = listOf(
+            com.littlekenzy.lumencam.domain.model.IntSpan(15, 30),
+            com.littlekenzy.lumencam.domain.model.IntSpan(30, 30),
+        )
+        assertEquals(com.littlekenzy.lumencam.domain.model.IntSpan(30, 30), CameraMath.pickSmoothPhotoFpsRange(only30))
+    }
 }

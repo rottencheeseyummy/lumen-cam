@@ -109,7 +109,7 @@ class CaptureSuperResZoomUseCase(
                 val shutterUs = armedRecorder.capture(
                     clip,
                     request.renderedFrameRotation,
-                    postRollMs = 2_000L,
+                    postRollMs = 2_500L,
                     preRollMs = 0L,
                 )
                 if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
@@ -197,7 +197,7 @@ class CaptureSuperResZoomUseCase(
                 val shutterUs = armedRecorder.capture(
                     clip,
                     request.renderedFrameRotation,
-                    postRollMs = 2_000L,
+                    postRollMs = 2_500L,
                     preRollMs = 0L,
                 )
                 if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
@@ -206,6 +206,10 @@ class CaptureSuperResZoomUseCase(
                 }
             }
         }
+
+        // Finish Live Photo 60 fps CFR recording BEFORE multi-frame decode & heavy native C++17
+        // Super-Res fusion so CPU/GPU stay 100% uncontested during the Live Photo motion clip.
+        val liveClip = liveJob?.await()
 
         val refPhoto = burstPhotos.first()
         val baseName = MediaNames.base(refPhoto.timestampMs)
@@ -229,7 +233,7 @@ class CaptureSuperResZoomUseCase(
                 minLongEdge = quality.maxProcessLongEdge,
                 digitalZoomCrop = ez,
                 minOutputLongEdge = if (isHybridForceZoom) 2048 else 0,
-                liveClip = liveJob?.await(),
+                liveClip = liveClip,
                 deleteSourceAfter = true,
             )
             return@coroutineScope SuperResCaptureResult(saved = saved, metrics = null)
@@ -312,7 +316,7 @@ class CaptureSuperResZoomUseCase(
                     minLongEdge = quality.maxProcessLongEdge,
                     digitalZoomCrop = ez,
                     minOutputLongEdge = if (isHybridForceZoom) 2048 else 0,
-                    liveClip = liveJob?.await(),
+                    liveClip = liveClip,
                     deleteSourceAfter = true,
                 )
                 return@coroutineScope SuperResCaptureResult(saved = saved, metrics = null)
@@ -407,7 +411,7 @@ class CaptureSuperResZoomUseCase(
                 minLongEdge = maxOf(quality.maxProcessLongEdge, maxOf(outW, outH)),
                 digitalZoomCrop = 1f,
                 minOutputLongEdge = if (isHybridForceZoom && maxOf(outW, outH) < 2048) 2048 else 0,
-                liveClip = liveJob?.await(),
+                liveClip = liveClip,
                 deleteSourceAfter = true,
             )
             fusedJpeg = null
@@ -415,6 +419,7 @@ class CaptureSuperResZoomUseCase(
         } finally {
             burstPhotos.forEach { runCatching { it.jpegFile.delete() } }
             fusedJpeg?.let { runCatching { it.delete() } }
+            liveClip?.first?.let { if (it.exists()) runCatching { it.delete() } }
         }
     }
 

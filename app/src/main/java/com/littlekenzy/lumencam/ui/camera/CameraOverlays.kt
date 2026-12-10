@@ -110,11 +110,11 @@ fun GridOverlay(modifier: Modifier = Modifier) {
     }
 }
 
-/** Device roll angle in degrees from the gravity sensor (low-pass filtered). */
+/** Device roll angle in degrees from the gravity sensor (low-pass filtered, draw-phase readable). */
 @Composable
-fun rememberRollDegrees(enabled: Boolean): Float {
+fun rememberRollDegreesState(enabled: Boolean): androidx.compose.runtime.FloatState {
     val context = LocalContext.current
-    var roll by remember { mutableFloatStateOf(0f) }
+    val roll = remember { mutableFloatStateOf(0f) }
     DisposableEffect(enabled) {
         if (!enabled) return@DisposableEffect onDispose { }
         val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -125,7 +125,7 @@ fun rememberRollDegrees(enabled: Boolean): Float {
                 val y = e.values[1]
                 if (abs(x) + abs(y) < 3f) return // lying flat: roll is meaningless
                 val r = Math.toDegrees(atan2(x.toDouble(), y.toDouble())).toFloat()
-                roll += (r - roll) * 0.15f
+                roll.floatValue += (r - roll.floatValue) * 0.15f
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -136,16 +136,26 @@ fun rememberRollDegrees(enabled: Boolean): Float {
     return roll
 }
 
-/** Horizon level: a line that turns gold when the device is level within 1°. */
+/** Device roll angle in degrees from the gravity sensor (low-pass filtered). */
+@Composable
+fun rememberRollDegrees(enabled: Boolean): Float = rememberRollDegreesState(enabled).floatValue
+
+/** Horizon level: pure draw-phase Canvas (0 recompositions per gravity tick), turns gold within 1°. */
 @Composable
 fun LevelIndicator(modifier: Modifier = Modifier) {
-    val roll = rememberRollDegrees(true)
-    // Snap to the nearest landscape/portrait horizon.
-    val target = listOf(0f, 90f, -90f, 180f, -180f).minByOrNull { abs(roll - it) } ?: 0f
-    val delta = roll - target
-    if (abs(delta) > 25f) return
-    val level = abs(delta) < 1f
-    Canvas(modifier.semantics { contentDescription = if (level) "Level" else "Tilted ${delta.roundToInt()} degrees" }) {
+    val rollState = rememberRollDegreesState(true)
+    Canvas(modifier.semantics { contentDescription = "Horizon level indicator" }) {
+        val roll = rollState.floatValue
+        val target = when {
+            abs(roll) <= 45f -> 0f
+            abs(roll - 90f) <= 45f -> 90f
+            abs(roll + 90f) <= 45f -> -90f
+            roll > 0f -> 180f
+            else -> -180f
+        }
+        val delta = roll - target
+        if (abs(delta) > 25f) return@Canvas
+        val level = abs(delta) < 1f
         val cx = size.width / 2f
         val cy = size.height / 2f
         val len = size.width * 0.18f

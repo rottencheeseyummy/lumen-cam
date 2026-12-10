@@ -31,6 +31,8 @@ data class PacedSlot(
  */
 class ConstantFpsPacer(
     val targetFps: Int,
+    /** Max temporal-blend bridge frames inserted for one sensor gap (larger = smoother over HAL stalls). */
+    val defaultMaxBridgeFrames: Int = 3,
 ) {
     init {
         require(targetFps > 0) { "targetFps must be positive" }
@@ -46,7 +48,7 @@ class ConstantFpsPacer(
      * Called once per genuine camera frame at pause-adjusted recording elapsed time [elapsedNs].
      * Returns the exact sequence of [PacedSlot]s ending with the crisp new frame (`blendAlpha = 1f`).
      */
-    fun onCameraFrame(elapsedNs: Long, maxBridgeFrames: Int = 3): List<PacedSlot> {
+    fun onCameraFrame(elapsedNs: Long, maxBridgeFrames: Int = defaultMaxBridgeFrames): List<PacedSlot> {
         if (elapsedNs < 0L) return emptyList()
         if (emittedFrames == 0L) {
             emittedFrames = 1L

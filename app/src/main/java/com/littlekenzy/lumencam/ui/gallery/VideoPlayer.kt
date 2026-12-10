@@ -16,7 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
@@ -110,6 +110,7 @@ fun LivePhotoOverlay(
     LiveTexturePlayer(uri = uri, playing = playing, modifier = modifier, fillCrop = fillCrop)
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 private fun LiveTexturePlayer(
     uri: Uri,
@@ -125,6 +126,7 @@ private fun LiveTexturePlayer(
 
     val player = remember(uri) {
         ExoPlayer.Builder(context).build().apply {
+            setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             setMediaItem(MediaItem.fromUri(uri))
             repeatMode = Player.REPEAT_MODE_ONE
             volume = 0f
@@ -175,10 +177,10 @@ private fun LiveTexturePlayer(
         playing -> 0.02f
         else -> 0f
     }
-    val alpha by animateFloatAsState(targetAlpha, tween(durationMillis = 120), label = "liveAlpha")
+    val alphaState = animateFloatAsState(targetAlpha, tween(durationMillis = 120), label = "liveAlpha")
 
     AndroidView(
-        modifier = modifier.alpha(alpha),
+        modifier = modifier.graphicsLayer { alpha = alphaState.value },
         factory = { ctx ->
             TextureView(ctx).apply {
                 isOpaque = false

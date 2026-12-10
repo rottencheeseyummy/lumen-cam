@@ -362,6 +362,16 @@ fun Modifier.liquidGlass(
         }
     }
 
+    // Fallback sheen brush for API < 33 (remembered once per style instead of allocating per draw).
+    val fallbackSheenBrush = remember(style) {
+        Brush.verticalGradient(
+            0.00f to Color.White.copy(alpha = if (style.isDark) 0.14f else 0.48f),
+            0.30f to Color.White.copy(alpha = if (style.isDark) 0.02f else 0.10f),
+            0.78f to Color.Transparent,
+            1.00f to Color(0xFFFFEBD9).copy(alpha = if (style.isDark) 0.06f else 0.10f),
+        )
+    }
+
     // Internal press light (LIGHT from bilalgursen/liquid-glass engine.ts).
     val lightSim = if (pressLight && !reduceMotion) remember { PressLightState() } else null
     val lightWake = if (pressLight && !reduceMotion) remember { Channel<Unit>(Channel.CONFLATED) } else null
@@ -397,15 +407,7 @@ fun Modifier.liquidGlass(
                 sheen.update(size.width, size.height, densityVal, if (overGpuGlass) 0.38f else 1f)
                 drawOutline(outline, sheen.brush)
             } else {
-                drawOutline(
-                    outline,
-                    Brush.verticalGradient(
-                        0.00f to Color.White.copy(alpha = if (style.isDark) 0.14f else 0.48f),
-                        0.30f to Color.White.copy(alpha = if (style.isDark) 0.02f else 0.10f),
-                        0.78f to Color.Transparent,
-                        1.00f to Color(0xFFFFEBD9).copy(alpha = if (style.isDark) 0.06f else 0.10f),
-                    ),
-                )
+                drawOutline(outline, fallbackSheenBrush)
             }
         }
         .border(rimWidth, rimBrush, shape)

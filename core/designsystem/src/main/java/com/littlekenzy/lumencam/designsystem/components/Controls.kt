@@ -34,13 +34,12 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
@@ -85,11 +84,18 @@ fun ShutterButton(
     val reduceMotion = rememberReduceMotion()
     val pressed = remember { androidx.compose.runtime.mutableStateOf(false) }
 
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (pressed.value) 0.93f else 1f,
         animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
         label = "shutterScale",
     )
+    val ringBrush = remember {
+        Brush.linearGradient(
+            0f to Color.White.copy(alpha = 0.90f),
+            0.50f to Color.White.copy(alpha = 0.42f),
+            1f to Color.White.copy(alpha = 0.80f),
+        )
+    }
     val innerSize by animateDpAsState(
         targetValue = when (visual) {
             ShutterVisual.RECORDING -> 28.dp
@@ -119,7 +125,11 @@ fun ShutterButton(
             .size(82.dp)
             .glassRegion("shutter", 41.dp, order = 10)
             .liquidTouchStretch(enabled = enabled, maxTranslateDp = 6.dp, maxScaleDelta = 0.06f)
-            .scale(scale)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
             .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.4.dp)
             .liquidGlassGlow(CircleShape, active = visual == ShutterVisual.RECORDING, intensity = 0.85f)
             .semantics {
@@ -151,11 +161,6 @@ fun ShutterButton(
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.size(82.dp)) {
-            val ringBrush = Brush.linearGradient(
-                0f to Color.White.copy(alpha = 0.90f),
-                0.50f to Color.White.copy(alpha = 0.42f),
-                1f to Color.White.copy(alpha = 0.80f),
-            )
             drawCircle(
                 brush = ringBrush,
                 radius = size.minDimension / 2f - 5.dp.toPx(),
@@ -189,7 +194,7 @@ fun GlassIconButton(
     val reduceMotion = rememberReduceMotion()
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (pressed) 1.06f else 1f,
         animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
         label = "btn",
@@ -199,7 +204,11 @@ fun GlassIconButton(
             .size(size)
             .then(if (glassKey != null) Modifier.glassRegion(glassKey, size / 2) else Modifier)
             .liquidTouchStretch(enabled = enabled, maxTranslateDp = 4.dp, maxScaleDelta = 0.055f)
-            .scale(scale)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
             .liquidGlass(CircleShape, overGpuGlass = overGpuGlass, rimWidth = 1.dp, pressLight = enabled)
             .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.86f) else Color.Transparent, CircleShape)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
@@ -210,7 +219,7 @@ fun GlassIconButton(
             icon,
             contentDescription = null,
             tint = if (active) Color.Black else tint.copy(alpha = if (enabled) 1f else 0.35f),
-            modifier = Modifier.size(size * 0.5f).rotate(iconRotation),
+            modifier = Modifier.size(size * 0.5f).graphicsLayer { rotationZ = iconRotation },
         )
     }
 }
@@ -230,7 +239,7 @@ fun GlassChip(
 ) {
     val style = LocalGlassStyle.current
     val reduceMotion = rememberReduceMotion()
-    val scale by animateFloatAsState(
+    val scaleState = animateFloatAsState(
         targetValue = if (selected) 1.05f else 1f,
         animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
         label = "chip",
@@ -239,7 +248,11 @@ fun GlassChip(
         modifier = modifier
             .then(if (glassKey != null) Modifier.glassRegion(glassKey, 18.dp) else Modifier)
             .liquidTouchStretch(maxTranslateDp = 3.5.dp, maxScaleDelta = 0.045f)
-            .scale(scale)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
             .liquidGlass(RoundedCornerShape(18.dp), overGpuGlass = overGpuGlass, rimWidth = 1.dp, pressLight = true)
             .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent, RoundedCornerShape(18.dp))
             .clickable(role = Role.Button, onClick = onClick)
@@ -254,7 +267,7 @@ fun GlassChip(
             text,
             style = MaterialTheme.typography.labelMedium,
             color = if (selected) MaterialTheme.colorScheme.primary else style.content,
-            modifier = Modifier.widthIn(min = minWidth).rotate(textRotation),
+            modifier = Modifier.widthIn(min = minWidth).graphicsLayer { rotationZ = textRotation },
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             maxLines = 1,
         )

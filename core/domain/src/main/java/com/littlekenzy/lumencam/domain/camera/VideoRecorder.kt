@@ -53,6 +53,9 @@ sealed interface RecordingState {
 interface LivePhotoRecorder {
     val isArmed: StateFlow<Boolean>
     fun arm(width: Int, height: Int)
+
+    /** Arms with a constant output frame rate (30 or 60 fps) matched to the camera's AE range. */
+    fun arm(width: Int, height: Int, targetFps: Int) = arm(width, height)
     fun disarm()
 
     /**
@@ -63,7 +66,7 @@ interface LivePhotoRecorder {
     suspend fun capture(
         output: File,
         orientationHint: Int,
-        postRollMs: Long = 2_000L,
+        postRollMs: Long = 2_500L,
         preRollMs: Long = 0L,
     ): Long?
 }

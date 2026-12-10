@@ -236,7 +236,7 @@ private fun CameraScreen(
     LaunchedEffect(registry) {
         vm.renderer.setGlassTint(GlassTint.DARK)
         snapshotFlow {
-            registry.regions.values.sortedBy { it.order }.take(8).map {
+            registry.regions.values.sortedBy { it.order }.take(10).map {
                 GlassRegion(it.bounds.left, it.bounds.top, it.bounds.width, it.bounds.height, it.cornerRadiusPx)
             }
         }.collect { vm.onGlassRegions(it) }

@@ -4,9 +4,6 @@ import android.graphics.RuntimeShader
 import android.os.Build
 import android.view.HapticFeedbackConstants
 import androidx.annotation.RequiresApi
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -25,6 +22,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +30,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -57,7 +56,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
@@ -86,8 +86,8 @@ internal fun resolveScrubTabIndex(fingerContentX: Float, tabBounds: List<Pair<Fl
 }
 
 /**
- * Computes optical magnification scale factor (`1.0f .. 1.24f`) for a tab label sitting under
- * the floating crystal zoom-glass lens.
+ * Computes optical magnification scale factor (`1.0f .. 1.0f + maxExtraScale`) for a tab label
+ * sitting under the traveling/held clear glass lens.
  */
 internal fun computeLensMagnification(
     itemCenterX: Float,
@@ -104,18 +104,50 @@ internal fun computeLensMagnification(
     return 1f + maxExtraScale * lp * falloff
 }
 
+private class LensSimulation {
+    val mx = GlassSpring()
+    val mw = GlassSpring()
+    val press = GlassSpring()
+    val bud = GlassSpring(1f)
+    val landGlow = GlassSpring()
+    val velStretch = GlassSpring()
+    val restingFade = GlassSpring(1f)
+
+    var initialised = false
+    var active = false
+    var pressed = false
+    var dragging = false
+    var apart = false
+    var leaving = false
+    var wasTraveling = false
+    var landHoldSec = 0f
+    var dragContentX: Float? = null
+    var targetX = 0f
+    var targetW = 0f
+    var rawStretchTarget = 0f
+    var autoScrollStepPx = 0f
+
+    fun placeAt(centerX: Float, width: Float) {
+        mx.snap(centerX)
+        mw.snap(width)
+    }
+}
+
 /**
- * Interactive Liquid-Glass segmented picker (the camera mode switcher):
+ * Liquid Glass v3.2 segmented control (`GlassTabs` + `GlassLens`), ported directly from
+ * `bilalgursen/liquid-glass` (`glass-lens.tsx` & `engine.ts`, MIT):
  *
- * - **Idle**: active tab carries the golden/yellow liquid metaball highlight pill.
- * - **Press active highlight**: immediately inflates with a jelly spring into an elevated
- *   **crystal magnifying zoom-glass lens** that pops out beyond the bar, magnifies the text
- *   underneath, and registers live GPU background refraction.
- * - **Drag across tabs**: lens tracks the finger like liquid (with velocity stretch, edge
- *   auto-scroll, and light haptic ticks on each tab crossing) without thrashing camera sessions.
- * - **Release**: switches to the hovered tab and shrinks smoothly with a jelly spring back into
- *   the normal yellow highlight pill.
- * - **Quick tap another tab**: glides the yellow metaball capsule directly with elastic droplet tail.
+ * - **Resting**: crisp flat highlight pill behind the selected option (0% idle CPU).
+ * - **Tap another option**: highlight leaves its option, **swells (`+12% W`, `+35% H`) into clear
+ *   refracting glass** that glides on `SPRINGS.slide (omega=14, zeta=0.75)` and bends/magnifies the
+ *   labels it passes, flashes a brief soft landing light (`GLOW_BRIEF`), and settles back into the
+ *   flat highlight pill.
+ * - **Press & hold on selected option**: lens opens immediately in place into clear refracting
+ *   glass; drag smoothly across options (`SPRINGS.drag`, `omega=40, zeta=0.999`) with light haptic
+ *   ticks and edge auto-scroll, then release to commit.
+ * - **Press & hold (`100 ms`) or drag on another option**: clear glass buds/grows right out of the
+ *   press (`bud` spring `0 -> 1`) while the resting highlight fades out; release on any option to
+ *   select, or cancel to shrink smoothly back and restore the previous selection.
  */
 @Composable
 fun LiquidPicker(
@@ -129,21 +161,27 @@ fun LiquidPicker(
     contentDescriptionPrefix: String = "Mode",
 ) {
     val density = LocalDensity.current
+    val densityVal = density.density.coerceAtLeast(1f)
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val reduceMotion = rememberReduceMotion()
     val glassRegistry = LocalGlassRegistry.current
 
     val positions = remember { mutableStateMapOf<Int, Pair<Float, Float>>() } // index -> (left, width) in content px
-    val left = remember { Animatable(0f) }
-    val right = remember { Animatable(0f) }
-    val lag = remember { Animatable(0f) }
-    val lensProgress = remember { Animatable(0f) } // 0 = normal yellow pill, 1 = inflated crystal zoom-glass lens
-    val velocityStretch = remember { Animatable(0f) } // horizontal velocity-driven liquid elongation (px)
-
     val scroll = rememberScrollState()
-    val initialised = remember { booleanArrayOf(false) }
+    val sim = remember { LensSimulation() }
 
+    // Frame-driven draw-phase state (mutated only inside withFrameNanos -> minimal recomposition).
+    val wakeTick = remember { mutableIntStateOf(0) }
+    val renderCenterX = remember { mutableFloatStateOf(0f) }
+    val renderWidth = remember { mutableFloatStateOf(0f) }
+    val renderPress = remember { mutableFloatStateOf(0f) }
+    val renderBud = remember { mutableFloatStateOf(1f) }
+    val renderLandGlow = remember { mutableFloatStateOf(0f) }
+    val renderVelStretch = remember { mutableFloatStateOf(0f) }
+    val renderRestingFade = remember { mutableFloatStateOf(1f) }
+    var isLensActive by remember { mutableStateOf(false) }
+    var isLensTraveling by remember { mutableStateOf(false) }
     var scrubbing by remember { mutableStateOf(false) }
     var hoveredIndex by remember { mutableIntStateOf(selectedIndex) }
     var containerRootBounds by remember { mutableStateOf<Rect?>(null) }
@@ -152,77 +190,225 @@ fun LiquidPicker(
     val latestOnSelect by rememberUpdatedState(onSelect)
     val latestItemsCount by rememberUpdatedState(items.size)
 
-    // Keep hoveredIndex synced when idle
+    fun wake() {
+        wakeTick.intValue++
+    }
+
+    fun syncRenderOutputs() {
+        renderCenterX.floatValue = sim.mx.x
+        renderWidth.floatValue = sim.mw.x
+        renderPress.floatValue = sim.press.x
+        renderBud.floatValue = sim.bud.x
+        renderLandGlow.floatValue = sim.landGlow.x
+        renderVelStretch.floatValue = sim.velStretch.x
+        renderRestingFade.floatValue = sim.restingFade.x
+        isLensActive = sim.active
+    }
+
+    fun stopLens() {
+        sim.active = false
+        sim.pressed = false
+        sim.dragging = false
+        sim.apart = false
+        sim.leaving = false
+        sim.wasTraveling = false
+        sim.dragContentX = null
+        sim.rawStretchTarget = 0f
+        sim.autoScrollStepPx = 0f
+        sim.press.snap(0f)
+        sim.bud.snap(1f)
+        sim.landGlow.snap(0f)
+        sim.landHoldSec = 0f
+        sim.velStretch.snap(0f)
+        sim.restingFade.snap(1f)
+        if (sim.targetW > 0f) sim.placeAt(sim.targetX, sim.targetW)
+        isLensTraveling = false
+        syncRenderOutputs()
+    }
+
+    // Keep hoveredIndex synced when idle.
     LaunchedEffect(selectedIndex, scrubbing) {
         if (!scrubbing) hoveredIndex = selectedIndex
     }
 
-    // Cleanup temporary GPU refraction region for the floating zoom lens on dispose
+    // Cleanup temporary GPU refraction region on dispose.
     DisposableEffect(glassRegistry) {
         onDispose { glassRegistry?.regions?.remove("modes_lens") }
     }
 
-    val target = positions[selectedIndex]
-    LaunchedEffect(target, selectedIndex, reduceMotion, scrubbing) {
-        if (scrubbing) return@LaunchedEffect
-        val t = target ?: return@LaunchedEffect
-        val tl = t.first
-        val tr = t.first + t.second
-        if (!initialised[0] || reduceMotion) {
-            left.snapTo(tl); right.snapTo(tr); lag.snapTo((tl + tr) / 2f)
-            initialised[0] = true
+    // Respond to selectedIndex / layout changes: travel as a clear glass lens (glass-lens.tsx sync()).
+    val selectedBounds = positions[selectedIndex]
+    LaunchedEffect(selectedBounds, selectedIndex, reduceMotion) {
+        val b = selectedBounds ?: return@LaunchedEffect
+        val goalX = b.first + b.second * 0.5f
+        val goalW = b.second
+
+        if (!sim.initialised || reduceMotion) {
+            sim.targetX = goalX
+            sim.targetW = goalW
+            sim.placeAt(goalX, goalW)
+            sim.initialised = true
+            stopLens()
             val viewport = scroll.viewportSize
             if (viewport > 0) {
-                scroll.scrollTo((((tl + tr) / 2f) - viewport / 2f).toInt().coerceIn(0, scroll.maxValue))
+                scroll.scrollTo((goalX - viewport * 0.5f).toInt().coerceIn(0, scroll.maxValue))
             }
             return@LaunchedEffect
         }
-        val movingRight = tr > right.value
-        val stiff = spring<Float>(dampingRatio = 0.55f, stiffness = 310f)
-        val soft = spring<Float>(dampingRatio = 0.48f, stiffness = 210f)
-        val lagSpec = spring<Float>(dampingRatio = 0.46f, stiffness = 155f)
-        coroutineScope {
-            launch { left.animateTo(tl, if (movingRight) soft else stiff) }
-            launch { right.animateTo(tr, if (movingRight) stiff else soft) }
-            launch { lag.animateTo((tl + tr) / 2f, lagSpec) }
-            launch {
-                val viewport = scroll.viewportSize
-                if (viewport > 0) {
-                    scroll.animateScrollTo((((tl + tr) / 2f) - viewport / 2f).toInt().coerceIn(0, scroll.maxValue))
+
+        val movedEnough = abs(goalX - sim.targetX) > 0.5f || abs(goalW - sim.targetW) > 0.5f
+        sim.targetX = goalX
+        sim.targetW = goalW
+
+        if (sim.apart) {
+            // Glass that budded under a press now becomes the selection's lens and settles cleanly.
+            sim.apart = false
+            sim.leaving = false
+            sim.restingFade.snap(0f)
+        }
+
+        if (movedEnough && !sim.dragging) {
+            if (!sim.active) {
+                sim.active = true
+                isLensActive = true
+            }
+            wake()
+            val viewport = scroll.viewportSize
+            if (viewport > 0) {
+                launch {
+                    scroll.animateScrollTo((goalX - viewport * 0.5f).toInt().coerceIn(0, scroll.maxValue))
                 }
             }
         }
     }
 
-    val metaballBrush = rememberMetaballBrush()
-    val zoomLensBrush = rememberZoomLensBrush()
+    // Single frame-synced analytical spring loop (bilalgursen/liquid-glass cost model: 0% CPU when idle).
+    LaunchedEffect(wakeTick.intValue, reduceMotion) {
+        if (wakeTick.intValue == 0) return@LaunchedEffect
+        if (reduceMotion) {
+            stopLens()
+            return@LaunchedEffect
+        }
+        var lastNs = 0L
+        while (true) {
+            val keepRunning = withFrameNanos { now ->
+                if (!sim.active) return@withFrameNanos false
+                val dt = if (lastNs == 0L) 1f / 60f else ((now - lastNs) * 1e-9f).coerceIn(1e-4f, 0.05f)
+                lastNs = now
 
-    val lp = lensProgress.value
-    val vStretch = velocityStretch.value
+                // Smooth edge auto-scroll during drag.
+                val scrollStep = sim.autoScrollStepPx
+                if (sim.dragging && scrollStep != 0f && scroll.maxValue > 0) {
+                    scope.launch { scroll.scrollBy(scrollStep) }
+                }
 
-    // Register elevated magnifying zoom-glass lens into the live GPU refraction pass while active
-    LaunchedEffect(lp, left.value, right.value, scroll.value, containerRootBounds, vStretch) {
+                // Resolve spring goal (drag target vs resting target vs apart hold).
+                var goalX = sim.targetX
+                var goalW = sim.targetW
+                val dcx = sim.dragContentX
+                if (sim.dragging && dcx != null) {
+                    val ordered = (0 until latestItemsCount).mapNotNull { positions[it] }
+                    if (ordered.isNotEmpty()) {
+                        val minC = ordered.first().first + ordered.first().second * 0.5f
+                        val maxC = ordered.last().first + ordered.last().second * 0.5f
+                        val clampedX = dcx.coerceIn(minC, maxC)
+                        val nearIdx = resolveScrubTabIndex(clampedX, ordered)
+                        goalX = clampedX
+                        goalW = positions[nearIdx]?.second ?: sim.targetW
+                    }
+                } else if (sim.apart) {
+                    goalX = sim.mx.x
+                    goalW = sim.mw.x
+                }
+
+                val moveSpec = if (sim.dragging) GlassSprings.DRAG else GlassSprings.SLIDE
+                val movingX = stepSpring(sim.mx, goalX, moveSpec, dt)
+                val movingW = stepSpring(sim.mw, goalW, moveSpec, dt)
+
+                // Exact glass-lens.tsx rule: lens stays clear until within 6% of target option width.
+                val traveling = !sim.dragging && abs(sim.mx.x - goalX) > sim.targetW.coerceAtLeast(1f) * GlassLensConstants.ARRIVAL_THRESHOLD_RATIO
+                if (sim.wasTraveling && !traveling && !sim.pressed && !sim.apart && !sim.leaving) {
+                    // Brief soft landing glow (GLOW_BRIEF).
+                    sim.landHoldSec = GlassLensConstants.BRIEF_HOLD_SEC
+                }
+                sim.wasTraveling = traveling
+
+                val open = sim.pressed || traveling || sim.apart
+                isLensTraveling = open && !sim.leaving
+
+                val movingPress = stepSpring(sim.press, if (open) 1f else 0f, GlassSprings.PRESS, dt)
+                val movingBud = stepSpring(sim.bud, if (sim.leaving) 0f else 1f, GlassSprings.PRESS, dt)
+
+                // Resting pill fade (140ms feel via omega=24 critical damping) while apart glass buds.
+                val fadeTarget = if (sim.apart && !sim.leaving) 0f else if (sim.leaving) 1f else 0f
+                val movingFade = if (sim.apart || sim.leaving) {
+                    stepSpring(sim.restingFade, fadeTarget, 24f, 1f, dt)
+                } else {
+                    false
+                }
+
+                // Velocity stretch decays smoothly to 0 on release.
+                val stretchTarget = if (sim.dragging) sim.rawStretchTarget else 0f
+                val movingStretch = stepSpring(sim.velStretch, stretchTarget, GlassSprings.PRESS, dt)
+                sim.rawStretchTarget *= 0.82f
+
+                // Landing glow spring (GLOW_BRIEF).
+                val holdingGlow = sim.landHoldSec > 0f
+                if (holdingGlow) sim.landHoldSec = (sim.landHoldSec - dt).coerceAtLeast(0f)
+                val glowTarget = if (holdingGlow) 1f else 0f
+                val glowSpec = if (holdingGlow) GlassSprings.GLOW_BRIEF_RISE else GlassSprings.GLOW_BRIEF_FADE
+                val movingGlow = stepSpring(sim.landGlow, glowTarget, glowSpec, dt)
+
+                if (sim.leaving && sim.bud.x < 0.02f) {
+                    stopLens()
+                    return@withFrameNanos false
+                }
+
+                syncRenderOutputs()
+
+                val anyMoving = movingX || movingW || movingPress || movingBud || movingFade || movingStretch || holdingGlow || movingGlow
+                if (!anyMoving && !sim.pressed && !sim.apart) {
+                    stopLens()
+                    return@withFrameNanos false
+                }
+                true
+            }
+            if (!keepRunning) break
+        }
+    }
+
+    val lensBrush = rememberGlassLensBrush()
+
+    val pVal = renderPress.floatValue
+    val pc = pVal.coerceIn(0f, 1f)
+    val sVal = renderBud.floatValue.coerceIn(0f, 1.15f)
+    val cxVal = renderCenterX.floatValue
+    val wVal = renderWidth.floatValue
+    val vStretch = renderVelStretch.floatValue
+    val landGlowVal = renderLandGlow.floatValue.coerceIn(0f, 1f)
+    val restingFadeVal = renderRestingFade.floatValue.coerceIn(0f, 1f)
+
+    // Register inflated clear glass lens into live camera GPU refraction pass while open.
+    LaunchedEffect(isLensActive, pc, sVal, cxVal, wVal, scroll.value, containerRootBounds, vStretch) {
         val reg = glassRegistry ?: return@LaunchedEffect
         val root = containerRootBounds
-        if (lp <= 0.05f || root == null) {
+        if (!isLensActive || pc <= 0.04f || sVal <= 0.04f || root == null || wVal <= 1f) {
             reg.regions.remove("modes_lens")
             return@LaunchedEffect
         }
         with(density) {
-            val inflateX = 8.dp.toPx() * lp + abs(vStretch) * 0.55f
-            val inflateY = 9.dp.toPx() * lp - abs(vStretch) * 0.14f
             val padY = 4.dp.toPx()
-            val vl = (left.value - scroll.value) - inflateX
-            val vr = (right.value - scroll.value) + inflateX
-            val vt = padY - inflateY
-            val vb = root.height - padY + inflateY
-            val lensW = (vr - vl).coerceAtLeast(1f)
-            val lensH = (vb - vt).coerceAtLeast(1f)
+            val baseH = (root.height - padY * 2f).coerceAtLeast(16f)
+            val pClamped = pVal.coerceIn(-0.12f, 1.15f)
+            val lensW = (wVal * (1f + GlassLensConstants.TRAVEL_W * pClamped) + abs(vStretch) * 0.55f) * sVal
+            val lensH = (baseH * (1f + GlassLensConstants.TRAVEL_H * pClamped) - abs(vStretch) * 0.14f) * sVal
+            val vCenterX = cxVal - scroll.value
+            val vCenterY = root.height * 0.5f
             val screenRect = Rect(
-                left = root.left + vl,
-                top = root.top + vt,
-                right = root.left + vl + lensW,
-                bottom = root.top + vt + lensH,
+                left = root.left + vCenterX - lensW * 0.5f,
+                top = root.top + vCenterY - lensH * 0.5f,
+                right = root.left + vCenterX + lensW * 0.5f,
+                bottom = root.top + vCenterY + lensH * 0.5f,
             )
             reg.regions["modes_lens"] = GlassRect(screenRect, lensH * 0.5f, order = 1)
         }
@@ -235,47 +421,88 @@ fun LiquidPicker(
                 if (b.width > 0f && b.height > 0f) containerRootBounds = b
             }
             .pointerInput(items.size, reduceMotion) {
-                val grabSlopPx = 12.dp.toPx()
+                if (reduceMotion) return@pointerInput
+                val grabSlopPx = 10.dp.toPx()
+                val dragThresholdPx = 4.dp.toPx()
                 val edgeZonePx = 34.dp.toPx()
-                val maxAutoScrollStepPx = 14.dp.toPx()
-                val maxStretchPx = 10.dp.toPx()
+                val maxAutoScrollStepPx = 12.dp.toPx()
+                val maxStretchPx = 8.dp.toPx()
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (positions.isEmpty()) return@awaitEachGesture
+
                     val downContentX = down.position.x + scroll.value
-
-                    // Check whether the user pressed on (or right beside) the active highlight pill
-                    val activeBounds = positions[latestSelected]
-                    val pillL = if (activeBounds != null) minOf(left.value, activeBounds.first) else left.value
-                    val pillR = if (activeBounds != null) maxOf(right.value, activeBounds.first + activeBounds.second) else right.value
-                    val hitActiveHighlight = positions.isNotEmpty() &&
-                        downContentX >= (pillL - grabSlopPx) &&
-                        downContentX <= (pillR + grabSlopPx)
-
-                    if (!hitActiveHighlight) return@awaitEachGesture
-
-                    // Press on active highlight: inflate immediately into crystal zoom-glass lens!
-                    scrubbing = true
-                    hoveredIndex = latestSelected
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-
-                    val expandSpec = if (reduceMotion) tween<Float>(90) else liquidJellySpring()
-                    scope.launch { lensProgress.animateTo(1f, expandSpec) }
-
                     val orderedBounds = (0 until latestItemsCount).mapNotNull { positions[it] }
-                    val minCenter = orderedBounds.firstOrNull()?.let { it.first + it.second * 0.5f } ?: downContentX
-                    val maxCenter = orderedBounds.lastOrNull()?.let { it.first + it.second * 0.5f } ?: downContentX
+                    if (orderedBounds.isEmpty()) return@awaitEachGesture
 
+                    val activeBounds = positions[latestSelected]
+                    val pillL = activeBounds?.first ?: (sim.mx.x - sim.mw.x * 0.5f)
+                    val pillR = activeBounds?.let { it.first + it.second } ?: (sim.mx.x + sim.mw.x * 0.5f)
+                    val onSelected = downContentX >= (pillL - grabSlopPx) && downContentX <= (pillR + grabSlopPx)
+
+                    // Cancel any outgoing apart lens on fresh press.
+                    if (sim.leaving) stopLens()
+
+                    var holdJob: Job? = null
                     var lastX = down.position.x
                     var dragged = false
                     var cancelled = false
+
+                    fun appearApartAt(contentX: Float) {
+                        if (sim.active) return
+                        val bounds = (0 until latestItemsCount).mapNotNull { positions[it] }
+                        val idx = resolveScrubTabIndex(contentX, bounds)
+                        val tb = positions[idx] ?: return
+                        val cx = tb.first + tb.second * 0.5f
+                        sim.placeAt(cx, tb.second)
+                        sim.bud.snap(0f)
+                        sim.press.snap(1f)
+                        sim.restingFade.snap(1f)
+                        sim.apart = true
+                        sim.leaving = false
+                        sim.active = true
+                        sim.pressed = true
+                        sim.dragging = true
+                        sim.dragContentX = contentX
+                        scrubbing = true
+                        hoveredIndex = idx
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        wake()
+                    }
+
+                    if (onSelected) {
+                        // Press on selected option: open clear glass lens immediately in place!
+                        val tb = activeBounds
+                        if (!sim.active && tb != null) {
+                            sim.placeAt(tb.first + tb.second * 0.5f, tb.second)
+                        }
+                        sim.active = true
+                        sim.pressed = true
+                        sim.apart = false
+                        sim.leaving = false
+                        scrubbing = true
+                        hoveredIndex = latestSelected
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        wake()
+                    } else {
+                        // Press on ANOTHER option: quick tap sends lens traveling; holding >= 100ms
+                        // (or dragging >= 4dp) buds clear glass right out of the press!
+                        sim.pressed = true
+                        holdJob = scope.launch {
+                            delay(GlassLensConstants.HOLD_MS)
+                            if (sim.pressed && !sim.active) {
+                                appearApartAt(lastX + scroll.value)
+                            }
+                        }
+                    }
 
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
                         val change = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
                         if (change == null || !change.pressed) {
                             if (change == null) cancelled = true
-                            else if (dragged) change.consume()
+                            else if (dragged || sim.apart) change.consume()
                             break
                         }
 
@@ -283,17 +510,25 @@ fun LiquidPicker(
                         val dx = curX - lastX
                         lastX = curX
 
-                        if (!dragged && abs(curX - down.position.x) > 3.dp.toPx()) {
+                        if (!dragged && abs(curX - down.position.x) >= dragThresholdPx) {
                             dragged = true
+                            holdJob?.cancel()
+                            holdJob = null
+                            if (!onSelected && !sim.active) {
+                                appearApartAt(curX + scroll.value)
+                            } else if (onSelected) {
+                                sim.dragging = true
+                                wake()
+                            }
                         }
-                        if (dragged) {
-                            // Consume so horizontalScroll & tab click don't fight the lens scrub
-                            change.consume()
 
-                            // Auto-scroll smoothly when dragging close to viewport edges
-                            if (scroll.maxValue > 0) {
+                        if (dragged || sim.apart) {
+                            if (dragged) change.consume()
+
+                            // Edge auto-scroll for scrollable tab rows.
+                            if (dragged && scroll.maxValue > 0) {
                                 val viewportW = size.width.toFloat()
-                                val deltaScroll = when {
+                                sim.autoScrollStepPx = when {
                                     curX > viewportW - edgeZonePx -> {
                                         val t = ((curX - (viewportW - edgeZonePx)) / edgeZonePx).coerceIn(0f, 1f)
                                         t * maxAutoScrollStepPx
@@ -304,105 +539,131 @@ fun LiquidPicker(
                                     }
                                     else -> 0f
                                 }
-                                if (deltaScroll != 0f) {
-                                    scope.launch { scroll.scrollBy(deltaScroll) }
-                                }
+                            } else {
+                                sim.autoScrollStepPx = 0f
                             }
-                        }
 
-                        val fingerContentX = (curX + scroll.value).coerceIn(minCenter, maxCenter)
-                        val currentBounds = (0 until latestItemsCount).mapNotNull { positions[it] }
-                        val idx = resolveScrubTabIndex(fingerContentX, currentBounds)
-                        if (idx != hoveredIndex) {
-                            hoveredIndex = idx
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        }
-
-                        val tabW = positions[idx]?.second ?: (pillR - pillL).coerceAtLeast(48.dp.toPx())
-                        val targetL = if (dragged) {
-                            fingerContentX - tabW * 0.5f
-                        } else {
-                            // Subtle liquid lean toward finger even before moving past drag slop
-                            val base = positions[latestSelected]
-                            val baseL = base?.first ?: pillL
-                            val pull = ((fingerContentX - (baseL + tabW * 0.5f)) * 0.22f).coerceIn(-6.dp.toPx(), 6.dp.toPx())
-                            baseL + pull
-                        }
-                        val targetR = targetL + tabW
-
-                        val targetStretch = if (reduceMotion || !dragged) 0f else (dx * 0.55f).coerceIn(-maxStretchPx, maxStretchPx)
-                        scope.launch {
-                            left.snapTo(left.value + (targetL - left.value) * 0.52f)
-                            right.snapTo(right.value + (targetR - right.value) * 0.52f)
-                            lag.snapTo(lag.value + (((targetL + targetR) * 0.5f) - lag.value) * 0.26f)
-                            velocityStretch.snapTo(velocityStretch.value + (targetStretch - velocityStretch.value) * 0.40f)
+                            val fingerContentX = curX + scroll.value
+                            sim.dragContentX = fingerContentX
+                            val curBounds = (0 until latestItemsCount).mapNotNull { positions[it] }
+                            val idx = resolveScrubTabIndex(fingerContentX, curBounds)
+                            if (idx != hoveredIndex) {
+                                hoveredIndex = idx
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            if (dragged) {
+                                sim.rawStretchTarget = (dx * 0.45f).coerceIn(-maxStretchPx, maxStretchPx)
+                            }
+                            wake()
                         }
                     }
 
-                    // Finger lifted: commit hovered tab & shrink zoom-glass back into normal yellow highlight!
-                    val finalIdx = if (cancelled) latestSelected else hoveredIndex.coerceIn(0, (latestItemsCount - 1).coerceAtLeast(0))
-                    val dest = positions[finalIdx]
+                    holdJob?.cancel()
+                    holdJob = null
+                    sim.pressed = false
+                    sim.dragging = false
+                    sim.dragContentX = null
+                    sim.autoScrollStepPx = 0f
+                    sim.rawStretchTarget = 0f
+
+                    val wasInteractive = scrubbing || sim.apart || dragged
                     scrubbing = false
 
-                    val settleSpec = if (reduceMotion) tween<Float>(90) else liquidJellySpring()
-                    scope.launch { velocityStretch.animateTo(0f, settleSpec) }
-                    scope.launch { lensProgress.animateTo(0f, settleSpec) }
+                    if (wasInteractive) {
+                        val finalIdx = if (cancelled) {
+                            latestSelected
+                        } else {
+                            hoveredIndex.coerceIn(0, (latestItemsCount - 1).coerceAtLeast(0))
+                        }
 
-                    if (dest != null) {
-                        val tl = dest.first
-                        val tr = dest.first + dest.second
-                        scope.launch { left.animateTo(tl, settleSpec) }
-                        scope.launch { right.animateTo(tr, settleSpec) }
-                        scope.launch { lag.animateTo((tl + tr) * 0.5f, settleSpec) }
-                        scope.launch {
-                            val viewport = scroll.viewportSize
-                            if (viewport > 0) {
-                                scroll.animateScrollTo((((tl + tr) * 0.5f) - viewport * 0.5f).toInt().coerceIn(0, scroll.maxValue))
+                        if (cancelled && sim.apart) {
+                            // Press was cancelled: shrink budded glass smoothly back and restore highlight.
+                            sim.leaving = true
+                            wake()
+                        } else {
+                            sim.apart = false
+                            sim.leaving = false
+                            val dest = positions[finalIdx]
+                            if (dest != null) {
+                                sim.targetX = dest.first + dest.second * 0.5f
+                                sim.targetW = dest.second
+                                val viewport = scroll.viewportSize
+                                if (viewport > 0) {
+                                    scope.launch {
+                                        scroll.animateScrollTo((sim.targetX - viewport * 0.5f).toInt().coerceIn(0, scroll.maxValue))
+                                    }
+                                }
+                            }
+                            wake()
+                            if (finalIdx != latestSelected) {
+                                latestOnSelect(finalIdx)
                             }
                         }
-                    }
-
-                    if (finalIdx != latestSelected) {
-                        latestOnSelect(finalIdx)
                     }
                 }
             },
     ) {
-        // Layer 1 (clipped inside bar): Normal yellow/gold metaball highlight pill (fades to subtle aura as zoom lens inflates)
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .clipToBounds(),
-        ) {
-            Canvas(Modifier.matchParentSize()) {
-                if (positions.isEmpty()) return@Canvas
-                val pad = with(density) { 4.dp.toPx() }
-                val top = pad
-                val bottom = size.height - pad
-                val h = bottom - top
-                val vl = left.value - scroll.value
-                val vr = right.value - scroll.value
-                val vlag = lag.value - scroll.value
-                val center = (vl + vr) * 0.5f
-                val stretch = abs(vlag - center)
-                val dropR = (h * 0.42f * (stretch / (h * 1.2f)).coerceIn(0f, 1f)) * (1f - lp * 0.85f)
-                val pillAlpha = (indicatorColor.alpha * (1f - lp * 0.84f)).coerceIn(0f, 1f)
-                if (pillAlpha <= 0.01f) return@Canvas
-                val activeColor = indicatorColor.copy(alpha = pillAlpha)
-
-                if (metaballBrush != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    metaballBrush.update(size.width, size.height, vl, top, vr, bottom, vlag, size.height * 0.5f, dropR, activeColor)
-                    drawRect(metaballBrush.brush)
-                } else {
-                    drawRoundRect(activeColor, topLeft = Offset(vl, top), size = Size((vr - vl).coerceAtLeast(1f), h), cornerRadius = CornerRadius(h * 0.5f))
-                    if (dropR > 1f) drawCircle(activeColor, dropR, Offset(vlag, size.height * 0.5f))
+        // Layer 1 (clipped inside bar, BEHIND labels): Flat highlight pill.
+        // - Idle: sits on selectedBounds at full indicatorColor alpha.
+        // - Apart (budding on another tab): stays on selectedBounds and fades out cleanly.
+        // - Traveling / opening / settling: rides with the lens behind the text and cross-fades
+        //   inversely with `pc` (frost = 1 - pc) so the opaque pill NEVER occludes the label text.
+        if (selectedBounds != null) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .clipToBounds(),
+            ) {
+                Canvas(Modifier.matchParentSize()) {
+                    val pad = with(density) { 4.dp.toPx() }
+                    val top = pad
+                    val h = (size.height - pad * 2f).coerceAtLeast(1f)
+                    if (!isLensActive) {
+                        val vl = selectedBounds.first - scroll.value
+                        val w = selectedBounds.second.coerceAtLeast(1f)
+                        drawRoundRect(
+                            color = indicatorColor,
+                            topLeft = Offset(vl, top),
+                            size = Size(w, h),
+                            cornerRadius = CornerRadius(h * 0.5f),
+                        )
+                    } else if (sim.apart) {
+                        val alpha = indicatorColor.alpha * restingFadeVal
+                        if (alpha > 0.01f) {
+                            val vl = selectedBounds.first - scroll.value
+                            val w = selectedBounds.second.coerceAtLeast(1f)
+                            drawRoundRect(
+                                color = indicatorColor.copy(alpha = alpha),
+                                topLeft = Offset(vl, top),
+                                size = Size(w, h),
+                                cornerRadius = CornerRadius(h * 0.5f),
+                            )
+                        }
+                    } else {
+                        val frost = (1f - pc).coerceIn(0f, 1f)
+                        val alpha = indicatorColor.alpha * frost * sVal.coerceIn(0f, 1f)
+                        if (alpha > 0.01f && wVal > 1f) {
+                            val pClamped = pVal.coerceIn(-0.12f, 1.15f)
+                            val pillW = wVal * (1f + GlassLensConstants.TRAVEL_W * pClamped * 0.5f)
+                            val vl = (cxVal - scroll.value) - pillW * 0.5f
+                            val glowLift = landGlowVal * 0.28f
+                            val pillCol = lerp(indicatorColor, Color.White, glowLift).copy(alpha = alpha)
+                            drawRoundRect(
+                                color = pillCol,
+                                topLeft = Offset(vl, top),
+                                size = Size(pillW.coerceAtLeast(1f), h),
+                                cornerRadius = CornerRadius(h * 0.5f),
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        // Layer 2 (horizontally scrollable): Mode text labels with live optical magnification under the zoom lens
-        val lensCenterX = (left.value + right.value) * 0.5f
-        val lensHalfW = ((right.value - left.value) * 0.5f).coerceAtLeast(1f)
+        // Layer 2 (horizontally scrollable): Option labels with live optical magnification under the lens.
+        val lensCenterX = if (isLensActive) cxVal else (selectedBounds?.let { it.first + it.second * 0.5f } ?: 0f)
+        val lensHalfW = (if (isLensActive) wVal * 0.5f else (selectedBounds?.second?.times(0.5f) ?: 1f)).coerceAtLeast(1f)
+        val activeClear = if (isLensActive) pc * sVal.coerceIn(0f, 1f) else 0f
 
         Box(
             modifier = Modifier
@@ -416,19 +677,27 @@ fun LiquidPicker(
                     val isHovered = scrubbing && index == hoveredIndex
                     val bounds = positions[index]
                     val itemCenterX = if (bounds != null) bounds.first + bounds.second * 0.5f else lensCenterX
-                    val magScale = if (reduceMotion) {
-                        1f + 0.06f * lp * if (isHovered || isSelected) 1f else 0f
-                    } else {
-                        computeLensMagnification(itemCenterX, lensCenterX, lensHalfW, lp)
-                    }
-                    val prox = ((magScale - 1f) / 0.24f).coerceIn(0f, 1f)
 
-                    // Smooth color transition:
-                    // Idle selected -> black on yellow pill
-                    // Under inflated crystal zoom lens -> crisp bright white (high contrast over glass)
-                    val idleColor = if (isSelected) selectedTextColor else textColor
-                    val lensColor = lerp(textColor, Color.White, prox)
-                    val resolvedColor = lerp(idleColor, lensColor, lp)
+                    // Clean optical magnification (0.14 max matching bilalgursen/liquid-glass magnify = 0.12).
+                    val magScale = if (reduceMotion || !isLensActive) {
+                        1f
+                    } else {
+                        computeLensMagnification(itemCenterX, lensCenterX, lensHalfW, activeClear, maxExtraScale = 0.14f)
+                    }
+                    val underLens = if (!isLensActive) {
+                        0f
+                    } else {
+                        val reach = (lensHalfW * 1.05f).coerceAtLeast(1f)
+                        (1f - (abs(itemCenterX - lensCenterX) / reach).coerceIn(0f, 1f))
+                    }
+
+                    // Selected color cut:
+                    // - Resting on flat yellow pill -> selectedTextColor (black)
+                    // - Traveling away (`isLensTraveling`) -> unselected textColor unless lens covers it
+                    // - Covered by clear glass lens -> crisp white (high legibility over glass)
+                    val idleColor = if (isSelected && !isLensTraveling) selectedTextColor else textColor
+                    val lensColor = lerp(textColor, Color.White, underLens)
+                    val resolvedColor = lerp(idleColor, lensColor, activeClear)
 
                     Box(
                         modifier = Modifier
@@ -463,36 +732,46 @@ fun LiquidPicker(
             }
         }
 
-        // Layer 3 (UNCLIPPED floating overlay): Crystal Magnifying Zoom-Glass Lens Dome
-        if (lp > 0.005f && positions.isNotEmpty()) {
+        // Layer 3 (UNCLIPPED floating overlay ABOVE labels): Pure crystal-clear Liquid Glass v3.2 lens optics.
+        if (isLensActive && (pc > 0.01f || landGlowVal > 0.01f) && sVal > 0.02f && wVal > 1f) {
             Canvas(Modifier.matchParentSize()) {
                 val pad = with(density) { 4.dp.toPx() }
-                val inflateX = with(density) { 8.dp.toPx() } * lp + abs(vStretch) * 0.55f
-                val inflateY = with(density) { 9.dp.toPx() } * lp - abs(vStretch) * 0.14f
-                val vl = (left.value - scroll.value) - inflateX
-                val vr = (right.value - scroll.value) + inflateX
-                val vt = pad - inflateY
-                val vb = size.height - pad + inflateY
-                val lensW = (vr - vl).coerceAtLeast(1f)
-                val lensH = (vb - vt).coerceAtLeast(1f)
+                val baseH = (size.height - pad * 2f).coerceAtLeast(12f)
+                val pClamped = pVal.coerceIn(-0.12f, 1.15f)
+                val lensW = (wVal * (1f + GlassLensConstants.TRAVEL_W * pClamped) + abs(vStretch) * 0.55f) * sVal
+                val lensH = (baseH * (1f + GlassLensConstants.TRAVEL_H * pClamped) - abs(vStretch) * 0.14f) * sVal
+                val vCx = cxVal - scroll.value
+                val vCy = size.height * 0.5f
+                val vl = vCx - lensW * 0.5f
+                val vr = vCx + lensW * 0.5f
+                val vt = vCy - lensH * 0.5f
+                val vb = vCy + lensH * 0.5f
 
-                if (zoomLensBrush != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (lensBrush != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     val bleedX = with(density) { 28.dp.toPx() }
-                    val bleedY = with(density) { 24.dp.toPx() }
-                    zoomLensBrush.update(vl, vt, vr, vb, indicatorColor, lp)
+                    val bleedY = with(density) { 26.dp.toPx() }
+                    lensBrush.update(
+                        l = vl,
+                        t = vt,
+                        r = vr,
+                        b = vb,
+                        pillColor = indicatorColor,
+                        clear = pc,
+                        density = densityVal,
+                        landGlow = landGlowVal,
+                    )
                     drawRect(
-                        brush = zoomLensBrush.brush,
+                        brush = lensBrush.brush,
                         topLeft = Offset(-bleedX, -bleedY),
                         size = Size(size.width + bleedX * 2f, size.height + bleedY * 2f),
                     )
-                } else {
+                } else if (pc > 0.01f) {
                     val radius = CornerRadius(lensH * 0.5f)
-                    // Subtle floating crystal sheen + bright opposing specular rim fallback (API < 33)
                     drawRoundRect(
                         brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.24f * lp),
-                            0.35f to indicatorColor.copy(alpha = 0.12f * lp),
-                            1f to Color(0xFFA8E6FF).copy(alpha = 0.18f * lp),
+                            0.0f to Color.White.copy(alpha = 0.20f * pc),
+                            0.45f to Color.White.copy(alpha = 0.04f * pc),
+                            1.0f to Color(0xFFFFEBD9).copy(alpha = 0.12f * pc),
                             startY = vt,
                             endY = vb,
                         ),
@@ -502,16 +781,16 @@ fun LiquidPicker(
                     )
                     drawRoundRect(
                         brush = Brush.linearGradient(
-                            0f to Color.White.copy(alpha = 0.94f * lp),
-                            0.45f to Color(0xAAACE4FF).copy(alpha = 0.55f * lp),
-                            1f to Color.White.copy(alpha = 0.88f * lp),
+                            0.0f to Color.White.copy(alpha = (0.78f + 0.18f * landGlowVal) * pc),
+                            0.45f to Color.White.copy(alpha = 0.18f * pc),
+                            1.0f to Color.White.copy(alpha = (0.68f + 0.18f * landGlowVal) * pc),
                             start = Offset(vl, vt),
                             end = Offset(vr, vb),
                         ),
                         topLeft = Offset(vl, vt),
                         size = Size(lensW, lensH),
                         cornerRadius = radius,
-                        style = Stroke(width = with(density) { 1.6.dp.toPx() }),
+                        style = Stroke(width = with(density) { 1.35.dp.toPx() }),
                     )
                 }
             }
@@ -519,163 +798,150 @@ fun LiquidPicker(
     }
 }
 
-private class MetaballBrush(val shader: Any, val brush: ShaderBrush) {
+private class GlassLensBrush(val shader: Any, val brush: ShaderBrush) {
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    fun update(w: Float, h: Float, l: Float, t: Float, r: Float, b: Float, dx: Float, dy: Float, dr: Float, color: Color) {
-        val s = shader as RuntimeShader
-        s.setFloatUniform("size", w, h)
-        s.setFloatUniform("capsule", l, t, r, b)
-        s.setFloatUniform("drop", dx, dy, dr)
-        s.setFloatUniform("color", color.red, color.green, color.blue, color.alpha)
-    }
-}
-
-private class ZoomLensBrush(val shader: Any, val brush: ShaderBrush) {
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    fun update(l: Float, t: Float, r: Float, b: Float, accent: Color, progress: Float) {
+    fun update(
+        l: Float,
+        t: Float,
+        r: Float,
+        b: Float,
+        pillColor: Color,
+        clear: Float,
+        density: Float,
+        landGlow: Float,
+    ) {
         val s = shader as RuntimeShader
         s.setFloatUniform("capsule", l, t, r, b)
-        s.setFloatUniform("accent", accent.red, accent.green, accent.blue, accent.alpha)
-        s.setFloatUniform("progress", progress)
+        s.setFloatUniform("pillColor", pillColor.red, pillColor.green, pillColor.blue, pillColor.alpha)
+        s.setFloatUniform("params", clear, density, landGlow, 0f)
     }
 }
 
 @Composable
-private fun rememberMetaballBrush(): MetaballBrush? {
+private fun rememberGlassLensBrush(): GlassLensBrush? {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-    return remember { createMetaball() }
-}
-
-@Composable
-private fun rememberZoomLensBrush(): ZoomLensBrush? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-    return remember { createZoomLens() }
+    return remember { createGlassLensBrush() }
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private fun createMetaball(): MetaballBrush {
-    val s = RuntimeShader(METABALL_AGSL)
-    return MetaballBrush(s, ShaderBrush(s))
-}
-
-@RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private fun createZoomLens(): ZoomLensBrush {
-    val s = RuntimeShader(ZOOM_LENS_AGSL)
-    return ZoomLensBrush(s, ShaderBrush(s))
+private fun createGlassLensBrush(): GlassLensBrush {
+    val s = RuntimeShader(GLASS_LENS_AGSL)
+    return GlassLensBrush(s, ShaderBrush(s))
 }
 
 /**
- * Capsule SDF ∪ droplet SDF via polynomial smooth-min (k = 16 px) → liquid crystal bead.
- * Adds 3D dome clearcoat specular + crisp outer rim + TIR inner accent + prismatic Fresnel.
+ * AGSL Liquid Glass v3.2 Traveling Lens (`GlassLens`), ported verbatim from
+ * `bilalgursen/liquid-glass` (`engine.ts` `FRAGMENT` & `glass-lens.tsx`, MIT):
+ *  - Seamless morph from resting flat highlight pill (`clear = 0`) to clear refracting glass (`clear = 1`)
+ *  - Two-layer tight + ambient floating drop shadow (scaled by `clear`)
+ *  - Quarter-circle bevel height field (`bevel = mix(33.6, 55.8, clear)` in `DESIGN_HEIGHT = 120` units)
+ *  - Soft top reflection, subtle multi-band inner wall shading, directional studio rim + Fresnel
+ *  - Glisse / iOS `1.22dp` diagonal specular rim shine + warm bottom caustic
+ *  - Brief landing illumination (`GLOW_BRIEF`)
+ *  - Strictly valid Skia premultiplied alpha output (`premul <= alpha`)
  */
-private const val METABALL_AGSL = """
-uniform float2 size;
+private const val GLASS_LENS_AGSL = """
 uniform float4 capsule;
-uniform float3 drop;
-uniform float4 color;
+uniform float4 pillColor;
+uniform float4 params; // x = clear (0..1), y = density, z = landGlow (0..1)
 
 float sdCapsule(float2 p, float4 b) {
     float2 c = (b.xy + b.zw) * 0.5;
     float2 h = max((b.zw - b.xy) * 0.5, float2(0.5));
-    float r = h.y;
+    float r = min(h.x, h.y);
     float2 q = abs(p - c) - h + r;
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-float smin(float a, float b, float k) {
-    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
-    return mix(b, a, h) - k * h * (1.0 - h);
+float bevelHeight(float dUnits, float bevelUnits) {
+    float u = clamp(-dUnits / max(bevelUnits, 2.0), 0.0, 1.0);
+    float t = pow(max(u, 1e-4), 1.0 / 1.4);
+    return sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0));
 }
 
 half4 main(float2 p) {
-    float d = sdCapsule(p, capsule);
-    if (drop.z > 0.5) {
-        d = smin(d, length(p - drop.xy) - drop.z, 16.0);
-    }
-    float a = clamp(0.5 - d, 0.0, 1.0);
-    float h = max(capsule.w - capsule.y, 1.0);
-    float edgeT = clamp(1.0 + d / max(h * 0.42, 4.0), 0.0, 1.0);
-    float fresnel = pow(edgeT, 2.8);
-    float hy = clamp((p.y - capsule.y) / h, 0.0, 1.0);
-    float clearcoatTop = smoothstep(0.46, 0.0, hy) * 0.36;
-    float clearcoatBot = smoothstep(0.62, 1.0, hy) * 0.18;
-    float specRim = smoothstep(-2.4, -0.3, d) * 0.48;
-    float tirDark = smoothstep(2.2, 0.0, abs(d + 3.2)) * 0.14;
-    float3 irid = 0.5 + 0.5 * cos(float3(0.0, 2.0, 4.0) + (p.x * 0.035 + edgeT * 3.2));
-    float3 c = color.rgb + float3(clearcoatTop + clearcoatBot + specRim)
-             + mix(float3(1.0), irid, 0.42) * fresnel * 0.28 - float3(tirDark);
-    half alpha = half(a * color.a);
-    return half4(half3(clamp(c, 0.0, 1.0)) * alpha, alpha);
-}
-"""
+    float clear = clamp(params.x, 0.0, 1.0);
+    float dens = max(params.y, 1.0);
+    float landGlow = clamp(params.z, 0.0, 1.0);
+    float frost = 1.0 - clear;
 
-/**
- * Elevated Crystal Magnifying Zoom-Glass Dome (AGSL, premultiplied output):
- *  - Soft floating drop shadow outside the lens
- *  - Ultra-clear center so magnified text reads razor-sharp through the lens
- *  - Thick curved optical bevel with dark Total-Internal-Reflection (TIR) inner ring
- *  - Razor-bright pure-white opposing diagonal specular outer rims (top-left & bottom-right)
- *  - Subtle prismatic dispersion + warm golden accent glow along the grazing lens edge
- */
-private const val ZOOM_LENS_AGSL = """
-uniform float4 capsule;
-uniform float4 accent;
-uniform float progress;
-
-float sdCapsule(float2 p, float4 b) {
-    float2 c = (b.xy + b.zw) * 0.5;
-    float2 h = max((b.zw - b.xy) * 0.5, float2(0.5));
-    float r = h.y;
-    float2 q = abs(p - c) - h + r;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-}
-
-half4 main(float2 p) {
-    float d = sdCapsule(p, capsule);
     float2 c = (capsule.xy + capsule.zw) * 0.5;
     float2 sz = max(capsule.zw - capsule.xy, float2(1.0));
-    float2 uv = (p - capsule.xy) / sz;
+    float unitPx = max(sz.y / 120.0, 0.15);
 
-    // Soft floating drop shadow outside the lens
-    float dShadow = sdCapsule(p - float2(0.0, 5.0), capsule);
-    float shadow = smoothstep(14.0, 0.0, max(dShadow, 0.0)) * (1.0 - clamp(0.5 - d, 0.0, 1.0)) * 0.26 * progress;
-
-    // Interior mask
+    float d = sdCapsule(p, capsule);
+    float dUnits = d / unitPx;
     float inside = clamp(0.5 - d, 0.0, 1.0);
+
+    // Two-layer soft drop shadow outside clear glass (engine.ts lines 1255-1262).
     if (inside <= 0.001) {
-        return half4(half3(0.0), half(shadow));
+        if (clear <= 0.01) return half4(0.0);
+        float shOff = 22.0 * 0.9 * mix(0.5, 1.0, clear) * unitPx;
+        float shSoft = 34.0 * 0.9 * mix(0.6, 1.0, clear);
+        float dNear = sdCapsule(p - float2(0.0, shOff), capsule) / unitPx;
+        float dFar  = sdCapsule(p - float2(0.0, shOff * 1.6), capsule) / unitPx;
+        float ny = clamp((p.y - c.y) / max(sz.y * 0.5, 1.0), -1.0, 1.0);
+        float vFade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
+        float outside = smoothstep(-4.0, 14.0, dUnits);
+        float sh = clamp(((1.0 - smoothstep(-6.0, shSoft, dNear)) + (1.0 - smoothstep(-10.0, shSoft * 1.5, dFar))) * 0.12 * clear * vFade * outside, 0.0, 0.42);
+        return half4(half3(0.0), half(sh));
     }
 
-    float bevelW = min(sz.y * 0.34, 20.0);
-    float edgeT = clamp(1.0 + d / max(bevelW, 4.0), 0.0, 1.0);
-    float bevelCurve = edgeT * edgeT;
-    float fresnel = pow(edgeT, 2.7);
+    // Quarter-circle bevel normal & outward edge direction (exact glass-lens.tsx bevel = lerp(33.6, 55.8, clear)).
+    float bevelUnits = mix(33.6, 55.8, clear);
+    float ePx = 1.25 * unitPx;
+    float dX = sdCapsule(p + float2(ePx, 0.0), capsule) / unitPx;
+    float dY = sdCapsule(p + float2(0.0, ePx), capsule) / unitPx;
+    float2 g = float2(dX - dUnits, dY - dUnits);
+    float2 dir = g / max(length(g), 1e-4);
 
-    // Opposing diagonal specular arcs (top-left key light + bottom-right counter-bounce)
-    float topLeft = smoothstep(0.58, 0.0, uv.y) * smoothstep(1.05, 0.0, uv.x);
-    float botRight = smoothstep(0.45, 1.0, uv.y) * smoothstep(-0.05, 1.0, uv.x);
-    float diagBias = 0.42 + 0.58 * max(topLeft, botRight);
+    float h = bevelHeight(dUnits, bevelUnits);
+    float hX = bevelHeight(dX, bevelUnits);
+    float hY = bevelHeight(dY, bevelUnits);
+    float2 hGrad = float2(hX - h, hY - h) / 1.25;
+    float3 normal = normalize(float3(-hGrad * 42.0, 1.0));
+    float depth = clamp(1.0 - h, 0.0, 1.0);
 
-    // Razor-bright outer specular lip + secondary inner clearcoat lip
-    float outerRim = smoothstep(-2.8, -0.2, d) * diagBias;
-    float innerLip = smoothstep(2.2, 0.0, abs(d + 3.4)) * 0.34 * diagBias;
-    // Signature dark TIR refraction band immediately inside the outer specular ring
-    float tirDark = smoothstep(3.2, 0.0, abs(d + 6.4)) * 0.22;
+    float ny = clamp((p.y - c.y) / max(sz.y * 0.5, 1.0), -1.0, 1.0);
+    float lyUnits = (p.y - c.y) / unitPx;
 
-    // Top magnifying dome caustic highlight
-    float domeSheen = smoothstep(0.42, 0.0, uv.y) * (1.0 - bevelCurve * 0.35) * 0.24;
-    // Prismatic chromatic edge iridescence (pink / cyan / gold)
-    float3 prism = 0.5 + 0.5 * cos(float3(0.0, 2.1, 4.2) + (uv.x * 4.5 + edgeT * 3.8));
-    float3 rimTint = mix(prism, accent.rgb, 0.38);
+    float up = clamp(-dir.y, 0.0, 1.0);
+    float right = clamp(dir.x, 0.0, 1.0);
+    float left = clamp(-dir.x, 0.0, 1.0);
+    float down = clamp(dir.y, 0.0, 1.0);
 
-    float3 lightCol = float3(1.0) * (outerRim * 0.92 + innerLip + domeSheen)
-                    + rimTint * (fresnel * 0.38)
-                    + accent.rgb * (0.08 * (1.0 - edgeT));
+    // Directional studio rim line + pow(1 - normal.z, 6) Fresnel.
+    float fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
+    float deviceUnit = 1.0 / max(unitPx, 0.05);
+    float rimW = max(deviceUnit * 1.1, 1.0);
+    float rimLine = 1.0 - smoothstep(0.0, rimW * 1.6, abs(dUnits + rimW * 1.8));
+    float fall = exp(-(lyUnits / 30.0) * (lyUnits / 30.0));
+    float studio = right * right * fall * 0.9 + down * down * 0.2 + left * left * 0.55;
 
-    float alpha = clamp((outerRim * 0.88 + innerLip + domeSheen + fresnel * 0.30 + tirDark + 0.05) * progress, 0.0, 0.92);
-    float3 finalCol = clamp(lightCol - float3(tirDark * 0.85), 0.0, 1.0);
+    // Glisse / iOS 1.22dp diagonal bezel rim shine.
+    float toLight = abs(dir.x + dir.y);
+    float along = max(-d, 0.0) / (1.22 * dens * sqrt(max(1.0, toLight)));
+    float bezelShine = along < 1.0
+        ? (0.72 * pow(min(1.0, toLight), 1.5) * (1.0 - pow(max(along, 1e-4), 1.5)))
+        : 0.0;
 
-    half a = half(alpha * inside);
-    return half4(half3(finalCol) * a, a);
+    // Subtle upper clearcoat + warm bottom caustic + brief landing glow.
+    float topSheen = (1.0 - smoothstep(-0.05, 0.72, ny)) * 0.16;
+    float caustic = smoothstep(0.72, 0.98, depth) * down * 0.14;
+    float innerBand = smoothstep(bevelUnits * -0.20, bevelUnits * -0.025, dUnits) * (up + left * 0.5 + right * 0.25) * 0.14;
+    float glowBoost = landGlow * 0.22;
+
+    // Clear-glass specular/caustic/body overlay (keeps center crystal-clear so magnified text stays sharp).
+    float clearWhite = (rimLine * studio * 0.62 + fresnel * right * 0.10 + bezelShine + topSheen) * clear + glowBoost * 0.65;
+    float clearCaustic = caustic * clear;
+    float clearBodyTint = 0.05 * clear;
+    float clearDark = innerBand * clear;
+
+    float totalA = clamp(clearWhite + clearCaustic + clearBodyTint + clearDark, 0.0, 0.88) * inside;
+    float3 totalPremul = (float3(1.0) * clearWhite
+                        + float3(1.0, 0.92, 0.86) * clearCaustic
+                        + pillColor.rgb * clearBodyTint) * inside;
+    totalPremul = clamp(totalPremul, float3(0.0), float3(totalA));
+    return half4(half3(totalPremul), half(totalA));
 }
 """

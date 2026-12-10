@@ -26,8 +26,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -52,6 +50,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.littlekenzy.lumencam.designsystem.glass.GlassSlider
 import com.littlekenzy.lumencam.designsystem.glass.glassRegion
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlassGlow
@@ -87,8 +86,8 @@ fun ShutterButton(
     val pressed = remember { androidx.compose.runtime.mutableStateOf(false) }
 
     val scale by animateFloatAsState(
-        targetValue = if (pressed.value) 0.90f else 1f,
-        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 0.50f, stiffness = 320f),
+        targetValue = if (pressed.value) 0.93f else 1f,
+        animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
         label = "shutterScale",
     )
     val innerSize by animateDpAsState(
@@ -153,14 +152,14 @@ fun ShutterButton(
     ) {
         Canvas(Modifier.size(82.dp)) {
             val ringBrush = Brush.linearGradient(
-                0f to Color.White.copy(alpha = 0.92f),
-                0.45f to Color(0xCCBDE8FF),
-                1f to Color.White.copy(alpha = 0.78f),
+                0f to Color.White.copy(alpha = 0.90f),
+                0.50f to Color.White.copy(alpha = 0.42f),
+                1f to Color.White.copy(alpha = 0.80f),
             )
             drawCircle(
                 brush = ringBrush,
                 radius = size.minDimension / 2f - 5.dp.toPx(),
-                style = Stroke(width = 2.4.dp.toPx()),
+                style = Stroke(width = 2.2.dp.toPx()),
             )
         }
         Box(
@@ -191,7 +190,7 @@ fun GlassIconButton(
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.90f else 1f,
+        targetValue = if (pressed) 1.06f else 1f,
         animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
         label = "btn",
     )
@@ -201,7 +200,7 @@ fun GlassIconButton(
             .then(if (glassKey != null) Modifier.glassRegion(glassKey, size / 2) else Modifier)
             .liquidTouchStretch(enabled = enabled, maxTranslateDp = 4.dp, maxScaleDelta = 0.055f)
             .scale(scale)
-            .liquidGlass(CircleShape, overGpuGlass = overGpuGlass, rimWidth = 1.15.dp)
+            .liquidGlass(CircleShape, overGpuGlass = overGpuGlass, rimWidth = 1.dp, pressLight = enabled)
             .background(if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.86f) else Color.Transparent, CircleShape)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { this.contentDescription = contentDescription },
@@ -232,7 +231,7 @@ fun GlassChip(
     val style = LocalGlassStyle.current
     val reduceMotion = rememberReduceMotion()
     val scale by animateFloatAsState(
-        targetValue = if (selected) 1.07f else 1f,
+        targetValue = if (selected) 1.05f else 1f,
         animationSpec = if (reduceMotion) snap() else liquidJellySpring(),
         label = "chip",
     )
@@ -241,7 +240,7 @@ fun GlassChip(
             .then(if (glassKey != null) Modifier.glassRegion(glassKey, 18.dp) else Modifier)
             .liquidTouchStretch(maxTranslateDp = 3.5.dp, maxScaleDelta = 0.045f)
             .scale(scale)
-            .liquidGlass(RoundedCornerShape(18.dp), overGpuGlass = overGpuGlass, rimWidth = 1.15.dp)
+            .liquidGlass(RoundedCornerShape(18.dp), overGpuGlass = overGpuGlass, rimWidth = 1.dp, pressLight = true)
             .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.22f) else Color.Transparent, RoundedCornerShape(18.dp))
             .clickable(role = Role.Button, onClick = onClick)
             .semantics {
@@ -277,13 +276,13 @@ fun GlassPanel(
     Box(
         modifier = modifier
             .then(if (glassKey != null) Modifier.glassRegion(glassKey, cornerRadius) else Modifier)
-            .liquidGlass(shape, overGpuGlass = overGpuGlass, rimWidth = 1.2.dp)
+            .liquidGlass(shape, overGpuGlass = overGpuGlass, rimWidth = 1.dp, pressLight = false)
             .liquidGlassGlow(shape, active = glowActive, intensity = 0.45f)
             .padding(contentPadding),
     ) { content() }
 }
 
-/** Labelled slider with live value text. */
+/** Labelled Liquid Glass v3.2 slider with live value text and clear-lens thumb morph. */
 @Composable
 fun LabeledSlider(
     label: String,
@@ -308,18 +307,15 @@ fun LabeledSlider(
                 modifier = if (onReset != null) Modifier.clickable(onClickLabel = "Reset $label") { onReset() } else Modifier,
             )
         }
-        Slider(
+        GlassSlider(
             value = value,
             onValueChange = onValueChange,
             valueRange = range,
             steps = steps,
             enabled = enabled,
+            activeTrackColor = MaterialTheme.colorScheme.primary,
+            inactiveTrackColor = style.content.copy(alpha = 0.22f),
             modifier = Modifier.semantics { contentDescription = label },
-            colors = SliderDefaults.colors(
-                thumbColor = MaterialTheme.colorScheme.primary,
-                activeTrackColor = MaterialTheme.colorScheme.primary,
-                inactiveTrackColor = style.content.copy(alpha = 0.2f),
-            ),
         )
     }
 }

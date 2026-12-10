@@ -25,7 +25,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,6 +47,7 @@ import com.littlekenzy.lumencam.BuildConfig
 import com.littlekenzy.lumencam.designsystem.components.GlassChip
 import com.littlekenzy.lumencam.designsystem.components.GlassIconButton
 import com.littlekenzy.lumencam.designsystem.components.LabeledSlider
+import com.littlekenzy.lumencam.designsystem.glass.GlassSwitch
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
 import com.littlekenzy.lumencam.domain.model.CameraCapabilities
 import com.littlekenzy.lumencam.domain.model.CleanShotDuration
@@ -505,7 +505,7 @@ fun SettingsScreen(
                 onReset = { vm.update { it.copy(glassReflectivity = 0.45f) } },
             )
             Text(
-                "Controls optical thickness, IOR 1.8 refraction, prismatic dispersion and iridescence (inspired by ektogamat/apple-liquid-glass).",
+                "Controls Liquid Glass optical refraction, rim shine, and lens depth (powered by bilalgursen/liquid-glass v3.2 optics).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -629,7 +629,7 @@ private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
+        GlassSwitch(checked = checked, onCheckedChange = onChange)
     }
 }
 

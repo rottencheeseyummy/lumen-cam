@@ -34,7 +34,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -55,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.littlekenzy.lumencam.designsystem.components.GlassChip
 import com.littlekenzy.lumencam.designsystem.components.LabeledSlider
+import com.littlekenzy.lumencam.designsystem.glass.GlassSwitch
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
 import com.littlekenzy.lumencam.designsystem.theme.LumenColors
 import com.littlekenzy.lumencam.domain.model.FilterPreset
@@ -958,6 +958,6 @@ private fun GlassSwitchRow(label: String, checked: Boolean, onChange: (Boolean) 
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(label, color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
+        GlassSwitch(checked = checked, onCheckedChange = onChange)
     }
 }

@@ -31,8 +31,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -54,6 +52,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.littlekenzy.lumencam.designsystem.components.GlassChip
+import com.littlekenzy.lumencam.designsystem.glass.GlassSlider
+import com.littlekenzy.lumencam.designsystem.glass.GlassSwitch
 import com.littlekenzy.lumencam.designsystem.glass.liquidGlass
 import com.littlekenzy.lumencam.domain.model.AspectRatioMode
 import com.littlekenzy.lumencam.domain.model.ColorSpaceProfile
@@ -258,7 +258,7 @@ fun LookBuilderContent(
                                             vm.updateBuilderTemplate { it.copy(lutStack = it.lutStack.filterIndexed { i, _ -> i != idx }) }
                                         }) { Icon(Icons.Rounded.Delete, contentDescription = "Remove layer") }
                                     }
-                                    Slider(
+                                    GlassSlider(
                                         value = entry.intensity,
                                         onValueChange = { v ->
                                             vm.updateBuilderTemplate {
@@ -569,7 +569,7 @@ private fun SliderRow(label: String, value: Float, range: ClosedFloatingPointRan
             Text(label, style = MaterialTheme.typography.bodySmall)
             Text(readout, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Slider(value = value.coerceIn(range.start, range.endInclusive), onValueChange = onChange, valueRange = range)
+        GlassSlider(value = value.coerceIn(range.start, range.endInclusive), onValueChange = onChange, valueRange = range)
     }
 }
 
@@ -577,7 +577,7 @@ private fun SliderRow(label: String, value: Float, range: ClosedFloatingPointRan
 private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
+        GlassSwitch(checked = checked, onCheckedChange = onChange)
     }
 }
 

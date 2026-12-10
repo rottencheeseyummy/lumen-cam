@@ -116,8 +116,13 @@ jobs:
           NOTES_FILE: ${{ steps.pkg.outputs.notes_file }}
         run: |
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${APK_PATH}" --repo "${GITHUB_REPOSITORY}" --clobber
-            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --notes-file "${NOTES_FILE}" --latest
+            EXISTING_APKS=$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '[.assets[] | select(.name | endswith(".apk"))] | length')
+            if [ "${EXISTING_APKS}" -gt 0 ] && [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+              echo "Release ${TAG} already has a signed APK asset; skipping CI upload to preserve signing certificate continuity."
+            else
+              gh release upload "${TAG}" "${APK_PATH}" --repo "${GITHUB_REPOSITORY}" --clobber
+              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --notes-file "${NOTES_FILE}" --latest
+            fi
           else
             gh release create "${TAG}" "${APK_PATH}" \
               --repo "${GITHUB_REPOSITORY}" \

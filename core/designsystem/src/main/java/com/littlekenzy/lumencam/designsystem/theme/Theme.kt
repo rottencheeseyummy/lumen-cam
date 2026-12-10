@@ -15,9 +15,9 @@ import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 
 /**
- * Liquid Glass tokens. The same values feed the Compose glass (AGSL sheen on API 33+,
- * gradient fallback below) and – via [GlassStyle.tint] – the GL glass composite over the
- * camera preview, so both renderers agree on the look.
+ * Liquid Glass tokens calibrated to `bilalgursen/liquid-glass` v3.2 (`GlassCard` / `GlassLayer`, MIT).
+ * The same palette feeds Compose glass (AGSL on API 33+, gradient fallback below) and the
+ * GL ES 3.0 camera composite (`composite.frag`) so every screen shares one cohesive look.
  */
 @Immutable
 data class GlassStyle(
@@ -31,25 +31,33 @@ data class GlassStyle(
     val isDark: Boolean,
 )
 
+/**
+ * Dark glass matching `bilalgursen/liquid-glass` `GlassCard` DARK (`#282828` @ 62% tint,
+ * crisp 45% white inner rim line, pure white legible foreground).
+ */
 val DarkGlass = GlassStyle(
-    tint = Color(0xFF0E1118),
-    tintAmount = 0.18f,
-    rimTop = Color.White.copy(alpha = 0.82f),
-    rimBottom = Color.White.copy(alpha = 0.22f),
+    tint = Color(0xFF282828),
+    tintAmount = 0.28f,
+    rimTop = Color.White.copy(alpha = 0.45f),
+    rimBottom = Color.White.copy(alpha = 0.18f),
     content = Color.White,
-    contentMuted = Color.White.copy(alpha = 0.76f),
-    fill = Color(0xFF141822).copy(alpha = 0.48f),
+    contentMuted = Color.White.copy(alpha = 0.74f),
+    fill = Color(0xFF282828).copy(alpha = 0.62f),
     isDark = true,
 )
 
+/**
+ * Light glass matching `bilalgursen/liquid-glass` light surface (`#f9fafc` frosted translucent
+ * glass with crisp white edge highlight and `#1d1d1f` foreground).
+ */
 val LightGlass = GlassStyle(
-    tint = Color(0xFFF6F9FF),
-    tintAmount = 0.28f,
-    rimTop = Color.White.copy(alpha = 0.96f),
-    rimBottom = Color(0xFF8BB8E8).copy(alpha = 0.32f),
-    content = Color(0xFF101114),
-    contentMuted = Color(0xFF101114).copy(alpha = 0.68f),
-    fill = Color.White.copy(alpha = 0.44f),
+    tint = Color(0xFFF9FAFC),
+    tintAmount = 0.36f,
+    rimTop = Color.White.copy(alpha = 0.88f),
+    rimBottom = Color(0xFF000000).copy(alpha = 0.08f),
+    content = Color(0xFF1D1D1F),
+    contentMuted = Color(0xFF6E6E75),
+    fill = Color.White.copy(alpha = 0.78f),
     isDark = false,
 )
 

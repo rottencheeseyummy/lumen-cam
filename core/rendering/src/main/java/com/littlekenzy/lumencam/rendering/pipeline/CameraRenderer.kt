@@ -172,8 +172,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private val stab = FloatArray(3)
     private val stabB = FloatArray(3)
     private var rsActive = false
-    private val rectData = FloatArray(32)
-    private val radiiData = FloatArray(8)
+    private val rectData = FloatArray(40)
+    private val radiiData = FloatArray(10)
     private val histBuffer: ByteBuffer = ByteBuffer.allocateDirect(64 * 64 * 4).order(ByteOrder.nativeOrder())
 
     private val sinks = ArrayList<RenderSink>()
@@ -282,7 +282,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     }
 
     fun setGlassRegions(regions: List<GlassRegion>) {
-        val clamped = regions.take(8)
+        val clamped = regions.take(10)
         if (clamped == glassRegions) return
         glassRegions = clamped
         requestRender()
@@ -293,7 +293,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         requestRender()
     }
 
-    /** Glass reflectivity / thickness (0.15..0.85, default 0.45 from ektogamat/apple-liquid-glass). */
+    /** Glass optical strength (0.15..0.85, default 0.45 = 1.0x bilalgursen/liquid-glass v3.2 baseline). */
     fun setGlassReflectivity(reflectivity: Float) {
         glassReflectivity = reflectivity.coerceIn(0.15f, 0.85f)
         requestRender()
@@ -744,7 +744,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         GLES30.glUniform4f(u["uPreviewRect"], rect.left, rect.top, rect.width, rect.height)
 
         val regions = glassRegions
-        val n = minOf(regions.size, 8)
+        val n = minOf(regions.size, 10)
         for (i in 0 until n) {
             val g = regions[i]
             rectData[i * 4] = g.left
@@ -759,7 +759,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         }
         GLES30.glUniform1i(u["uRectCount"], n)
         GLES30.glUniform1f(u["uRefraction"], if (q.glassRefraction) 1f else 0f)
-        GLES30.glUniform1f(u["uMerge"], 22f * context.resources.displayMetrics.density / 2.75f)
+        // COHESION.reachMax = 6 CSS px (bilalgursen/liquid-glass v3.2): crisp liquid bridge when controls touch.
+        GLES30.glUniform1f(u["uMerge"], 6f * context.resources.displayMetrics.density)
         val tint = glassTint
         GLES30.glUniform4f(u["uGlassTint"], tint.r, tint.g, tint.b, tint.amount)
         GLES30.glUniform1f(u["uReflectivity"], glassReflectivity)

@@ -27,10 +27,11 @@ data class RenderStats(
     val droppedFrames: Int = 0,
 )
 
-/** Theme-dependent glass tint (rgb + strength). */
+/** Theme-dependent glass tint (rgb + strength), calibrated to bilalgursen/liquid-glass v3.2. */
 data class GlassTint(val r: Float, val g: Float, val b: Float, val amount: Float) {
     companion object {
-        val DARK = GlassTint(0.08f, 0.09f, 0.11f, 0.30f)
-        val LIGHT = GlassTint(0.96f, 0.97f, 1f, 0.38f)
+        // Dark glass neutral charcoal tint (#282828 from GlassCard DARK) with clear camera transparency.
+        val DARK = GlassTint(0.157f, 0.157f, 0.157f, 0.28f)
+        val LIGHT = GlassTint(0.98f, 0.985f, 1.0f, 0.36f)
     }
 }

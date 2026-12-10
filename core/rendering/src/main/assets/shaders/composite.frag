@@ -1,27 +1,29 @@
-// Final on-screen composite: viewfinder + ambient backdrop + CRYSTAL LIQUID GLASS + assist overlays.
+// Final on-screen composite: viewfinder + ambient backdrop + Liquid Glass v3.2 + assist overlays.
 //
-// Thick optical crystal glass model matching the Liquid Glass reference (keyframes + poster):
-//   * Crystal-clear interior (ultra-low roughness 0.04 in the flat center, zero muddiness)
-//   * Wide curved edge lens bevel with strong Snell's Law magnification warp (IOR = 1.62..1.85)
-//   * 3-band RGB spectral chromatic dispersion along the thick curved edge (4 texture fetches -> 60/120fps)
-//   * Signature Total-Internal-Reflection (TIR) dark inner rim band right next to a
-//     razor-bright pure-white double specular outer rim (top-left & bottom-right diagonal arcs)
-//   * Subtle thin-film iridescence along grazing edge angles
-//   * Polynomial smooth-minimum (metaball) merging between adjacent glass controls
+// Optical model ported verbatim from bilalgursen/liquid-glass v3.2 (engine.ts, MIT):
+//   * Design-unit coordinate system (DESIGN_HEIGHT = 120) scaled per control height
+//   * Quarter-circle optical bevel height field: t = (-d / bevel)^(1/1.4), h = sqrt(1 - (1 - t)^2)
+//   * Smooth edge refraction (bend = -dir * refract * edge^1.6) + subtle optical magnification
+//   * Subtle 3-tap RGB spectral dispersion (split = dispersion * 0.35) + vibrancy saturation lift
+//   * Gamma-aware dim(k) = k^(1/2.2) top reflection & multi-band inner shading (innerBand/deepBand/ring)
+//   * Directional studio rim line + pow(1 - N.z, 6) Fresnel + live-scene MIRROR color bounce
+//   * Glisse/iOS 1.22dp diagonal bezel rim shine + warm bottom caustic
+//   * Two-layer soft floating drop shadow (near + far with vertical fade)
+//   * COHESION polynomial smooth-minimum (melt) between adjacent glass controls
 precision highp float;
 
 uniform sampler2D uScene;     // graded viewfinder (sharp)
 uniform sampler2D uBlur;      // downsampled + blurred viewfinder
 uniform vec2 uResolution;     // surface size in px
 uniform vec4 uPreviewRect;    // left, top, width, height in px (top-left origin)
-uniform vec4 uRects[8];       // glass boxes: left, top, width, height (px)
-uniform float uRadii[8];      // corner radius per box (px)
+uniform vec4 uRects[10];      // glass boxes: left, top, width, height (px)
+uniform float uRadii[10];     // corner radius per box (px)
 uniform int uRectCount;
-uniform float uRefraction;    // 0 = flat frosted glass (low tier), 1 = full Crystal Liquid Glass
-uniform float uMerge;         // smooth-min radius (px) for metaball merging
+uniform float uRefraction;    // 0 = flat frosted glass (low tier), 1 = full Liquid Glass v3.2
+uniform float uMerge;         // COHESION smooth-min radius (px) for nearby controls
 uniform vec4 uGlassTint;      // rgb tint + amount
-uniform float uReflectivity;  // 0.15..0.85 (default 0.45)
-uniform float uDensity;       // display density (px per dp) for resolution-independent bevels
+uniform float uReflectivity;  // 0.15..0.85 (default 0.45 = 1.0x reference optics)
+uniform float uDensity;       // display density (px per dp) for resolution-independent optics
 uniform float uAmbientDim;    // brightness of the letterbox backdrop
 uniform float uPeaking;       // focus peaking on/off
 uniform float uZebra;         // zebra (over-exposure) on/off
@@ -37,22 +39,33 @@ float sdRoundBox(vec2 p, vec2 b, float r) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-float smin(float a, float b, float k) {
-    float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
-    return mix(b, a, h) - k * h * (1.0 - h);
+float melt(float a, float b, float k) {
+    float h = clamp(0.5 + 0.5 * (a - b) / max(k, 1e-3), 0.0, 1.0);
+    return mix(a, b, h) - k * h * (1.0 - h);
 }
 
 float glassSdf(vec2 px) {
     float d = 1e5;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 10; i++) {
         if (i >= uRectCount) break;
         vec4 r = uRects[i];
         vec2 half_ = r.zw * 0.5;
         float rad = min(uRadii[i], min(half_.x, half_.y));
         float di = sdRoundBox(px - (r.xy + half_), half_, rad);
-        d = (i == 0) ? di : smin(d, di, uMerge);
+        d = (i == 0) ? di : melt(di, d, uMerge);
     }
     return d;
+}
+
+// Gamma-aware dimming matching bilalgursen/liquid-glass engine.ts (sRGB darkening).
+float dimF(float k) { return pow(clamp(k, 0.0001, 1.0), 1.0 / 2.2); }
+vec3 dim3(vec3 k) { return pow(clamp(k, vec3(0.0001), vec3(1.0)), vec3(1.0 / 2.2)); }
+
+// Quarter-circle bevel height field from engine.ts (height()).
+float bevelHeight(float dUnits, float bevelUnits) {
+    float u = clamp(-dUnits / max(bevelUnits, 2.0), 0.0, 1.0);
+    float t = pow(max(u, 1e-5), 1.0 / 1.4);
+    return sqrt(max(1.0 - (1.0 - t) * (1.0 - t), 0.0));
 }
 
 vec3 previewUv(vec2 px) {
@@ -82,20 +95,6 @@ vec3 sampleBlurred(vec2 px) {
         return texture(uBlur, clamp(p.xy, 0.0, 1.0)).rgb;
     }
     return texture(uBlur, clamp(ambientUv(px), 0.0, 1.0)).rgb * uAmbientDim;
-}
-
-vec3 evalIridescence(float cosTheta, float thicknessNm) {
-    float opd = 2.0 * 1.38 * thicknessNm * max(cosTheta, 0.06);
-    vec3 phase = 6.2831853 * opd / vec3(650.0, 510.0, 475.0);
-    return 0.5 + 0.5 * cos(phase + vec3(0.0, 1.8, 3.6));
-}
-
-vec3 sampleStudioEnv(vec3 R) {
-    float topArc = smoothstep(0.10, 0.88, -R.y);
-    float sidePanel = smoothstep(0.32, 0.90, abs(R.x)) * (1.0 - abs(R.y) * 0.45);
-    float horizon = exp(-abs(R.y) * 5.5);
-    vec3 sky = mix(vec3(0.14, 0.18, 0.25), vec3(0.98, 0.99, 1.0), topArc);
-    return sky * 0.52 + vec3(0.88, 0.93, 1.0) * sidePanel * 0.36 + vec3(1.0, 0.97, 0.94) * horizon * 0.20;
 }
 
 float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
@@ -133,104 +132,165 @@ void main() {
     }
 
     if (uRectCount > 0) {
-        float d = glassSdf(px);
-        float dens = max(uDensity, 1.0);
-        // Clean floating elevation shadow outside the crystal lip
-        if (d > -1.0 && d < 14.0 * dens) {
-            float shadow = exp(-max(d, 0.0) / (5.0 * dens)) * 0.28;
-            col *= (1.0 - shadow);
+        // Track both the smooth-unioned SDF and the nearest region's local geometry for DESIGN_HEIGHT=120 scaling.
+        float d = 1e5;
+        float bestD = 1e5;
+        vec2 bestCenter = vec2(0.0);
+        vec2 bestHalf = vec2(22.0);
+        for (int i = 0; i < 10; i++) {
+            if (i >= uRectCount) break;
+            vec4 r = uRects[i];
+            vec2 half_ = r.zw * 0.5;
+            vec2 center = r.xy + half_;
+            float rad = min(uRadii[i], min(half_.x, half_.y));
+            float di = sdRoundBox(px - center, half_, rad);
+            if (di < bestD) {
+                bestD = di;
+                bestCenter = center;
+                bestHalf = half_;
+            }
+            d = (i == 0) ? di : melt(di, d, uMerge);
         }
 
-        if (d < 2.0) {
+        float dens = max(uDensity, 1.0);
+        // Design-unit scale matching DESIGN_HEIGHT = 120 in bilalgursen/liquid-glass.
+        float refHeightPx = clamp(bestHalf.y * 2.0, 28.0 * dens, 72.0 * dens);
+        float unitPx = refHeightPx / 120.0;
+        float dUnits = d / unitPx;
+
+        // Early-exit outside shadow envelope (~28 dp) so viewfinder pixels outside glass cost almost nothing.
+        if (d < 28.0 * dens) {
             float refl = clamp(uReflectivity, 0.15, 0.85);
-            // Wide thick-crystal curved edge bevel (matches reference thick water-lens perimeter)
-            float bevelPx = (14.0 + 13.0 * refl) * dens;
-            float edgeT = clamp(1.0 + d / bevelPx, 0.0, 1.0);
-            float bevelCurve = pow(edgeT, 1.95);
+            // At default 0.45, reflScale ≈ 1.0 (exact bilalgursen/liquid-glass v3.2 baseline).
+            float reflScale = mix(0.62, 1.48, (refl - 0.15) / 0.70);
 
-            vec3 glass;
-            vec2 n2d = vec2(0.0, -1.0);
-            vec3 N = vec3(0.0, 0.0, 1.0);
+            vec2 localPx = px - bestCenter;
+            float nx = clamp(localPx.x / max(bestHalf.x, 1.0), -1.0, 1.0);
+            float ny = clamp(localPx.y / max(bestHalf.y, 1.0), -1.0, 1.0);
+            float lyUnits = localPx.y / unitPx;
 
-            if (uRefraction > 0.5) {
-                float e = 1.3 * dens * 0.5;
-                vec2 g = vec2(
-                    glassSdf(px + vec2(e, 0.0)) - d,
-                    glassSdf(px + vec2(0.0, e)) - d
-                );
-                n2d = g / max(length(g), 1e-4);
-
-                // Steep convex dome normal along the curved rim for strong background lens bend
-                float sinTheta = clamp(bevelCurve * 0.95, 0.0, 0.96);
-                float cosTheta = sqrt(max(1.0 - sinTheta * sinTheta, 0.03));
-                N = normalize(vec3(n2d * sinTheta, cosTheta));
-
-                vec3 V = vec3(0.0, 0.0, 1.0);
-                // Thick optical refraction depth -> pronounced edge lens distortion like reference
-                float thicknessPx = (22.0 + 34.0 * refl) * dens;
-                // Crystal-clear interior (0.06), subtle optical softness only inside the curved lip
-                float rough = mix(0.06, 0.24, bevelCurve);
-
-                // 3-band RGB chromatic dispersion concentrated on the curved glass edge
-                float disp = (0.055 + 0.10 * refl) * (0.20 + 0.80 * bevelCurve);
-                vec2 offR = refract(-V, N, 1.0 / (1.82 - disp * 1.45)).xy * thicknessPx;
-                vec2 offG = refract(-V, N, 1.0 / 1.82).xy * thicknessPx;
-                vec2 offB = refract(-V, N, 1.0 / (1.82 + disp * 1.45)).xy * thicknessPx;
-
-                vec3 sharpRgb = vec3(
-                    sampleSharp(px + offR).r,
-                    sampleSharp(px + offG).g,
-                    sampleSharp(px + offB).b
-                );
-                vec3 soft = sampleBlurred(px + offG);
-                glass = mix(sharpRgb, soft, rough);
-            } else {
-                glass = sampleBlurred(px);
+            // Two-layer tight + ambient floating drop shadow (engine.ts lines 1254-1262).
+            if (d > -2.0) {
+                float shadowSoft = 34.0 * 0.82;
+                float shadowOffsetPx = 22.0 * 0.65 * unitPx;
+                float dNear = glassSdf(px - vec2(0.0, shadowOffsetPx)) / unitPx;
+                float dFar  = glassSdf(px - vec2(0.0, shadowOffsetPx * 1.6)) / unitPx;
+                float vFade = smoothstep(-0.1, 0.9, ny) * 0.92 + 0.08;
+                float outside = smoothstep(-4.0, 14.0, dUnits);
+                float shNear = 1.0 - smoothstep(-6.0, shadowSoft, dNear);
+                float shFar  = 1.0 - smoothstep(-10.0, shadowSoft * 1.5, dFar);
+                float sh = clamp((shNear + shFar) * 0.13 * vFade * outside, 0.0, 0.55);
+                col *= dimF(1.0 - sh);
             }
 
-            // Ultra-clean crystal transparency (minimal dark haze so refracted scene stays vivid)
-            float tintAmt = uGlassTint.a * mix(0.55, 0.35, refl);
-            glass = mix(glass, uGlassTint.rgb, tintAmt);
+            if (d < 1.5) {
+                // Optical bevel in design units (engine.ts: 50.4 at rest -> 62 pressed).
+                float bevelUnits = mix(46.0, 62.0, clamp(reflScale * 0.62, 0.0, 1.0));
+                float eUnits = 1.25;
+                float ePx = eUnits * unitPx;
 
-            // Signature Total-Internal-Reflection (TIR) crisp dark ring just inside the bright lip
-            float tirBand = smoothstep(2.6 * dens, 0.0, abs(d + 2.9 * dens));
-            glass *= (1.0 - tirBand * (0.28 + 0.16 * refl));
+                float dX = glassSdf(px + vec2(ePx, 0.0)) / unitPx;
+                float dY = glassSdf(px + vec2(0.0, ePx)) / unitPx;
+                vec2 rawGrad = vec2(dX - dUnits, dY - dUnits);
+                vec2 dir = rawGrad / max(length(rawGrad), 1e-4);
 
-            // Schlick Fresnel + Studio environment reflection + subtle prismatic edge iridescence
-            vec3 V = vec3(0.0, 0.0, 1.0);
-            float NdotV = clamp(dot(N, V), 0.0, 1.0);
-            float fresnel = 0.085 + (1.0 - 0.085) * pow(1.0 - NdotV, 3.2);
+                float h = bevelHeight(dUnits, bevelUnits);
+                float hX = bevelHeight(dX, bevelUnits);
+                float hY = bevelHeight(dY, bevelUnits);
+                vec2 hGrad = vec2(hX - h, hY - h) / eUnits;
+                vec3 normal = normalize(vec3(-hGrad * 42.0, 1.0));
+                float depth = clamp(1.0 - h, 0.0, 1.0);
 
-            vec3 R = reflect(-V, N);
-            vec3 envCol = sampleStudioEnv(R);
-            float filmNm = mix(175.0, 355.0, clamp(0.5 + 0.35 * sin(px.x * 0.007 + px.y * 0.006 + uTime * 0.35), 0.0, 1.0));
-            vec3 irid = evalIridescence(NdotV, filmNm);
+                // uEdgeBand = 0.35, uBendCurve = 1.6 (verbatim from engine.ts).
+                float edge = 1.0 - smoothstep(0.0, bevelUnits * 0.35, -dUnits);
 
-            glass = mix(glass, envCol, fresnel * (0.30 + 0.34 * refl));
-            glass += irid * fresnel * bevelCurve * (0.20 + 0.24 * refl);
+                vec3 glass;
+                if (uRefraction > 0.5) {
+                    // Subtle center magnification + smooth inward edge bend (engine.ts lines 1410-1412).
+                    float refractPx = (39.0 * reflScale) * unitPx;
+                    float mag = 0.065 * reflScale;
+                    vec2 magnifiedPx = bestCenter + localPx / (mag * h + 1.0);
+                    vec2 bendPx = -dir * refractPx * pow(max(edge, 1e-5), 1.6);
 
-            // Dual opposing key & counter-rim studio lights (bright crisp specular arcs on bevel)
-            float lx = 0.42 + 0.14 * sin(uTime * 0.40);
-            float ly = -0.84 + 0.08 * cos(uTime * 0.32);
-            vec3 L1 = normalize(vec3(lx, ly, 0.54));
-            vec3 L2 = normalize(vec3(-0.56, 0.78, 0.38));
-            vec3 H1 = normalize(L1 + V);
-            vec3 H2 = normalize(L2 + V);
+                    // Subtle optical 3-tap RGB dispersion (uDisp = 0.12 -> split = 0.042, scaled cleanly).
+                    float split = 0.12 * 0.35 * reflScale;
+                    vec3 sharpRgb = vec3(
+                        sampleSharp(magnifiedPx + bendPx * (1.0 + split)).r,
+                        sampleSharp(magnifiedPx + bendPx).g,
+                        sampleSharp(magnifiedPx + bendPx * (1.0 - split)).b
+                    );
+                    vec3 soft = sampleBlurred(magnifiedPx + bendPx);
+                    // Crystal-clear center (0.09 softness) smoothly transitioning to frosted rim (0.28).
+                    float blurMix = mix(0.09, 0.28, pow(max(edge, 1e-5), 1.3));
+                    glass = mix(sharpRgb, soft, blurMix);
 
-            float spec1 = pow(max(dot(N, H1), 0.0), 56.0) * 0.88 + pow(max(dot(N, H1), 0.0), 12.0) * 0.16;
-            float spec2 = pow(max(dot(N, H2), 0.0), 40.0) * 0.52;
+                    // Subtle vibrancy lift (inspired by GlassCard's saturation = 1.5, calibrated for live camera).
+                    float luma = luminance(glass);
+                    glass = max(mix(vec3(luma), glass, 1.26), 0.0);
+                } else {
+                    glass = sampleBlurred(px);
+                }
 
-            // Razor-bright pure-white specular outer rim + secondary inner glass highlight ring
-            float diagBias = 0.48 + 0.52 * max(dot(n2d, normalize(vec2(-0.65, -0.76))), dot(n2d, normalize(vec2(0.62, 0.78))));
-            float outerRim = smoothstep(1.9 * dens * 0.5, 0.0, abs(d + 0.85 * dens * 0.5));
-            float innerLip = smoothstep(2.2 * dens * 0.5, 0.0, abs(d + 4.4 * dens * 0.5)) * 0.24;
+                // Top reflection (engine.ts lines 1443-1446): gentle upper-surface depth dimming.
+                float top = (1.0 - smoothstep(-0.05, 0.75, ny)) * (1.0 - nx * 0.12) * 0.30 * 0.6 + 0.02;
+                glass *= dim3(1.0 - vec3(1.0, 1.0, 0.72) * top);
 
-            glass += vec3(1.0) * (spec1 + spec2) * (0.55 + 0.65 * refl);
-            glass += mix(vec3(1.0), irid, 0.22) * outerRim * diagBias * (0.58 + 0.34 * refl);
-            glass += vec3(0.95, 0.98, 1.0) * innerLip * diagBias;
+                // Clean translucent glass tint so icons & labels always stay razor legible over bright scenes.
+                float tintAmt = uGlassTint.a * mix(0.92, 0.62, clamp((refl - 0.15) / 0.70, 0.0, 1.0));
+                glass = mix(glass, uGlassTint.rgb, tintAmt);
 
-            float aa = smoothstep(1.0, -1.0, d);
-            col = mix(col, glass, aa);
+                // Multi-band inner shading (engine.ts lines 1480-1492): subtle optical wall thickness.
+                float up = clamp(-dir.y, 0.0, 1.0);
+                float right = clamp(dir.x, 0.0, 1.0);
+                float left = clamp(-dir.x, 0.0, 1.0);
+                float down = clamp(dir.y, 0.0, 1.0);
+                float inner = 0.10;
+                float innerBand = smoothstep(bevelUnits * -0.19, bevelUnits * -0.024, dUnits);
+                glass *= dimF(1.0 - innerBand * (up + left * 0.6 + right * 0.3 + down * 0.15) * inner * 2.2);
+                float deepBand = smoothstep(bevelUnits * -0.73, bevelUnits * -0.13, dUnits);
+                glass *= dimF(1.0 - deepBand * left * inner * 2.0);
+                float hx = (dUnits + bevelUnits * 0.45) / (bevelUnits * 0.26);
+                float ring = exp(-hx * hx);
+                glass *= dimF(1.0 - ring * (right * 0.9 + up * 0.5 + left * 0.4 + down * 0.3) * inner * 1.5);
+
+                // Directional studio rim line + pow(1 - N.z, 6.0) Fresnel (engine.ts lines 1494-1544).
+                float fresnel = pow(clamp(1.0 - normal.z, 0.0, 1.0), 6.0);
+                float deviceUnit = 1.0 / max(unitPx, 0.05);
+                float rimW = max(deviceUnit * 1.1, 1.0);
+                float rimLine = 1.0 - smoothstep(0.0, rimW * 1.6, abs(dUnits + rimW * 1.8));
+                float fall = exp(-(lyUnits / 30.0) * (lyUnits / 30.0));
+                float studio = right * right * fall * 0.9 + down * down * 0.2 + left * left * 0.55;
+
+                // Live camera MIRROR rim bounce (engine.ts lines 1520-1544, 1 fast blurred sample outside rim).
+                vec2 rimAtPx = px - dir * d;
+                float mirrorReachPx = clamp(refHeightPx * 0.55, 24.0 * dens, 72.0 * dens);
+                vec3 seen = sampleBlurred(rimAtPx + dir * (mirrorReachPx * 0.55));
+                float seenMax = max(max(seen.r, seen.g), seen.b);
+                vec3 bounce = mix(vec3(1.0), seen / max(seenMax, 1e-3), smoothstep(0.08, 0.5, seenMax));
+                vec3 rimCol = mix(vec3(1.0), bounce, down * 0.6);
+                rimCol = mix(rimCol, bounce * 0.6, left * 0.85);
+
+                glass += rimCol * (rimLine * studio * (0.55 * reflScale) + fresnel * right * (0.045 * reflScale));
+
+                // Subtle outer rim neighbor color lift (MIRROR band, toned for live video).
+                float into = clamp(-dUnits / max(bevelUnits * 0.58, 1.0), 0.0, 1.0);
+                float mirrorBand = (1.0 - into) * 0.26 * smoothstep(0.0, rimW * 1.8, -dUnits);
+                glass += max(seen - glass, 0.0) * mirrorBand * (0.35 * reflScale);
+
+                // Warm caustic light gathering inside the bottom edge (engine.ts line 1580).
+                glass += vec3(1.0, 0.92, 0.86) * smoothstep(0.72, 0.98, depth) * down * (0.08 * reflScale);
+
+                // Glisse / iOS diagonal bezel rim shine (engine.ts lines 1590-1594): crisp 1.22 dp specular lip.
+                float toLight = abs(dir.x + dir.y);
+                float along = max(-d, 0.0) / (1.22 * dens * sqrt(max(1.0, toLight)));
+                if (along < 1.0) {
+                    float bezelShine = (0.36 + 0.24 * reflScale) * pow(min(1.0, toLight), 1.5) * (1.0 - pow(max(along, 1e-5), 1.5));
+                    glass = mix(glass, vec3(1.0), clamp(bezelShine, 0.0, 0.85));
+                }
+
+                float aa = smoothstep(1.0, -1.0, d);
+                col = mix(col, glass, aa);
+            }
         }
     }
 

@@ -90,6 +90,8 @@ data class AppSettings(
     val stabilization: StabilizationMode = StabilizationMode.STANDARD,
     val livePhoto: Boolean = false,
     val superResZoomMode: SuperResZoomMode = SuperResZoomMode.AUTO,
+    /** Unlocks up to 100× hybrid zoom (max hardware zoom + GPU/Super-Res crop) on any phone lens. */
+    val force100xZoom: Boolean = true,
     val videoResolution: VideoResolution = VideoResolution.FHD,
     val videoFps: Int = 30,
     val shutterSound: Boolean = true,

@@ -150,6 +150,12 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            ToggleRow("Force 100× Zoom", s.force100xZoom) { v -> vm.update { it.copy(force100xZoom = v) } }
+            Text(
+                "Unlocks up to 100× hybrid zoom on any phone lens (max hardware lens zoom + live GPU/Super-Res multi-frame crop for photos and video).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             ToggleRow("Save RAW (DNG) + JPEG in Pro mode", s.saveRawWithJpeg) { v -> vm.update { it.copy(saveRawWithJpeg = v) } }
             ToggleRow("Prefer Camera2 engine in Pro mode", s.preferCamera2) { v -> vm.update { it.copy(preferCamera2 = v) } }
             ToggleRow("Mirror front camera photos", s.mirrorFrontPhotos) { v -> vm.update { it.copy(mirrorFrontPhotos = v) } }

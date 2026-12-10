@@ -86,6 +86,7 @@ class CapturePhotoUseCase(
         nightExtensionActive: Boolean,
         liveRecorder: LivePhotoRecorder?,
         flash: FlashMode = settings.flashMode,
+        extraDigitalZoom: Float = 1f,
     ): SavedMedia = coroutineScope {
         val armedRecorder = liveRecorder?.takeIf { it.isArmed.value }
         val usesFlashPulse = armedRecorder != null && (flash == FlashMode.ON || flash == FlashMode.AUTO)
@@ -141,8 +142,9 @@ class CapturePhotoUseCase(
         val hasCustom3DLut = com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry.current
             ?.let { it.isValid && it.intensity > 0.001f } == true
         val needsCrop = processor.needsAspectCrop(photo.jpegFile, settings.aspectRatio)
+        val needsDigitalZoom = extraDigitalZoom > 1.001f
         val finalJpeg: File
-        if (!effectiveLook.isIdentity || hasCustom3DLut || mirror || needsCrop) {
+        if (!effectiveLook.isIdentity || hasCustom3DLut || mirror || needsCrop || needsDigitalZoom) {
             finalJpeg = File(cacheDir(), "$baseName.jpg")
             processor.process(
                 input = photo.jpegFile,
@@ -152,6 +154,8 @@ class CapturePhotoUseCase(
                     jpegQuality = request.jpegQuality,
                     maxLongEdge = quality.maxProcessLongEdge,
                     aspectRatio = settings.aspectRatio,
+                    digitalZoomCrop = extraDigitalZoom.coerceAtLeast(1f),
+                    minOutputLongEdge = if (needsDigitalZoom) 2048 else 0,
                     mirror = mirror,
                     location = geo,
                 ),

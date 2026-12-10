@@ -32,6 +32,7 @@ class SettingsJsonCodecTest {
             stabilization = StabilizationMode.GYRO_EIS,
             livePhoto = true,
             superResZoomMode = SuperResZoomMode.ALWAYS,
+            force100xZoom = false,
             videoResolution = VideoResolution.UHD,
             videoFps = 60,
             shutterSound = true,
@@ -81,5 +82,6 @@ class SettingsJsonCodecTest {
         assertEquals(CaptureMode.PHOTO, decoded.lastCaptureMode)
         assertEquals(ShutterSoundStyle.CLASSIC, decoded.shutterSoundStyle)
         assertEquals(SuperResZoomMode.AUTO, decoded.superResZoomMode)
+        assertEquals(true, decoded.force100xZoom)
     }
 }

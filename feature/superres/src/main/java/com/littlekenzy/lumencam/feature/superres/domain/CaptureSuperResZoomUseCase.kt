@@ -3,7 +3,9 @@ package com.littlekenzy.lumencam.feature.superres.domain
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Matrix
+import android.graphics.Rect
 import android.os.Build
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
@@ -13,6 +15,7 @@ import com.littlekenzy.lumencam.domain.camera.LivePhotoRecorder
 import com.littlekenzy.lumencam.domain.media.MotionPhotoCodec
 import com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry
 import com.littlekenzy.lumencam.domain.model.AppSettings
+import com.littlekenzy.lumencam.domain.model.AspectRatioMode
 import com.littlekenzy.lumencam.domain.model.DeviceTier
 import com.littlekenzy.lumencam.domain.model.FlashMode
 import com.littlekenzy.lumencam.domain.model.GeoLocation
@@ -38,6 +41,8 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private const val TAG = "SuperResZoom"
 
@@ -75,6 +80,7 @@ class CaptureSuperResZoomUseCase(
         tier: DeviceTier,
         digitalZoom: Float,
         displayZoom: Float,
+        extraDigitalZoom: Float = 1f,
         hasFlash: Boolean,
         flash: FlashMode,
         wasAeAfLocked: Boolean,
@@ -205,6 +211,9 @@ class CaptureSuperResZoomUseCase(
         val baseName = MediaNames.base(refPhoto.timestampMs)
         val geo = if (settings.geotag) location.currentLocation() else null
 
+        val ez = extraDigitalZoom.coerceAtLeast(1f)
+        val isHybridForceZoom = ez > 1.001f
+
         // Fallback cleanly to single-frame save if fewer than 2 frames succeeded.
         if (burstPhotos.size < 2) {
             val saved = finishAndSave(
@@ -218,28 +227,42 @@ class CaptureSuperResZoomUseCase(
                 quality = quality,
                 geo = geo,
                 minLongEdge = quality.maxProcessLongEdge,
+                digitalZoomCrop = ez,
+                minOutputLongEdge = if (isHybridForceZoom) 2048 else 0,
                 liveClip = liveJob?.await(),
                 deleteSourceAfter = true,
             )
             return@coroutineScope SuperResCaptureResult(saved = saved, metrics = null)
         }
 
-        // Compute working dimensions from actual Frame 0 upright size
+        // Compute working dimensions from actual Frame 0 upright (and hybrid-zoom ROI if > hardware max).
         val (fullUprightW, fullUprightH) = readUprightDimensions(refPhoto.jpegFile)
+        val (roiW, roiH) = computeHybridRoiDimensions(fullUprightW, fullUprightH, settings.aspectRatio, ez)
         val budget = SuperResBudget.resolve(
             tier = tier,
             quality = settings.processingQuality,
-            effectiveDigitalZoom = digitalZoom,
-            fullW = fullUprightW,
-            fullH = fullUprightH,
+            effectiveDigitalZoom = if (isHybridForceZoom) maxOf(digitalZoom, 4f) else digitalZoom,
+            fullW = roiW,
+            fullH = roiH,
             throttled = throttled,
         )
-        val (workW, workH, upscale) = SuperResBudget.computeWorkingDimensions(
-            fullW = fullUprightW,
-            fullH = fullUprightH,
-            effectiveDigitalZoom = digitalZoom,
-            budget = budget,
-        )
+        val (workW, workH, upscale) = if (isHybridForceZoom) {
+            // Preserve 1:1 native sensor pixels inside the tight 100x ROI before 3x MFSR reconstruction.
+            val capWork = budget.maxWorkLongEdge.coerceAtMost(budget.maxOutputLongEdge / 3)
+            val roiLong = maxOf(roiW, roiH).coerceAtLeast(32)
+            val s = if (roiLong > capWork) capWork.toFloat() / roiLong.toFloat() else 1f
+            val wEven = ((roiW * s).roundToInt() and 0x7FFFFFFE).coerceAtLeast(48)
+            val hEven = ((roiH * s).roundToInt() and 0x7FFFFFFE).coerceAtLeast(48)
+            val up = if (maxOf(wEven, hEven) * 3 <= budget.maxOutputLongEdge) 3 else 2
+            Triple(wEven, hEven, up)
+        } else {
+            SuperResBudget.computeWorkingDimensions(
+                fullW = fullUprightW,
+                fullH = fullUprightH,
+                effectiveDigitalZoom = digitalZoom,
+                budget = budget,
+            )
+        }
         val outW = workW * upscale
         val outH = workH * upscale
 
@@ -262,7 +285,13 @@ class CaptureSuperResZoomUseCase(
                 val decoded = ArrayList<IntArray>(burstPhotos.size)
                 for (idx in burstPhotos.indices) {
                     val f = burstPhotos[idx].jpegFile
-                    val px = decodeUprightPixels(f, workW, workH)
+                    val px = decodeUprightPixels(
+                        file = f,
+                        targetW = workW,
+                        targetH = workH,
+                        extraDigitalZoom = ez,
+                        aspectRatio = if (isHybridForceZoom) settings.aspectRatio else null,
+                    )
                     if (idx > 0) f.delete() // Keep frame 0 for EXIF copy
                     if (px != null) decoded += px
                 }
@@ -281,6 +310,8 @@ class CaptureSuperResZoomUseCase(
                     quality = quality,
                     geo = geo,
                     minLongEdge = quality.maxProcessLongEdge,
+                    digitalZoomCrop = ez,
+                    minOutputLongEdge = if (isHybridForceZoom) 2048 else 0,
                     liveClip = liveJob?.await(),
                     deleteSourceAfter = true,
                 )
@@ -374,6 +405,8 @@ class CaptureSuperResZoomUseCase(
                 quality = quality,
                 geo = geo,
                 minLongEdge = maxOf(quality.maxProcessLongEdge, maxOf(outW, outH)),
+                digitalZoomCrop = 1f,
+                minOutputLongEdge = if (isHybridForceZoom && maxOf(outW, outH) < 2048) 2048 else 0,
                 liveClip = liveJob?.await(),
                 deleteSourceAfter = true,
             )
@@ -396,6 +429,8 @@ class CaptureSuperResZoomUseCase(
         quality: QualityProfile,
         geo: GeoLocation?,
         minLongEdge: Int,
+        digitalZoomCrop: Float = 1f,
+        minOutputLongEdge: Int = 0,
         liveClip: Pair<File, Long>?,
         deleteSourceAfter: Boolean,
     ): SavedMedia {
@@ -413,9 +448,10 @@ class CaptureSuperResZoomUseCase(
         val hasCustom3DLut = ActiveLut3DRegistry.current
             ?.let { it.isValid && it.intensity > 0.001f } == true
         val needsCrop = processor.needsAspectCrop(sourceJpeg, settings.aspectRatio)
+        val needsZoomOrUpscale = digitalZoomCrop > 1.001f || minOutputLongEdge > 0
 
         val finalJpeg: File
-        if (!effectiveLook.isIdentity || hasCustom3DLut || mirror || needsCrop) {
+        if (!effectiveLook.isIdentity || hasCustom3DLut || mirror || needsCrop || needsZoomOrUpscale) {
             finalJpeg = File(context.cacheDir, "$baseName.jpg")
             processor.process(
                 input = sourceJpeg,
@@ -425,6 +461,8 @@ class CaptureSuperResZoomUseCase(
                     jpegQuality = request.jpegQuality,
                     maxLongEdge = maxOf(quality.maxProcessLongEdge, minLongEdge),
                     aspectRatio = settings.aspectRatio,
+                    digitalZoomCrop = digitalZoomCrop.coerceAtLeast(1f),
+                    minOutputLongEdge = minOutputLongEdge,
                     mirror = mirror,
                     location = geo,
                 ),
@@ -463,38 +501,112 @@ class CaptureSuperResZoomUseCase(
         return if (rot == 90 || rot == 270) rawH to rawW else rawW to rawH
     }
 
+    private fun computeHybridRoiDimensions(
+        uprightW: Int,
+        uprightH: Int,
+        aspect: AspectRatioMode,
+        extraDigitalZoom: Float,
+    ): Pair<Int, Int> {
+        val (aw, ah) = aspectCroppedSize(uprightW, uprightH, aspect)
+        val ez = extraDigitalZoom.coerceAtLeast(1f)
+        if (ez <= 1.001f) return uprightW to uprightH
+        val rw = (aw / ez).roundToInt().coerceIn(minOf(48, aw), aw)
+        val rh = (ah / ez).roundToInt().coerceIn(minOf(48, ah), ah)
+        return rw to rh
+    }
+
+    private fun aspectCroppedSize(width: Int, height: Int, aspect: AspectRatioMode): Pair<Int, Int> {
+        if (width <= 8 || height <= 8 || aspect == AspectRatioMode.FULL) return width to height
+        val targetRatio = when (aspect) {
+            AspectRatioMode.RATIO_1_1 -> 1f
+            AspectRatioMode.RATIO_16_9 -> if (width >= height) 16f / 9f else 9f / 16f
+            AspectRatioMode.RATIO_4_3 -> if (width >= height) 4f / 3f else 3f / 4f
+            AspectRatioMode.FULL -> return width to height
+        }
+        val currentRatio = width.toFloat() / height.toFloat()
+        if (abs(currentRatio - targetRatio) / targetRatio < 0.02f) return width to height
+        return if (currentRatio > targetRatio) {
+            (height * targetRatio).toInt().coerceIn(8, width) to height
+        } else {
+            width to (width / targetRatio).toInt().coerceIn(8, height)
+        }
+    }
+
     /**
      * Decodes a burst JPEG upright into an exact `[targetW] × [targetH]` ARGB_8888 IntArray
-     * without holding multiple full-sensor bitmaps in memory. Does NOT apply front-camera
-     * mirroring (handled uniformly in [finishAndSave]).
+     * without holding multiple full-sensor bitmaps in memory. When [extraDigitalZoom] > 1, extracts
+     * the exact center ROI via [BitmapRegionDecoder] at 1:1 sensor resolution before resizing.
+     * Does NOT apply front-camera mirroring (handled uniformly in [finishAndSave]).
      */
-    private fun decodeUprightPixels(file: File, targetW: Int, targetH: Int): IntArray? {
+    private fun decodeUprightPixels(
+        file: File,
+        targetW: Int,
+        targetH: Int,
+        extraDigitalZoom: Float = 1f,
+        aspectRatio: AspectRatioMode? = null,
+    ): IntArray? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
-        val targetLong = maxOf(targetW, targetH)
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= targetLong) {
-            sample *= 2
-        }
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        val ez = extraDigitalZoom.coerceAtLeast(1f)
+        var actualRegionFraction = 1f
 
-        val decoded = BitmapFactory.decodeFile(
-            file.absolutePath,
-            BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            },
-        ) ?: return null
+        val regionBmp: Bitmap? = if (ez >= 1.5f) {
+            val targetFrac = (1.35f / ez).coerceIn(0.01f, 1f)
+            val regW = (rawW * targetFrac).roundToInt().coerceIn(minOf(48, rawW), rawW)
+            val frac = regW.toFloat() / rawW.toFloat()
+            val regH = (rawH * frac).roundToInt().coerceIn(minOf(48, rawH), rawH)
+            val left = ((rawW - regW) / 2).coerceAtLeast(0)
+            val top = ((rawH - regH) / 2).coerceAtLeast(0)
+            val rect = Rect(left, top, (left + regW).coerceAtMost(rawW), (top + regH).coerceAtMost(rawH))
+            runCatching {
+                @Suppress("DEPRECATION")
+                val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    BitmapRegionDecoder.newInstance(file.absolutePath)
+                } else {
+                    BitmapRegionDecoder.newInstance(file.absolutePath, false)
+                }
+                try {
+                    val bmp = decoder.decodeRegion(
+                        rect,
+                        BitmapFactory.Options().apply {
+                            inSampleSize = 1
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        },
+                    )
+                    if (bmp != null) actualRegionFraction = frac
+                    bmp
+                } finally {
+                    decoder.recycle()
+                }
+            }.getOrNull()
+        } else null
+
+        val decoded = regionBmp ?: run {
+            val targetLong = maxOf(targetW, targetH)
+            var sample = 1
+            if (ez > 1.001f) {
+                while ((rawW.toLong() / sample) * (rawH.toLong() / sample) > 20_000_000L) sample *= 2
+            } else {
+                while (maxOf(rawW, rawH) / (sample * 2) >= targetLong) sample *= 2
+            }
+            BitmapFactory.decodeFile(
+                file.absolutePath,
+                BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                },
+            ) ?: return null
+        }
 
         val exif = runCatching { ExifInterface(file.absolutePath) }.getOrNull()
         val rot = exif?.rotationDegrees ?: 0
         val flipped = exif?.isFlipped ?: false
 
-        val uprightW = if (rot == 90 || rot == 270) decoded.height else decoded.width
-        val uprightH = if (rot == 90 || rot == 270) decoded.width else decoded.height
-
-        val upright = if (rot != 0 || flipped) {
+        var upright = if (rot != 0 || flipped) {
             val m = Matrix().apply {
                 if (flipped) postScale(-1f, 1f)
                 if (rot != 0) postRotate(rot.toFloat())
@@ -506,7 +618,31 @@ class CaptureSuperResZoomUseCase(
             decoded
         }
 
-        val finalBmp = if (uprightW != targetW || uprightH != targetH) {
+        if (aspectRatio != null && aspectRatio != AspectRatioMode.FULL) {
+            val (cw, ch) = aspectCroppedSize(upright.width, upright.height, aspectRatio)
+            if (cw < upright.width || ch < upright.height) {
+                val l = ((upright.width - cw) / 2).coerceAtLeast(0)
+                val t = ((upright.height - ch) / 2).coerceAtLeast(0)
+                val cropped = Bitmap.createBitmap(upright, l, t, cw, ch)
+                if (cropped !== upright) upright.recycle()
+                upright = cropped
+            }
+        }
+
+        val remainingEz = (ez * actualRegionFraction).coerceAtLeast(1f)
+        if (remainingEz > 1.005f) {
+            val cw = (upright.width / remainingEz).roundToInt().coerceIn(minOf(16, upright.width), upright.width)
+            val ch = (upright.height / remainingEz).roundToInt().coerceIn(minOf(16, upright.height), upright.height)
+            if (cw < upright.width || ch < upright.height) {
+                val l = ((upright.width - cw) / 2).coerceAtLeast(0)
+                val t = ((upright.height - ch) / 2).coerceAtLeast(0)
+                val cropped = Bitmap.createBitmap(upright, l, t, cw, ch)
+                if (cropped !== upright) upright.recycle()
+                upright = cropped
+            }
+        }
+
+        val finalBmp = if (upright.width != targetW || upright.height != targetH) {
             Bitmap.createScaledBitmap(upright, targetW, targetH, true).also {
                 if (it !== upright) upright.recycle()
             }

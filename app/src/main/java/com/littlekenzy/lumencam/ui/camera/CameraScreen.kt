@@ -109,6 +109,7 @@ import com.littlekenzy.lumencam.designsystem.components.GlassPanel
 import com.littlekenzy.lumencam.designsystem.components.ShutterButton
 import com.littlekenzy.lumencam.designsystem.components.ShutterVisual
 import com.littlekenzy.lumencam.designsystem.glass.GlassRegistry
+import com.littlekenzy.lumencam.designsystem.glass.GlassSlider
 import com.littlekenzy.lumencam.designsystem.glass.LiquidPicker
 import com.littlekenzy.lumencam.designsystem.glass.LocalGlassRegistry
 import com.littlekenzy.lumencam.designsystem.glass.glassRegion
@@ -126,6 +127,7 @@ import com.littlekenzy.lumencam.domain.model.CaptureMode
 import com.littlekenzy.lumencam.domain.model.FlashMode
 import com.littlekenzy.lumencam.domain.model.SuperResZoomMode
 import com.littlekenzy.lumencam.domain.model.TimerMode
+import com.littlekenzy.lumencam.domain.model.ZoomMath
 import com.littlekenzy.lumencam.feature.cleanshot.ui.CleanShotCaptureOverlay
 import com.littlekenzy.lumencam.rendering.GlassRegion
 import com.littlekenzy.lumencam.rendering.GlassTint
@@ -294,6 +296,12 @@ private fun CameraScreen(
                     onEv = vm::onExposureCompensation,
                     locked = state.aeAfLocked,
                     onToggleLock = vm::onToggleAeAfLock,
+                )
+                ZoomAimOverlay(
+                    displayZoom = state.zoom,
+                    hardwareZoom = state.hardwareZoom,
+                    extraDigitalZoom = state.extraDigitalZoom,
+                    modifier = Modifier.fillMaxSize(),
                 )
                 CountdownOverlay(state.countdown, Modifier.fillMaxSize())
                 ModeHint(state, Modifier.align(Alignment.TopCenter).padding(top = 12.dp))
@@ -535,9 +543,13 @@ private fun ModeHint(state: CameraUiState, modifier: Modifier = Modifier) {
     val zoomRound = (state.zoom * 10f).roundToInt() / 10f
     val zoomLabel = if (zoomRound == zoomRound.toInt().toFloat()) "${zoomRound.toInt()}×" else "$zoomRound×"
     val text = when (state.mode) {
-        CaptureMode.PHOTO -> if (state.superResZoomArmed && !state.superResProgress.active) {
-            "Super-Res Zoom · $zoomLabel"
-        } else null
+        CaptureMode.PHOTO -> when {
+            state.extraDigitalZoom > 1.05f && !state.superResProgress.active ->
+                if (state.superResZoomArmed) "Ultra Zoom $zoomLabel · Super-Res" else "Ultra Zoom $zoomLabel"
+            state.superResZoomArmed && !state.superResProgress.active ->
+                "Super-Res Zoom · $zoomLabel"
+            else -> null
+        }
         CaptureMode.NIGHT -> if (state.activeExtension == "NIGHT") "Night · device processing" else "Night · hold steady"
         CaptureMode.CLEAN_SHOT -> "Hold steady. Moving people will be removed."
         CaptureMode.PORTRAIT -> when {
@@ -788,34 +800,147 @@ private fun BottomControls(
             }
         }
 
-        // Dynamic lens switcher: physical lenses + single-lens digital zoom presets + SR toggle.
+        // Expandable Liquid Glass 100× Logarithmic Zoom Slider (opens when tapping active zoom chip).
+        val minZoom = state.minZoom
+        val maxZoom = state.maxZoom
+        AnimatedVisibility(
+            visible = state.showZoomSlider && maxZoom > minZoom + 0.05f,
+            enter = if (reduceMotion) fadeIn(tween(120)) else slideInVertically(liquidJellySpring()) { it / 2 } + fadeIn(tween(150)),
+            exit = if (reduceMotion) fadeOut(tween(100)) else slideOutVertically { it / 2 } + fadeOut(tween(120)),
+        ) {
+            GlassPanel(
+                modifier = Modifier
+                    .padding(horizontal = 16.dp)
+                    .fillMaxWidth(),
+                cornerRadius = 22.dp,
+                overGpuGlass = true,
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (state.extraDigitalZoom > 1.05f) {
+                                "Force Zoom · ${vm.formatZoom(state.zoom)} (HW ${vm.formatZoom(state.hardwareZoom)})"
+                            } else {
+                                "Zoom · ${vm.formatZoom(state.zoom)}"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                        )
+                        GlassChip(
+                            text = "Done",
+                            selected = false,
+                            onClick = { vm.onToggleZoomSlider(false) },
+                            overGpuGlass = false,
+                            minWidth = 36.dp,
+                        )
+                    }
+                    GlassSlider(
+                        value = ZoomMath.zoomToLogFraction(state.zoom, minZoom, maxZoom),
+                        onValueChange = vm::onZoomLogFraction,
+                        valueRange = 0f..1f,
+                        activeTrackColor = LumenColors.Gold,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.24f),
+                        modifier = Modifier.semantics { contentDescription = "Zoom slider up to ${vm.formatZoom(maxZoom)}" },
+                    )
+                    val quickStops = remember(minZoom, maxZoom) {
+                        buildList {
+                            if (minZoom < 0.85f) add(minZoom)
+                            listOf(1f, 2f, 5f, 10f, 30f, 50f, 100f).forEach { stop ->
+                                if (stop in minZoom..maxZoom) add(stop)
+                            }
+                            if (lastOrNull()?.let { abs(it - maxZoom) > 0.5f } == true) add(maxZoom)
+                        }
+                    }
+                    Row(
+                        Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        quickStops.forEach { stop ->
+                            val isNear = abs(state.zoom - stop) / stop.coerceAtLeast(1f) < 0.08f
+                            GlassChip(
+                                text = vm.formatZoom(stop),
+                                selected = isNear,
+                                onClick = { vm.onZoomTo(stop) },
+                                overGpuGlass = false,
+                                minWidth = 36.dp,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dynamic lens switcher: physical lenses + 100× Force Zoom presets + SR toggle.
         val lenses = state.lensesForFacing
-        val maxZoom = state.caps?.zoomRange?.upper ?: 1f
         if (lenses.size > 1 || maxZoom > 1.05f) {
             Row(
                 Modifier
                     .glassRegion("lenses", 22.dp, order = 3)
                     .liquidTouchStretch(maxTranslateDp = 4.dp, maxScaleDelta = 0.03f)
                     .liquidGlass(CircleShape, overGpuGlass = true, rimWidth = 1.2.dp)
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val activeLens = state.lens
+                val force100x = state.settings.force100xZoom && maxZoom >= 10f
                 if (lenses.size > 1) {
+                    val onForcePreset = force100x && state.zoom >= 9.5f
                     lenses.forEach { lens ->
-                        val selected = lens.key == activeLens?.key
+                        val selected = !onForcePreset && lens.key == activeLens?.key
                         val label = if (selected && lens.cameraId == activeLens.cameraId && abs(state.zoom - lens.zoomRatio) > 0.05f) {
                             vm.formatZoom(state.zoom)
                         } else if (lens.kind == com.littlekenzy.lumencam.domain.model.LensKind.FRONT) "1×" else "${lens.label}×"
-                        GlassChip(label, selected, { vm.onLensSelected(lens) }, contentDescription = "${lens.kind.name.lowercase().replace('_', ' ')} lens", textRotation = iconRotation)
+                        GlassChip(
+                            text = label,
+                            selected = selected,
+                            onClick = {
+                                if (selected) vm.onToggleZoomSlider()
+                                else vm.onLensSelected(lens)
+                            },
+                            contentDescription = "${lens.kind.name.lowercase().replace('_', ' ')} lens",
+                            textRotation = iconRotation,
+                        )
+                    }
+                    if (force100x) {
+                        val highStops = listOf(10f, 30f, 100f).filter { it <= maxZoom + 0.1f }
+                        val activeHighIdx = if (onForcePreset) {
+                            highStops.indices.minByOrNull { abs(highStops[it] - state.zoom) }
+                        } else null
+                        highStops.forEachIndexed { idx, stop ->
+                            val selected = idx == activeHighIdx
+                            val label = if (selected && abs(state.zoom - stop) > 0.5f) vm.formatZoom(state.zoom) else vm.formatZoom(stop)
+                            GlassChip(
+                                text = label,
+                                selected = selected,
+                                onClick = {
+                                    if (selected) vm.onToggleZoomSlider()
+                                    else vm.onZoomTo(stop)
+                                },
+                                contentDescription = "Force zoom ${vm.formatZoom(stop)}",
+                                textRotation = iconRotation,
+                            )
+                        }
                     }
                 } else {
                     val presets = buildList {
                         add(1f)
                         if (maxZoom >= 1.9f) add(2f) else if (maxZoom >= 1.2f) add(((maxZoom * 10f).toInt() / 10f))
-                        if (maxZoom >= 3.9f) add(4f)
-                        if (maxZoom >= 7.9f) add(8f)
+                        if (force100x) {
+                            add(5f)
+                            add(10f)
+                            add(30f)
+                            add(100f)
+                        } else {
+                            if (maxZoom >= 3.9f) add(4f)
+                            if (maxZoom >= 7.9f) add(8f)
+                        }
                     }
                     val closestIdx = presets.indices.minByOrNull { abs(presets[it] - state.zoom) } ?: 0
                     presets.forEachIndexed { idx, preset ->
@@ -824,7 +949,10 @@ private fun BottomControls(
                         GlassChip(
                             text = label,
                             selected = selected,
-                            onClick = { vm.onZoomTo(preset) },
+                            onClick = {
+                                if (selected && abs(state.zoom - preset) <= 0.15f) vm.onToggleZoomSlider()
+                                else vm.onZoomTo(preset)
+                            },
                             contentDescription = "Zoom ${vm.formatZoom(preset)}",
                             textRotation = iconRotation,
                         )

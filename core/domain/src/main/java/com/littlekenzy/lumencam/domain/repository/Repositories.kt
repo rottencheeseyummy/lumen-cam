@@ -56,6 +56,10 @@ data class ProcessOptions(
     val crop: FloatArray? = null,
     /** Desired output aspect ratio center-crop when [crop] is null (e.g., 1:1 square). */
     val aspectRatio: AspectRatioMode? = null,
+    /** Extra center-crop zoom applied beyond hardware lens zoom (`1f` = none, `> 1f` = hybrid zoom). */
+    val digitalZoomCrop: Float = 1f,
+    /** Minimum long-edge resolution (px) after upscaling a tight digital zoom crop (`0` = no upscale). */
+    val minOutputLongEdge: Int = 0,
     val mirror: Boolean = false,
     val location: GeoLocation? = null,
 )

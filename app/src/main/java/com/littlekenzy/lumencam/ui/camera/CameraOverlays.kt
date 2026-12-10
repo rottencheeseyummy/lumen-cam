@@ -445,6 +445,73 @@ fun SuperResCaptureBanner(
     }
 }
 
+/**
+ * Subtle center aiming reticle & hybrid-zoom telemetry overlay shown when Force 100× Zoom pushes
+ * past the hardware lens ceiling (`extraDigitalZoom > 1.05f`), helping steady high-magnification shots.
+ */
+@Composable
+fun ZoomAimOverlay(
+    displayZoom: Float,
+    hardwareZoom: Float,
+    extraDigitalZoom: Float,
+    modifier: Modifier = Modifier,
+) {
+    val active = extraDigitalZoom > 1.05f
+    val reduceMotion = rememberReduceMotion()
+    AnimatedVisibility(
+        visible = active,
+        modifier = modifier,
+        enter = if (reduceMotion) fadeIn(tween(120)) else fadeIn(tween(160)),
+        exit = if (reduceMotion) fadeOut(tween(120)) else fadeOut(tween(160)),
+    ) {
+        Box(Modifier.fillMaxSize()) {
+            // Subtle center telephoto aiming brackets (unobtrusive hairline guide).
+            Canvas(Modifier.fillMaxSize()) {
+                val cx = size.width * 0.5f
+                val cy = size.height * 0.5f
+                val boxHalf = 22.dp.toPx()
+                val arm = 8.dp.toPx()
+                val stroke = 1.3.dp.toPx()
+                val c = LumenColors.Gold.copy(alpha = 0.72f)
+                // Four corner brackets
+                drawLine(c, Offset(cx - boxHalf, cy - boxHalf), Offset(cx - boxHalf + arm, cy - boxHalf), stroke)
+                drawLine(c, Offset(cx - boxHalf, cy - boxHalf), Offset(cx - boxHalf, cy - boxHalf + arm), stroke)
+                drawLine(c, Offset(cx + boxHalf, cy - boxHalf), Offset(cx + boxHalf - arm, cy - boxHalf), stroke)
+                drawLine(c, Offset(cx + boxHalf, cy - boxHalf), Offset(cx + boxHalf, cy - boxHalf + arm), stroke)
+                drawLine(c, Offset(cx - boxHalf, cy + boxHalf), Offset(cx - boxHalf + arm, cy + boxHalf), stroke)
+                drawLine(c, Offset(cx - boxHalf, cy + boxHalf), Offset(cx - boxHalf, cy + boxHalf - arm), stroke)
+                drawLine(c, Offset(cx + boxHalf, cy + boxHalf), Offset(cx + boxHalf - arm, cy + boxHalf), stroke)
+                drawLine(c, Offset(cx + boxHalf, cy + boxHalf), Offset(cx + boxHalf, cy + boxHalf - arm), stroke)
+                // Center micro dot
+                drawCircle(c, radius = 1.8.dp.toPx(), center = Offset(cx, cy))
+            }
+
+            // Compact Liquid Glass telemetry badge at top-end of preview.
+            val dispStr = if (displayZoom >= 9.95f) "${displayZoom.toInt()}×" else String.format(java.util.Locale.US, "%.1f×", displayZoom)
+            val hwStr = if (hardwareZoom >= 9.95f) "${hardwareZoom.toInt()}×" else String.format(java.util.Locale.US, "%.1f×", hardwareZoom)
+            val hybStr = String.format(java.util.Locale.US, "%.1f×", extraDigitalZoom)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+                    .liquidGlass(CircleShape, overGpuGlass = false, rimWidth = 1.dp)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(Modifier.size(6.dp).background(LumenColors.Gold, CircleShape))
+                Text(
+                    text = "$dispStr · HW $hwStr × $hybStr",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+    }
+}
+
 @Composable
 fun CountdownOverlay(seconds: Int?, modifier: Modifier = Modifier) {
     AnimatedVisibility(seconds != null, modifier = modifier, enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut()) {

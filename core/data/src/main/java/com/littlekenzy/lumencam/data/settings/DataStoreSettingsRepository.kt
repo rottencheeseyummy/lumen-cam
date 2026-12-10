@@ -53,6 +53,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         val stabilization = stringPreferencesKey("stabilization")
         val live = booleanPreferencesKey("live_photo")
         val superResZoomMode = stringPreferencesKey("super_res_zoom_mode")
+        val force100xZoom = booleanPreferencesKey("force_100x_zoom")
         val videoRes = stringPreferencesKey("video_res")
         val videoFps = intPreferencesKey("video_fps")
         val shutterSound = booleanPreferencesKey("shutter_sound")
@@ -159,6 +160,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             stabilization = p[Keys.stabilization]?.let(SettingsJsonCodec::decodeStabilization) ?: d.stabilization,
             livePhoto = p[Keys.live] ?: d.livePhoto,
             superResZoomMode = p[Keys.superResZoomMode]?.let(SettingsJsonCodec::decodeSuperResZoomMode) ?: d.superResZoomMode,
+            force100xZoom = p[Keys.force100xZoom] ?: d.force100xZoom,
             videoResolution = p[Keys.videoRes]?.let(SettingsJsonCodec::decodeResolution) ?: d.videoResolution,
             videoFps = p[Keys.videoFps] ?: d.videoFps,
             shutterSound = p[Keys.shutterSound] ?: d.shutterSound,
@@ -249,6 +251,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         p[Keys.stabilization] = SettingsJsonCodec.encodeStabilization(n.stabilization)
         p[Keys.live] = n.livePhoto
         p[Keys.superResZoomMode] = SettingsJsonCodec.encodeSuperResZoomMode(n.superResZoomMode)
+        p[Keys.force100xZoom] = n.force100xZoom
         p[Keys.videoRes] = SettingsJsonCodec.encodeResolution(n.videoResolution)
         p[Keys.videoFps] = n.videoFps
         p[Keys.shutterSound] = n.shutterSound

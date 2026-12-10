@@ -138,6 +138,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     @Volatile private var mirrored = false
     @Volatile private var fillSx = 1f
     @Volatile private var fillSy = 1f
+    /** Additional GPU zoom factor (> 1.0) applied beyond the hardware lens ceiling for Force 100× Zoom. */
+    @Volatile private var extraDigitalZoom = 1f
     @Volatile var displayRotationDeg = 0
 
     @Volatile private var look = LookState()
@@ -270,6 +272,15 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     fun setMaxSceneLongEdge(maxLongEdge: Int) {
         if (maxLongEdge != maxSceneLongEdge) {
             maxSceneLongEdge = maxLongEdge
+            requestRender()
+        }
+    }
+
+    /** Sets extra GPU hybrid zoom beyond hardware lens max (`1f` = none, up to `100f`). */
+    fun setExtraDigitalZoom(zoom: Float) {
+        val clamped = zoom.coerceIn(1f, 100f)
+        if (clamped != extraDigitalZoom) {
+            extraDigitalZoom = clamped
             requestRender()
         }
     }
@@ -697,7 +708,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             val m = 1f / st.cropMargin
             Matrix.scaleM(out, 0, m, m, 1f)
         }
-        Matrix.scaleM(out, 0, fillSx, fillSy, 1f)
+        val ez = extraDigitalZoom.coerceAtLeast(1f)
+        Matrix.scaleM(out, 0, fillSx / ez, fillSy / ez, 1f)
         Matrix.translateM(out, 0, -0.5f, -0.5f, 0f)
     }
 

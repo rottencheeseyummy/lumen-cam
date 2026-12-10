@@ -17,6 +17,7 @@ import com.littlekenzy.lumencam.domain.model.ManualSettings
 import com.littlekenzy.lumencam.domain.model.MediaItem
 import com.littlekenzy.lumencam.domain.model.QualityProfile
 import com.littlekenzy.lumencam.domain.model.TimerMode
+import com.littlekenzy.lumencam.domain.model.ZoomMath
 import com.littlekenzy.lumencam.feature.cleanshot.domain.CleanShotCaptureProgress
 import com.littlekenzy.lumencam.feature.lutstudio.domain.LookTemplate
 import com.littlekenzy.lumencam.feature.lutstudio.domain.StoredLutItem
@@ -76,6 +77,7 @@ data class CameraUiState(
     val smartSuggestions: List<LookTemplate> = emptyList(),
     val activeCustomLutName: String? = null,
     val showQuickSwitchWheel: Boolean = false,
+    val showZoomSlider: Boolean = false,
 ) {
     val aspect: AspectRatioMode get() = settings.aspectRatio
     val activeExtension: String? get() = (session as? CameraSessionState.Ready)?.activeExtension
@@ -84,6 +86,12 @@ data class CameraUiState(
         get() = profile?.lenses?.filter { it.facing == (lens?.facing ?: LensFacing.BACK) }.orEmpty()
     val canFlip: Boolean get() = profile?.let { p -> p.backLenses.isNotEmpty() && p.frontLenses.isNotEmpty() } == true
     val ready: Boolean get() = session is CameraSessionState.Ready
+    val minZoom: Float get() = caps?.zoomRange?.lower ?: 1f
+    val maxZoom: Float get() = ZoomMath.effectiveMaxZoom(caps?.zoomRange, settings.force100xZoom)
+    val hardwareZoom: Float
+        get() = ZoomMath.split(zoom, caps?.zoomRange, settings.force100xZoom).hardwareZoom
+    val extraDigitalZoom: Float
+        get() = ZoomMath.split(zoom, caps?.zoomRange, settings.force100xZoom).extraDigitalZoom
     val effectiveDigitalZoom: Float
         get() = SuperResBudget.computeEffectiveDigitalZoom(zoom, lens, lensesForFacing)
     val superResZoomArmed: Boolean

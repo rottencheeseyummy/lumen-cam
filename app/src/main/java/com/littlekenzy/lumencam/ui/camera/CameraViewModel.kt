@@ -34,6 +34,7 @@ import com.littlekenzy.lumencam.domain.model.SuperResZoomMode
 import com.littlekenzy.lumencam.domain.model.TimerMode
 import com.littlekenzy.lumencam.domain.model.ToneCurve
 import com.littlekenzy.lumencam.domain.model.VideoResolution
+import com.littlekenzy.lumencam.domain.model.ZoomMath
 import com.littlekenzy.lumencam.domain.repository.DeviceProfileRepository
 import com.littlekenzy.lumencam.domain.repository.SettingsRepository
 import com.littlekenzy.lumencam.domain.usecase.CapturePhotoUseCase
@@ -79,6 +80,7 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /** One-shot UI side effects (sound / haptics / permission prompts). */
@@ -227,6 +229,14 @@ class CameraViewModel @Inject constructor(
                 val after = _state.value
                 renderer.setQuality(after.quality)
                 renderer.setGlassReflectivity(s.glassReflectivity)
+                if (before.settings.force100xZoom != s.force100xZoom && !s.force100xZoom) {
+                    val split = ZoomMath.split(after.zoom, after.caps?.zoomRange, force100x = false)
+                    if (split.displayZoom != after.zoom) {
+                        _state.update { it.copy(zoom = split.displayZoom) }
+                    }
+                    controller?.setZoomRatio(split.hardwareZoom)
+                    renderer.setExtraDigitalZoom(split.extraDigitalZoom)
+                }
                 if (before.settings.aspectRatio != s.aspectRatio || before.quality != after.quality ||
                     before.settings.saveRawWithJpeg != s.saveRawWithJpeg || before.settings.preferCamera2 != s.preferCamera2 ||
                     before.settings.videoResolution != s.videoResolution || before.settings.videoFps != s.videoFps ||
@@ -451,7 +461,9 @@ class CameraViewModel @Inject constructor(
         lastBound = config
         _state.update { it.copy(backend = backend, aeAfLocked = false, focusPoint = null) }
         if (c.state.value is CameraSessionState.Ready) {
-            c.setZoomRatio(_state.value.zoom)
+            val split = ZoomMath.split(_state.value.zoom, _state.value.caps?.zoomRange, _state.value.settings.force100xZoom)
+            c.setZoomRatio(split.hardwareZoom)
+            renderer.setExtraDigitalZoom(split.extraDigitalZoom)
             c.setFlashMode(_state.value.flash)
         }
         updateStabilization()
@@ -494,8 +506,10 @@ class CameraViewModel @Inject constructor(
                 modes = availableModes(flags, caps),
                 aeAfLocked = if (switchedCamera) false else it.aeAfLocked,
                 focusPoint = if (switchedCamera) null else it.focusPoint,
+                showZoomSlider = if (switchedCamera) false else it.showZoomSlider,
             )
         }
+        renderer.setExtraDigitalZoom(1f)
         if (lens.cameraId == st.lens?.cameraId) {
             controller?.setZoomRatio(lens.zoomRatio)
             updateStabilization()
@@ -514,28 +528,58 @@ class CameraViewModel @Inject constructor(
         target?.let { onLensSelected(it) }
     }
 
-    /** Pinch zoom: multiplies the current ratio, clamped to the camera's range. */
+    /** Pinch zoom: multiplies the current ratio, smoothly supporting up to 100× hybrid zoom. */
     fun onZoomBy(factor: Float) {
         val st = _state.value
         val range = st.caps?.zoomRange ?: return
-        val z = (st.zoom * factor).coerceIn(range.lower, range.upper)
-        if (z == st.zoom) return
+        val boosted = if (st.settings.force100xZoom && st.zoom >= 6f && factor > 0f) {
+            factor.pow(1.25f)
+        } else factor
+        applyDisplayZoom(st.zoom * boosted, range, st)
+    }
+
+    fun onZoomTo(ratio: Float) {
+        val st = _state.value
+        val range = st.caps?.zoomRange ?: return
+        applyDisplayZoom(ratio, range, st)
+    }
+
+    fun onZoomLogFraction(fraction: Float) {
+        val st = _state.value
+        val range = st.caps?.zoomRange ?: return
+        val maxZ = ZoomMath.effectiveMaxZoom(range, st.settings.force100xZoom)
+        val target = ZoomMath.logFractionToZoom(fraction, range.lower, maxZ)
+        applyDisplayZoom(target, range, st)
+    }
+
+    fun onToggleZoomSlider(show: Boolean? = null) {
+        _state.update { it.copy(showZoomSlider = show ?: !it.showZoomSlider) }
+    }
+
+    private fun applyDisplayZoom(
+        requestedZoom: Float,
+        range: com.littlekenzy.lumencam.domain.model.FloatSpan,
+        st: CameraUiState,
+    ) {
+        val split = ZoomMath.split(requestedZoom, range, st.settings.force100xZoom)
+        val z = split.displayZoom
+        if (z == st.zoom && split.extraDigitalZoom == st.extraDigitalZoom) return
         // Crossing into another physical lens of the same logical camera updates the chip.
         val lensForZoom = st.lensesForFacing.filter { it.cameraId == st.lens?.cameraId }
-            .lastOrNull { z >= it.zoomRatio - 0.01f } ?: st.lens
+            .lastOrNull { split.hardwareZoom >= it.zoomRatio - 0.01f } ?: st.lens
         _state.update { it.copy(zoom = z, lens = lensForZoom ?: it.lens) }
-        controller?.setZoomRatio(z)
+        controller?.setZoomRatio(split.hardwareZoom)
+        renderer.setExtraDigitalZoom(split.extraDigitalZoom)
         if (_state.value.eisActive) {
             (lensForZoom ?: st.lens)?.let { activeLens ->
                 detector.focalRatios(activeLens.cameraId)?.let { (fw, fh) ->
-                    stabilizer.focalOverWidth = fw * z
-                    stabilizer.focalOverHeight = fh * z
+                    val eisZoom = split.hardwareZoom.coerceAtMost(8f)
+                    stabilizer.focalOverWidth = fw * eisZoom
+                    stabilizer.focalOverHeight = fh * eisZoom
                 }
             }
         }
     }
-
-    fun onZoomTo(ratio: Float) = onZoomBy(ratio / _state.value.zoom)
 
     fun onTapToFocus(viewX: Float, viewY: Float) {
         val prevEv = _state.value.manual.evIndex
@@ -938,6 +982,7 @@ class CameraViewModel @Inject constructor(
                     tier = tier,
                     digitalZoom = st.effectiveDigitalZoom,
                     displayZoom = st.zoom,
+                    extraDigitalZoom = st.extraDigitalZoom,
                     hasFlash = st.caps?.hasFlash == true,
                     flash = st.flash,
                     wasAeAfLocked = st.aeAfLocked,
@@ -966,6 +1011,7 @@ class CameraViewModel @Inject constructor(
                     nightExtensionActive = st.activeExtension == "NIGHT",
                     liveRecorder = if (liveActive) live else null,
                     flash = st.flash,
+                    extraDigitalZoom = st.extraDigitalZoom,
                 )
             }
             emitShutterFeedback()
@@ -1107,8 +1153,9 @@ class CameraViewModel @Inject constructor(
             runCatching { stabilizer.start() }.isSuccess
         if (wantEis) {
             detector.focalRatios(lens.cameraId)?.let { (fw, fh) ->
-                stabilizer.focalOverWidth = fw * st.zoom
-                stabilizer.focalOverHeight = fh * st.zoom
+                val eisZoom = st.hardwareZoom.coerceAtMost(8f)
+                stabilizer.focalOverWidth = fw * eisZoom
+                stabilizer.focalOverHeight = fh * eisZoom
             }
             detector.sensorAspect(lens.cameraId)?.let { asp ->
                 stabilizer.sensorPhysicalAspect = asp
@@ -1155,8 +1202,9 @@ class CameraViewModel @Inject constructor(
         }
     }
 
-    /** Zoom ratio formatted for the zoom pill ("0.5×", "2.3×"). */
+    /** Zoom ratio formatted for the zoom pill ("0.5×", "2.3×", "10×", "100×"). */
     fun formatZoom(z: Float): String {
+        if (z >= 9.95f) return "${z.roundToInt()}×"
         val r = (z * 10).roundToInt() / 10f
         return if (r == r.toInt().toFloat()) "${r.toInt()}×" else "$r×"
     }

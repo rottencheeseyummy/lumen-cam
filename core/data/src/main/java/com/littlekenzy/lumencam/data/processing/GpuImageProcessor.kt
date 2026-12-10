@@ -3,7 +3,9 @@ package com.littlekenzy.lumencam.data.processing
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Matrix
+import android.graphics.Rect
 import android.os.Build
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
@@ -19,6 +21,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * [ImageProcessor] backed by the offscreen GLES processor.
@@ -85,19 +88,66 @@ class GpuImageProcessor(
     private suspend fun decodeUpright(file: File, maxEdge: Int, options: ProcessOptions): Bitmap = withContext(Dispatchers.Default) {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
-        require(bounds.outWidth > 0) { "Unreadable image" }
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxEdge) sample *= 2
-        val decoded = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }) ?: error("Decode failed")
+        require(bounds.outWidth > 0 && bounds.outHeight > 0) { "Unreadable image" }
+
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        val ez = options.digitalZoomCrop.coerceAtLeast(1f)
+        var actualRegionFraction = 1f
+
+        // For hybrid zoom beyond hardware limits (e.g. 10x..100x), decode a proportional center
+        // window via BitmapRegionDecoder at 1:1 sensor pixels so even 108 MP sensors use < 8 MB
+        // RAM and lose zero native detail before cropping & upscaling.
+        val regionDecoded: Bitmap? = if (ez >= 1.6f && options.crop == null) {
+            val targetFrac = (1.35f / ez).coerceIn(0.01f, 1f)
+            val regW = (rawW * targetFrac).roundToInt().coerceIn(minOf(48, rawW), rawW)
+            val frac = regW.toFloat() / rawW.toFloat()
+            val regH = (rawH * frac).roundToInt().coerceIn(minOf(48, rawH), rawH)
+            val left = ((rawW - regW) / 2).coerceAtLeast(0)
+            val top = ((rawH - regH) / 2).coerceAtLeast(0)
+            val rect = Rect(left, top, (left + regW).coerceAtMost(rawW), (top + regH).coerceAtMost(rawH))
+            runCatching {
+                @Suppress("DEPRECATION")
+                val decoder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    BitmapRegionDecoder.newInstance(file.absolutePath)
+                } else {
+                    BitmapRegionDecoder.newInstance(file.absolutePath, false)
+                }
+                try {
+                    val bmp = decoder.decodeRegion(
+                        rect,
+                        BitmapFactory.Options().apply {
+                            inSampleSize = 1
+                            inPreferredConfig = Bitmap.Config.ARGB_8888
+                        },
+                    )
+                    if (bmp != null) actualRegionFraction = frac
+                    bmp
+                } finally {
+                    decoder.recycle()
+                }
+            }.getOrNull()
+        } else null
+
+        val decoded = regionDecoded ?: run {
+            var sample = 1
+            if (ez > 1.001f) {
+                // Keep decoded full image within safe memory while preserving sensor detail for the zoom crop.
+                while ((rawW.toLong() / sample) * (rawH.toLong() / sample) > 20_000_000L) sample *= 2
+            } else {
+                while (maxOf(rawW, rawH) / (sample * 2) >= maxEdge) sample *= 2
+            }
+            BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }) ?: error("Decode failed")
+        }
 
         val exifRotation = runCatching { ExifInterface(file.absolutePath).rotationDegrees }.getOrDefault(0)
         val exifFlip = runCatching { ExifInterface(file.absolutePath).isFlipped }.getOrDefault(false)
         val totalRotation = (exifRotation + options.extraRotation) % 360
         val longEdge = maxOf(decoded.width, decoded.height).toFloat()
-        val scale = if (longEdge > maxEdge) maxEdge / longEdge else 1f
+        val scale = if (ez <= 1.001f && longEdge > maxEdge) maxEdge / longEdge else 1f
 
         val m = Matrix()
         if (exifFlip) m.postScale(-1f, 1f)
@@ -127,6 +177,37 @@ class GpuImageProcessor(
                     upright = cropped
                 }
             }
+        }
+
+        // Apply remaining hybrid digital zoom center-crop (exact match to GL viewfinder UV scale).
+        val remainingEz = (ez * actualRegionFraction).coerceAtLeast(1f)
+        if (remainingEz > 1.005f) {
+            val cropW = (upright.width / remainingEz).roundToInt().coerceIn(minOf(16, upright.width), upright.width)
+            val cropH = (upright.height / remainingEz).roundToInt().coerceIn(minOf(16, upright.height), upright.height)
+            if (cropW < upright.width || cropH < upright.height) {
+                val l = ((upright.width - cropW) / 2).coerceAtLeast(0)
+                val t = ((upright.height - cropH) / 2).coerceAtLeast(0)
+                val cropped = Bitmap.createBitmap(upright, l, t, cropW, cropH)
+                if (cropped !== upright) upright.recycle()
+                upright = cropped
+            }
+        }
+
+        // Upscale tight hybrid zoom crops (or cap oversized crops) cleanly into [minOutputLongEdge..maxEdge].
+        val curLong = maxOf(upright.width, upright.height)
+        val minOut = options.minOutputLongEdge.coerceIn(0, minOf(maxEdge, 2560))
+        val targetLong = when {
+            curLong > maxEdge -> maxEdge
+            minOut > 0 && curLong < minOut -> minOut
+            else -> curLong
+        }
+        if (targetLong != curLong && curLong > 0) {
+            val f = targetLong.toFloat() / curLong.toFloat()
+            val outW = (upright.width * f).roundToInt().coerceAtLeast(16)
+            val outH = (upright.height * f).roundToInt().coerceAtLeast(16)
+            val scaled = Bitmap.createScaledBitmap(upright, outW, outH, true)
+            if (scaled !== upright) upright.recycle()
+            upright = scaled
         }
         upright
     }

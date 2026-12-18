@@ -1091,7 +1091,7 @@ class CameraViewModel @Inject constructor(
             else -> 1f
         }
         val fpsOut = if (speed == 1f) captureFps else 30
-        val bitrate = (w.toLong() * h * fpsOut * 0.14).toLong().coerceIn(3_000_000L, 80_000_000L).toInt()
+        val bitrate = (w.toLong() * h * fpsOut * 0.18).toLong().coerceIn(3_000_000L, 80_000_000L).toInt()
         val file = File(context.cacheDir, "rec_${System.currentTimeMillis()}.mp4")
         live.disarm()
         _state.update { it.copy(liveArmed = false) }

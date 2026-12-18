@@ -13,6 +13,10 @@ import kotlin.math.roundToInt
 /** Shared helpers for both camera backends. */
 object CameraMath {
 
+    // Keep exposure flexible in dim scenes. Fixed 60 can force a noisy high ISO.
+    fun photoPreviewRange(ranges: List<IntSpan>): IntSpan? =
+        ranges.filter { it.upper == 60 && it.lower in 1..30 }.maxByOrNull { it.lower }
+
     /** OrientationEventListener degrees (0/90/180/270) -> Surface.ROTATION_* (CameraX target rotation). */
     fun surfaceRotationForOrientation(orientationDegrees: Int): Int = when (((orientationDegrees % 360) + 360) % 360) {
         in 45..134 -> Surface.ROTATION_270

@@ -156,17 +156,15 @@ class Camera2Controller(
             // Prefer smooth single-frame TEMPLATE_RECORD whenever standard AE ranges support 60 fps
             // (ConstrainedHighSpeed batches 2 frames at a time and makes live preview jerky on many OEMs).
             val hasStandard60 = caps?.aeFpsRanges?.any { it.upper >= 60 } == true
+            // Preserve the selected resolution even if only smaller streams advertise 60 fps.
+            val standardSize = chooseSize(surfaceSizes, aspect, requestedMaxLong)
             val highSpeedCandidate = if (want60Fps && !hasStandard60) {
-                findHighSpeed60Config(map, aspect, requestedMaxLong)
+                findHighSpeed60Config(map, aspect, requestedMaxLong)?.takeIf { (size, _) ->
+                    size.width.toLong() * size.height >= standardSize.width.toLong() * standardSize.height
+                }
             } else null
 
-            var previewSize = highSpeedCandidate?.first ?: chooseSize(
-                sizes = surfaceSizes,
-                aspect = aspect,
-                maxLong = requestedMaxLong,
-                map = map,
-                prefer60Fps = want60Fps,
-            )
+            var previewSize = highSpeedCandidate?.first ?: standardSize
 
             if (!config.mode.isVideo) {
                 val jpegSizes = map.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
@@ -215,8 +213,6 @@ class Camera2Controller(
                             sizes = surfaceSizes,
                             aspect = aspect,
                             maxLong = 1920,
-                            map = map,
-                            prefer60Fps = want60Fps,
                         )
                         effectiveTargetFps = resolveEffectiveFps(map, previewSize, config.targetFps)
                         inp = target.acquireInput(previewSize.width, previewSize.height)
@@ -400,21 +396,11 @@ class Camera2Controller(
         sizes: Array<Size>?,
         aspect: Float,
         maxLong: Int,
-        map: android.hardware.camera2.params.StreamConfigurationMap? = null,
-        prefer60Fps: Boolean = false,
     ): Size {
         val list = sizes?.toList().orEmpty()
         if (list.isEmpty()) return Size(1280, 720)
         fun ratio(s: Size) = maxOf(s.width, s.height).toFloat() / minOf(s.width, s.height)
-        fun supports60(s: Size): Boolean {
-            if (map == null) return true
-            val minDur = runCatching { map.getOutputMinFrameDuration(SurfaceTexture::class.java, s) }.getOrDefault(0L)
-            return minDur <= 0L || minDur <= 18_500_000L // >= 54 fps
-        }
         val fitting = list.filter { abs(ratio(it) - aspect) < 0.02f && maxOf(it.width, it.height) <= maxLong }
-        if (prefer60Fps && fitting.isNotEmpty()) {
-            fitting.filter { supports60(it) }.maxByOrNull { it.width.toLong() * it.height }?.let { return it }
-        }
         fitting.maxByOrNull { it.width.toLong() * it.height }?.let { return it }
         val anyAspect = list.filter { maxOf(it.width, it.height) <= maxLong }
             .sortedWith(compareBy<Size> { abs(ratio(it) - aspect) }.thenByDescending { it.width.toLong() * it.height })

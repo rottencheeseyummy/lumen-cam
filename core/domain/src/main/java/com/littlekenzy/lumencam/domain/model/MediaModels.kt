@@ -93,7 +93,7 @@ data class AppSettings(
     /** Unlocks up to 100× hybrid zoom (max hardware zoom + GPU/Super-Res crop) on any phone lens. */
     val force100xZoom: Boolean = true,
     val videoResolution: VideoResolution = VideoResolution.FHD,
-    val videoFps: Int = 30,
+    val videoFps: Int = 60,
     val shutterSound: Boolean = true,
     val shutterSoundStyle: ShutterSoundStyle = ShutterSoundStyle.CLASSIC,
     /** Perceptual shutter volume (0.10..1.00, default 0.55 — balanced, neither harsh nor faint). */
@@ -102,7 +102,7 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val showPerformanceHud: Boolean = false,
     val preferCamera2: Boolean = false,
-    val jpegQuality: Int = 95,
+    val jpegQuality: Int = 98,
     val aspectRatio: AspectRatioMode = AspectRatioMode.RATIO_4_3,
     val lastFilterId: String = FilterPreset.ORIGINAL.id,
     val volumeKeyShutter: Boolean = true,

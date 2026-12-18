@@ -237,14 +237,22 @@ class CameraXController(
                 CaptureMode.NIGHT -> CameraMath.pickFpsRange(caps.aeFpsRanges, 30, lowLight = true)
                 CaptureMode.SLOW_MOTION -> CameraMath.pickFpsRange(caps.aeFpsRanges, caps.maxAeFps)
                 CaptureMode.VIDEO, CaptureMode.TIME_LAPSE -> CameraMath.pickFpsRange(caps.aeFpsRanges, config.targetFps)
-                CaptureMode.PHOTO -> if (config.livePhoto) CameraMath.pickSmoothPhotoFpsRange(caps.aeFpsRanges) else null
+                CaptureMode.PHOTO -> if (config.livePhoto) {
+                    CameraMath.pickSmoothPhotoFpsRange(caps.aeFpsRanges)
+                } else {
+                    CameraMath.photoPreviewRange(caps.aeFpsRanges)
+                }
                 else -> null
             }
             fpsRange?.let {
                 val range = it.toRange()
                 // Set BOTH CameraX's target frame rate and Camera2 AE range so OEM HALs
                 // don't override our 30/60 fps floor with a variable 7-30 fps preview range.
-                previewBuilder.setTargetFrameRate(range)
+                // For ordinary photos only hint AE. Keep CameraX free to negotiate
+                // full-resolution JPEG streams even when they exclude 60 fps.
+                if (config.mode != CaptureMode.PHOTO || config.livePhoto) {
+                    previewBuilder.setTargetFrameRate(range)
+                }
                 extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
             }
             if (config.mode.isVideo) {

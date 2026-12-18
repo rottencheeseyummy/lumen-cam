@@ -379,11 +379,13 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         // When the camera stream is actively delivering 30/60 fps frames, the next camera frame
         // will pick up any UI/glass/look changes within < 33 ms — avoid extra back-to-back
         // eglSwapBuffers calls that stall onFrameAvailable and cause preview stutter.
-        if (hasFrame && System.nanoTime() - lastCameraDrawNs < 45_000_000L) return
+        val lastDraw = lastCameraDrawNs
+        if (hasFrame && System.nanoTime() - lastDraw < 45_000_000L) return
         if (!uiRenderPending.compareAndSet(false, true)) return
         handler.post {
             uiRenderPending.set(false)
-            drawFrame(newCameraFrame = false)
+            // A camera frame queued ahead of this task already drew the latest UI.
+            if (lastDraw == lastCameraDrawNs) drawFrame(newCameraFrame = false)
         }
     }
 
@@ -473,9 +475,14 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             return
         }
         if (input !== active) return
+        // updateTexImage can consume several queued buffers at once. Ignore
+        // redundant callbacks before doing another full GPU pass and swap.
+        val timestamp = input.st.timestamp
+        if (hasFrame && timestamp > 0L && timestamp == frameTimestampNs) return
+        if (!hasFrame) hasPrevGraded = false
         input.st.getTransformMatrix(texMatrix)
         normalizeTexMatrix(texMatrix)
-        frameTimestampNs = input.st.timestamp
+        frameTimestampNs = timestamp
         if (!hasFrame) Log.d(TAG, "first frame ${input.w}x${input.h}")
         hasFrame = true
         lastCameraDrawNs = System.nanoTime()
@@ -578,7 +585,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
             // [2] synthetic bokeh
             if (currentLook.portrait.enabled && q.portraitBlur) {
                 val blurred = blur(scene, spread = 1.6f, iterations = 2)
-                val out = portraitFbo!!
+                val out = portraitFbo ?: GlFramebuffer(sceneW, sceneH).also { portraitFbo = it }
                 out.bind()
                 GLES30.glUseProgram(portraitProgram)
                 GLES30.glUniformMatrix4fv(portraitU["uUvMatrix"], 1, false, GradeBinder.IDENTITY, 0)
@@ -890,7 +897,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         gradedFbo = GlFramebuffer(sceneW, sceneH)
         prevGradedFbo = GlFramebuffer(sceneW, sceneH)
         hasPrevGraded = false
-        portraitFbo = GlFramebuffer(sceneW, sceneH)
+        // Allocate the full-size portrait target only when bokeh is enabled.
         val bw = (sceneW / blurDs).coerceAtLeast(8)
         val bh = (sceneH / blurDs).coerceAtLeast(8)
         blurA = GlFramebuffer(bw, bh)

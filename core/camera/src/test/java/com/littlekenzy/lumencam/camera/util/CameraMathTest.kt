@@ -1,10 +1,20 @@
 package com.littlekenzy.lumencam.camera.util
 
+import com.littlekenzy.lumencam.domain.model.IntSpan
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CameraMathTest {
+
+    @Test
+    fun normalPreviewPrefersFlexible60AndOtherwiseLeavesExposureToCamera() {
+        val unsupported = listOf(IntSpan(15, 30), IntSpan(60, 60), IntSpan(30, 120))
+        assertEquals(null, CameraMath.photoPreviewRange(unsupported))
+        assertEquals(null, CameraMath.photoPreviewRange(emptyList()))
+        val ranges = unsupported + listOf(IntSpan(15, 60), IntSpan(30, 60))
+        assertEquals(IntSpan(30, 60), CameraMath.photoPreviewRange(ranges))
+    }
 
     @Test
     fun rankStillSizes_avoidsLowRes16to9WhenFullSensorIs4to3() {

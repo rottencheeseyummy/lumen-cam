@@ -99,14 +99,17 @@ class MainActivity : ComponentActivity() {
                     liveToVideoBridge = liveToVideoBridge,
                 )
                 pendingUpdate?.let { info ->
-                    UpdateDialog(
-                        info = info,
-                        downloadState = downloadState,
-                        onStartDownload = { updateVm.startDownload(info) },
-                        onCancelDownload = { updateVm.cancelDownload() },
-                        onRemindTomorrow = { updateVm.remindInOneDay() },
-                        onDismiss = { updateVm.dismissForSession() },
-                    )
+                    // The dialog is a dark card with light text; light glass makes it unreadable.
+                    LumenTheme(darkTheme = true) {
+                        UpdateDialog(
+                            info = info,
+                            downloadState = downloadState,
+                            onStartDownload = { updateVm.startDownload(info) },
+                            onCancelDownload = { updateVm.cancelDownload() },
+                            onRemindTomorrow = { updateVm.remindInOneDay() },
+                            onDismiss = { updateVm.dismissForSession() },
+                        )
+                    }
                 }
             }
         }

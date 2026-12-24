@@ -166,7 +166,10 @@ class ApkDownloader @Inject constructor(
                     "${context.packageName}.fileprovider",
                     apkFile,
                 )
-                val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                // Not ACTION_VIEW: the LUT import filter of this app also matches it, so Android
+                // would ask which app should open the APK.
+                @Suppress("DEPRECATION")
+                val installIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
                     setDataAndType(uri, "application/vnd.android.package-archive")
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

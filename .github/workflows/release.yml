@@ -18,6 +18,11 @@ on:
 permissions:
   contents: write
 
+env:
+  # Certificate every published APK must carry. Android refuses to update an installed app whose
+  # certificate differs, so users would have to uninstall and lose their data.
+  RELEASE_CERT_SHA256: b119b279143d44c00a49038e62754a68e014939c684bd61207c65d34f336e723
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -65,6 +70,10 @@ jobs:
 
           unzip -l "${APK_PATH}" | grep -q "lib/arm64-v8a/liblumen_superres_native.so"
           unzip -l "${APK_PATH}" | grep -q "lib/armeabi-v7a/liblumen_superres_native.so"
+
+          APKSIGNER=$(ls -d "${ANDROID_HOME}"/build-tools/*/apksigner | sort -V | tail -n1)
+          CERT=$("${APKSIGNER}" verify --print-certs "${APK_PATH}" | grep -m1 'certificate SHA-256 digest' | awk '{ print $NF }')
+          echo "cert=${CERT}" >> "$GITHUB_OUTPUT"
 
           SIZE_BYTES=$(stat -c%s "${APK_PATH}")
           SIZE_MB=$(awk -v b="${SIZE_BYTES}" 'BEGIN { printf "%.2f", b / 1048576 }')
@@ -114,15 +123,20 @@ jobs:
           TITLE: ${{ steps.pkg.outputs.title }}
           APK_PATH: ${{ steps.pkg.outputs.apk_path }}
           NOTES_FILE: ${{ steps.pkg.outputs.notes_file }}
+          CERT: ${{ steps.pkg.outputs.cert }}
         run: |
+          EXISTING_APKS=$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '[.assets[] | select(.name | endswith(".apk"))] | length' 2>/dev/null || echo 0)
+          if [ "${EXISTING_APKS}" -gt 0 ] && [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
+            echo "Release ${TAG} already has a signed APK asset; skipping CI upload to preserve signing certificate continuity."
+            exit 0
+          fi
+          if [ "${CERT}" != "${RELEASE_CERT_SHA256}" ]; then
+            echo "::error::This APK is signed with ${CERT:-an unknown certificate}, not the release certificate. Installed apps could not update to it. Build it on the machine that holds the release key and upload it with 'gh release create'."
+            exit 1
+          fi
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            EXISTING_APKS=$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '[.assets[] | select(.name | endswith(".apk"))] | length')
-            if [ "${EXISTING_APKS}" -gt 0 ] && [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then
-              echo "Release ${TAG} already has a signed APK asset; skipping CI upload to preserve signing certificate continuity."
-            else
-              gh release upload "${TAG}" "${APK_PATH}" --repo "${GITHUB_REPOSITORY}" --clobber
-              gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --notes-file "${NOTES_FILE}" --latest
-            fi
+            gh release upload "${TAG}" "${APK_PATH}" --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --notes-file "${NOTES_FILE}" --latest
           else
             gh release create "${TAG}" "${APK_PATH}" \
               --repo "${GITHUB_REPOSITORY}" \

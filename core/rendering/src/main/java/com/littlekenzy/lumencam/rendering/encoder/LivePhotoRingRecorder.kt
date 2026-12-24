@@ -7,403 +7,274 @@ import android.util.Log
 import com.littlekenzy.lumencam.domain.camera.LivePhotoRecorder
 import com.littlekenzy.lumencam.rendering.pipeline.CameraRenderer
 import com.littlekenzy.lumencam.rendering.pipeline.RenderSink
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.nio.ByteBuffer
+import kotlin.math.abs
+
+private const val TAG = "LivePhoto"
 
 /**
- * Capture-gated warm 60 fps CFR Live Photo engine:
+ * Live Photo recorder built on a rolling buffer of *encoded* H.264 frames.
  *
- *  - **Zero idle overhead**: while armed in Photo mode, the hardware H.264 encoder warms up on
- *    the first frame to lock in `MediaFormat` (`INFO_OUTPUT_FORMAT_CHANGED`) and then goes
- *    completely silent (**0% GPU copy, 0% MediaCodec load, 0% GC churn, 0 thermal heat**) until
- *    the user taps the shutter button.
- *  - **Strict post-shutter capture (`preRollMs == 0L`)**: on shutter tap, clears stale samples,
- *    resets a fresh [ConstantFpsPacer] (60.00 fps CFR on MID/HIGH, 30.00 fps on LOW) with
- *    strictly monotonic MediaCodec PTS, requests an immediate IDR keyframe
- *    (`PARAMETER_KEY_REQUEST_SYNC_FRAME`), and encodes smooth motion for `postRollMs` (~2.5 s).
- *  - **Buttery 60 fps output even indoors**: when the camera sensor runs 60 fps, every frame is
- *    encoded 1:1 unblended (`blendAlpha = 1f`); when indoor exposure or a brief still-capture HAL
- *    pause drops sensor cadence to 24–30 fps, [ConstantFpsPacer] smoothly bridges the gap using
- *    GPU temporal blending (`mix(prev, curr, alpha)`) so the final MP4 plays back at a locked
- *    60.00 fps without 20 fps stutter.
+ * While armed, the viewfinder is continuously encoded and only the last few seconds are kept in
+ * RAM. When a photo is taken the clip is cut around the instant the still was really exposed:
+ * motion from before the shutter, the photo in the middle, motion after it.
+ *
+ * All frames carry their sensor exposure time (see [FramePacer]), and the still's exposure time is
+ * on the same clock, so the photo lines up with its own moment in the clip even when autofocus or
+ * the flash delays the exposure long after the tap.
+ *
+ * Creating and tearing down a hardware codec blocks for tens of milliseconds, so [arm] and
+ * [disarm] only record the request; the work runs on a background thread, strictly in order.
  */
 class LivePhotoRingRecorder(private val renderer: CameraRenderer) : LivePhotoRecorder {
 
-    private class Sample(val data: ByteArray, val ptsUs: Long, val flags: Int) {
-        val isKey: Boolean get() = flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+    private data class Spec(val width: Int, val height: Int, val fps: Int)
+
+    private class Session(val spec: Spec, val ring: SampleRing) {
+        lateinit var encoder: SurfaceVideoEncoder
+        lateinit var sink: RenderSink
+        /** [System.nanoTime] instant of presentation time zero. */
+        @Volatile var baseNs = -1L
     }
 
-    private val minHistoryUs = 5_500_000L
-    private val maxBytes = 28L * 1024 * 1024
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val control = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
 
     private val _armed = MutableStateFlow(false)
     override val isArmed: StateFlow<Boolean> = _armed.asStateFlow()
 
-    private val lock = Any()
-    private val pacerLock = Any()
-    private val ring = ArrayDeque<Sample>()
-    private var ringBytes = 0L
-    private var format: MediaFormat? = null
-    private var encoder: SurfaceVideoEncoder? = null
-    private var sink: RenderSink? = null
-
-    @Volatile private var activeCaptures = 0
-    @Volatile private var capturing = false
-    @Volatile private var warmupDone = false
-    @Volatile private var armedFps = 0
-
-    // Protected by pacerLock (accessed on GL thread in slotsFor and on capture() start).
-    private var activePacer: ConstantFpsPacer? = null
-    private var baseTsNs = -1L
-    private var lastTsNs = -1L
-    private var offsetNs = 0L
-    private var sessionBasePtsNs = 0L
-    private var lastSubmittedPtsNs = -1L
-    private var lastWarmupWallNs = 0L
-
-    /** Output CFR frame rate of the currently armed encoder (0 when disarmed). */
-    val currentFps: Int get() = if (_armed.value) armedFps else 0
+    @Volatile private var wanted: Spec? = null
+    @Volatile private var session: Session? = null
 
     override fun arm(width: Int, height: Int) = arm(width, height, 60)
 
     override fun arm(width: Int, height: Int, targetFps: Int) {
-        if (_armed.value) {
-            val desiredFps = if (targetFps >= 60) 60 else 30
-            if (armedFps == desiredFps) return
-            disarm()
-        }
-        val fps = if (targetFps >= 60) 60 else 30
-        // 1280 long edge (1280×960 / 1280×720) encodes in < 2 ms at locked 60 fps on all ARM SoCs
-        // while staying crisp on phone screens and keeping Motion Photo JPEG size compact.
-        val scale = minOf(1f, 1280f / maxOf(width, height))
-        val w = SurfaceVideoEncoder.align16((width * scale).toInt())
-        val h = SurfaceVideoEncoder.align16((height * scale).toInt())
-        val enc = try {
-            SurfaceVideoEncoder(
-                width = w,
-                height = h,
-                bitrate = if (fps >= 60) 14_000_000 else 10_000_000,
-                frameRate = fps,
-                iFrameIntervalSec = 1,
-                preferHevc = false,
-                realtime = true,
-                onFormat = {
-                    synchronized(lock) { format = it }
-                    warmupDone = true
-                },
-                onSample = { buf, info -> push(buf, info) },
-            )
-        } catch (t: Throwable) {
-            Log.w("LivePhoto", "Live Photo encoder unavailable", t)
-            return
-        }
-        encoder = enc
-        armedFps = fps
-        warmupDone = false
-        capturing = false
-        synchronized(pacerLock) {
-            activePacer = ConstantFpsPacer(fps, defaultMaxBridgeFrames = if (fps >= 60) 30 else 15)
-            baseTsNs = -1L
-            lastTsNs = -1L
-            offsetNs = 0L
-            sessionBasePtsNs = 0L
-            lastSubmittedPtsNs = -1L
-            lastWarmupWallNs = 0L
-        }
-        val frameIntervalNs = 1_000_000_000L / fps
-        val s = RenderSink(
-            surface = enc.inputSurface,
-            width = enc.width,
-            height = enc.height,
-            forcedCfrFps = fps,
-            background = true,
-            isActive = { capturing },
-            slotsFor = { frameTsNs, wallNowNs ->
-                if (!capturing) {
-                    // Warm up the hardware MediaCodec on the very first frame(s) so `format` is
-                    // ready with 0 ms cold-start latency, then stay 100% idle (0% GPU/CPU/heat).
-                    if (warmupDone) {
-                        emptyList()
-                    } else {
-                        synchronized(pacerLock) {
-                            if (warmupDone || wallNowNs - lastWarmupWallNs < 33_000_000L) {
-                                emptyList()
-                            } else {
-                                lastWarmupWallNs = wallNowNs
-                                val pts = if (lastSubmittedPtsNs < 0L) 0L else lastSubmittedPtsNs + frameIntervalNs
-                                lastSubmittedPtsNs = pts
-                                listOf(PacedSlot(pts, 1f))
-                            }
-                        }
-                    }
-                } else {
-                    synchronized(pacerLock) {
-                        val p = activePacer ?: return@synchronized emptyList()
-                        val raw = if (frameTsNs > 0L) frameTsNs else wallNowNs
-                        if (baseTsNs < 0L) {
-                            baseTsNs = raw
-                            lastTsNs = raw
-                        }
-                        val dt = raw - lastTsNs
-                        if (dt < 0L || dt > 1_000_000_000L) {
-                            // Sensor clock discontinuity (lens switch / HAL restart): stay monotonic.
-                            offsetNs += (lastTsNs - raw) + p.frameIntervalNs
-                        }
-                        lastTsNs = raw
-                        val relSlots = p.onCameraFrame(raw - baseTsNs + offsetNs)
-                        if (relSlots.isEmpty()) {
-                            emptyList()
-                        } else {
-                            val base = sessionBasePtsNs
-                            val out = ArrayList<PacedSlot>(relSlots.size)
-                            for (slot in relSlots) {
-                                val absPts = maxOf(base + slot.ptsNs, lastSubmittedPtsNs + 1_000L)
-                                lastSubmittedPtsNs = absPts
-                                out += PacedSlot(absPts, slot.blendAlpha)
-                            }
-                            out
-                        }
-                    }
-                }
-            },
-            ptsFor = { _, _ -> null },
+        val scale = minOf(1f, MAX_LONG_EDGE / maxOf(width, height))
+        val spec = Spec(
+            width = SurfaceVideoEncoder.align16((width * scale).toInt()),
+            height = SurfaceVideoEncoder.align16((height * scale).toInt()),
+            fps = if (targetFps >= 60) 60 else 30,
         )
-        sink = s
-        renderer.addSink(s)
-        _armed.value = true
-    }
-
-    private fun push(buf: ByteBuffer, info: MediaCodec.BufferInfo) {
-        if (!capturing) return // Discard warmup frames once format is received (0 RAM / GC churn while idle).
-        val bytes = ByteArray(info.size)
-        buf.get(bytes)
-        synchronized(lock) {
-            ring.addLast(Sample(bytes, info.presentationTimeUs, info.flags))
-            ringBytes += bytes.size
-            val newest = info.presentationTimeUs
-            while (true) {
-                val nextKey = ring.withIndex().firstOrNull { it.index > 0 && it.value.isKey } ?: break
-                val tooOld = nextKey.value.ptsUs <= newest - minHistoryUs
-                if (!tooOld && ringBytes < maxBytes) break
-                repeat(nextKey.index) { ringBytes -= ring.removeFirst().data.size }
-            }
-        }
+        if (spec == wanted) return
+        wanted = spec
+        _armed.value = false
+        control.launch { reconcile() }
     }
 
     override fun disarm() {
-        if (!_armed.value) return
+        if (wanted == null) return
+        wanted = null
         _armed.value = false
-        val deadline = System.currentTimeMillis() + 350
-        while (activeCaptures > 0 && System.currentTimeMillis() < deadline) {
-            runCatching { Thread.sleep(20) }
+        control.launch { reconcile() }
+    }
+
+    /** Brings the running encoder in line with [wanted]; runs on [control] only. */
+    private suspend fun reconcile() {
+        while (session?.spec != wanted) {
+            session?.let { old ->
+                session = null
+                // The GL thread may already be gone when the screen is torn down.
+                withTimeoutOrNull(1_000) { renderer.removeSink(old.sink) }
+                old.encoder.finish(1000)
+            }
+            val spec = wanted ?: break
+            try {
+                session = open(spec)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Live Photo encoder unavailable", t)
+                if (wanted == spec) wanted = null
+            }
         }
-        capturing = false
-        warmupDone = false
-        val s = sink
-        val e = encoder
-        sink = null
-        encoder = null
-        armedFps = 0
-        runBlocking { s?.let { renderer.removeSink(it) } }
-        e?.finish(1000)
-        synchronized(lock) {
-            ring.clear(); ringBytes = 0; format = null
-        }
-        synchronized(pacerLock) {
-            activePacer = null
-            baseTsNs = -1L
-            lastTsNs = -1L
-            offsetNs = 0L
-            sessionBasePtsNs = 0L
-            lastSubmittedPtsNs = -1L
-            lastWarmupWallNs = 0L
-        }
+        _armed.value = session != null && session?.spec == wanted
+    }
+
+    private fun open(spec: Spec): Session {
+        val s = Session(spec, SampleRing())
+        s.encoder = SurfaceVideoEncoder(
+            width = spec.width,
+            height = spec.height,
+            bitrate = if (spec.fps >= 60) 14_000_000 else 10_000_000,
+            frameRate = spec.fps,
+            // Clips can only start on a key frame: a short interval keeps the pre-roll length even.
+            iFrameIntervalSec = KEY_INTERVAL_SEC,
+            preferHevc = false,
+            realtime = true,
+            onFormat = { s.ring.format = it },
+            onSample = { buf, info -> s.ring.add(buf, info) },
+        )
+        val pacer = FramePacer(spec.fps)
+        s.sink = RenderSink(
+            surface = s.encoder.inputSurface,
+            width = s.encoder.width,
+            height = s.encoder.height,
+            background = true,
+            isActive = { s.ring.held },
+            ptsFor = { exposedAtNs ->
+                if (s.baseNs < 0L) s.baseNs = exposedAtNs
+                pacer.ptsFor(exposedAtNs - s.baseNs)
+            },
+        )
+        renderer.addSink(s.sink)
+        return s
     }
 
     override suspend fun capture(
         output: File,
         orientationHint: Int,
+        shutterNs: Deferred<Long>?,
         postRollMs: Long,
         preRollMs: Long,
     ): Long? {
-        if (!_armed.value) return null
-        activeCaptures++
-        val fps = armedFps.coerceAtLeast(30)
-        val preUs = preRollMs.coerceAtLeast(0L) * 1000L
-        val postUs = postRollMs.coerceAtLeast(500L) * 1000L
-        val frameIntervalNs = 1_000_000_000L / fps
-        val frameSlackUs = if (fps >= 60) 20_000L else 40_000L
-
-        val snapshot = try {
-            val anchorPtsUs: Long? = if (preUs == 0L) {
-                synchronized(lock) {
-                    ring.clear()
-                    ringBytes = 0L
-                }
-                val startPtsNs = synchronized(pacerLock) {
-                    val nextBase = if (lastSubmittedPtsNs < 0L) 0L else lastSubmittedPtsNs + frameIntervalNs
-                    sessionBasePtsNs = nextBase
-                    activePacer = ConstantFpsPacer(fps, defaultMaxBridgeFrames = if (fps >= 60) 30 else 15)
-                    baseTsNs = -1L
-                    lastTsNs = -1L
-                    offsetNs = 0L
-                    nextBase
-                }
-                capturing = true
-                encoder?.requestSyncFrame()
-                startPtsNs / 1000L
-            } else {
-                capturing = true
-                synchronized(lock) { ring.lastOrNull()?.ptsUs }
+        val s = session ?: return null
+        val tapNs = System.nanoTime()
+        s.ring.hold()
+        val clip = try {
+            // Autofocus, flash metering and torch warm-up can delay the exposure well past the tap.
+            val stillNs = shutterNs?.let { withTimeoutOrNull(SHUTTER_TIMEOUT_MS) { it.await() } } ?: tapNs
+            if (s.baseNs < 0L) return null
+            val stillUs = (stillNs - s.baseNs) / 1000L
+            val endUs = stillUs + postRollMs * 1000L
+            // Frames reach the ring some time after exposure; stop early if the camera goes away.
+            withTimeoutOrNull(postRollMs + FLUSH_TIMEOUT_MS) {
+                while (session === s && s.ring.newestPtsUs < endUs) delay(20)
             }
-
-            var waited = 0L
-            var retriedSync = false
-            while (waited < postRollMs && _armed.value) {
-                delay(40)
-                waited += 40
-                if (preUs == 0L && !retriedSync && waited >= 120L && anchorPtsUs != null) {
-                    val hasPostKey = synchronized(lock) {
-                        ring.any { it.isKey && it.ptsUs >= anchorPtsUs }
-                    }
-                    if (!hasPostKey) {
-                        retriedSync = true
-                        encoder?.requestSyncFrame()
-                    }
-                }
-            }
-            // Wait (bounded) for the post-shutter IDR keyframe + full locked-CFR post-roll to flush.
-            if (_armed.value && anchorPtsUs != null) {
-                var extra = 0L
-                while (extra < 1500L && _armed.value) {
-                    val ready = synchronized(lock) {
-                        val newest = ring.lastOrNull()?.ptsUs ?: return@synchronized false
-                        if (preUs == 0L) {
-                            val firstPostKey = ring.firstOrNull { it.isKey && it.ptsUs >= anchorPtsUs }?.ptsUs
-                            firstPostKey != null && newest >= firstPostKey + postUs - frameSlackUs
-                        } else {
-                            newest >= anchorPtsUs + postUs - frameSlackUs
-                        }
-                    }
-                    if (ready) break
-                    delay(40)
-                    extra += 40
-                }
-            }
-            synchronized(lock) {
-                val f = format ?: return null
-                if (ring.isEmpty()) return null
-                val ptsList = LongArray(ring.size) { ring[it].ptsUs }
-                val keyList = BooleanArray(ring.size) { ring[it].isKey }
-                val window = selectLiveClipWindow(ptsList, keyList, anchorPtsUs, preUs, postUs) ?: return null
-                val clip = ring.subList(window.startIndex, window.endIndexInclusive + 1).toList()
-                if (clip.isEmpty()) return null
-                Triple(f, clip, window.anchorPtsUs)
-            }
+            s.ring.cut(stillUs, preRollMs * 1000L, postRollMs * 1000L)
         } finally {
-            activeCaptures--
-            if (activeCaptures <= 0) {
-                activeCaptures = 0
-                capturing = false
+            s.ring.release()
+        } ?: return null
+        return withContext(Dispatchers.IO) { mux(clip, output, orientationHint) }
+    }
+
+    private fun mux(clip: Clip, output: File, orientationHint: Int): Long? = runCatching {
+        val base = clip.samples.first().ptsUs
+        val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        try {
+            muxer.setOrientationHint(((orientationHint % 360) + 360) % 360)
+            val track = muxer.addTrack(clip.format)
+            muxer.start()
+            val info = MediaCodec.BufferInfo()
+            for (s in clip.samples) {
+                info.set(0, s.data.size, s.ptsUs - base, s.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                muxer.writeSampleData(track, ByteBuffer.wrap(s.data), info)
+            }
+            muxer.stop()
+        } finally {
+            muxer.release()
+        }
+        clip.stillPtsUs - base
+    }.onFailure {
+        Log.w(TAG, "mux failed", it)
+        output.delete()
+    }.getOrNull()
+
+    private class Sample(val data: ByteArray, val ptsUs: Long, val flags: Int) {
+        val isKey: Boolean get() = flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+    }
+
+    private class Clip(val format: MediaFormat, val samples: List<Sample>, val stillPtsUs: Long)
+
+    /** Rolling window of encoded frames. Always starts on a key frame once trimmed. */
+    private class SampleRing {
+        private val samples = ArrayDeque<Sample>()
+        private var bytes = 0L
+        private var holds = 0
+        @Volatile var format: MediaFormat? = null
+        @Volatile var newestPtsUs = -1L
+            private set
+        /** True while a photo is being captured: nothing it may still need is trimmed. */
+        @Volatile var held = false
+            private set
+
+        @Synchronized fun hold() {
+            holds++
+            held = true
+        }
+
+        @Synchronized fun release() {
+            holds--
+            held = holds > 0
+        }
+
+        @Synchronized fun add(buf: ByteBuffer, info: MediaCodec.BufferInfo) {
+            // Frame differences are useless until the first key frame has been seen.
+            val key = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+            if (samples.isEmpty() && !key) return
+            val data = ByteArray(info.size).also { buf.get(it) }
+            samples.addLast(Sample(data, info.presentationTimeUs, info.flags))
+            bytes += data.size
+            newestPtsUs = info.presentationTimeUs
+            // A group of pictures only becomes disposable when a newer key frame arrives.
+            if (key) trim()
+        }
+
+        private fun trim() {
+            while (true) {
+                val next = (1 until samples.size).firstOrNull { samples[it].isKey } ?: return
+                val expired = !held && samples[next].ptsUs <= newestPtsUs - IDLE_HISTORY_US
+                if (!expired && bytes <= MAX_BYTES) return
+                repeat(next) { bytes -= samples.removeFirst().data.size }
             }
         }
-        val (fmt, clip, anchor) = snapshot
-        val base = clip.first().ptsUs
-        val shutterOffsetUs = (anchor - base).coerceAtLeast(0L)
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val muxer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-                muxer.setOrientationHint(((orientationHint % 360) + 360) % 360)
-                val track = muxer.addTrack(fmt)
-                muxer.start()
-                var lastPts = -1L
-                val info = MediaCodec.BufferInfo()
-                for (s in clip) {
-                    val pts = (s.ptsUs - base).coerceAtLeast(lastPts + 1)
-                    lastPts = pts
-                    info.set(0, s.data.size, pts, s.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME)
-                    muxer.writeSampleData(track, ByteBuffer.wrap(s.data), info)
-                }
-                muxer.stop()
-                muxer.release()
-                shutterOffsetUs
-            }.onFailure { Log.w("LivePhoto", "mux failed", it); output.delete() }.getOrNull()
+
+        @Synchronized fun cut(stillUs: Long, preUs: Long, postUs: Long): Clip? {
+            val f = format ?: return null
+            val window = selectClipWindow(
+                ptsUs = LongArray(samples.size) { samples[it].ptsUs },
+                isKey = BooleanArray(samples.size) { samples[it].isKey },
+                stillUs = stillUs,
+                preRollUs = preUs,
+                postRollUs = postUs,
+            ) ?: return null
+            return Clip(f, samples.subList(window.first, window.last + 1).toList(), window.stillPtsUs)
         }
     }
 
-    internal data class ClipWindow(
-        val startIndex: Int,
-        val endIndexInclusive: Int,
-        val anchorPtsUs: Long,
-    )
+    internal data class ClipWindow(val first: Int, val last: Int, val stillPtsUs: Long)
 
     companion object {
+        /** 1280 px stays crisp on a phone screen and cheap enough to encode all the time. */
+        private const val MAX_LONG_EDGE = 1280f
+        private const val KEY_INTERVAL_SEC = 0.5f
+        private const val IDLE_HISTORY_US = 2_200_000L
+        private const val MAX_BYTES = 28L * 1024 * 1024
+        private const val SHUTTER_TIMEOUT_MS = 6_000L
+        private const val FLUSH_TIMEOUT_MS = 1_500L
+
         /**
-         * Selects `[startIndex..endIndexInclusive]` starting on a valid H.264 IDR keyframe.
+         * Picks the frames of a clip around the still exposed at [stillUs].
          *
-         * - When `preRollUs <= 0L` (**post-shutter mode**): strictly starts at the **first keyframe
-         *   at or after [requestedAnchorUs]** so zero motion from before the shutter tap is ever
-         *   included, and spans `postRollUs` forward from that keyframe (`anchorPtsUs == startUs`).
-         * - When `preRollUs > 0L` (legacy pre+post mode): starts at the nearest keyframe at or
-         *   before `anchor - preRollUs` and ends at `anchor + postRollUs`.
+         * The clip has to start on a key frame, so the one closest to `still - preRoll` is used.
+         * [ClipWindow.stillPtsUs] is the time of the frame closest to the still. Shortly after the
+         * camera opened there is less history than asked for; the clip is then just shorter.
          */
-        internal fun selectLiveClipWindow(
+        internal fun selectClipWindow(
             ptsUs: LongArray,
             isKey: BooleanArray,
-            requestedAnchorUs: Long?,
+            stillUs: Long,
             preRollUs: Long,
             postRollUs: Long,
         ): ClipWindow? {
-            if (ptsUs.isEmpty()) return null
-            val newest = ptsUs.last()
-
-            if (preRollUs <= 0L) {
-                val anchor = (requestedAnchorUs ?: (newest - postRollUs)).coerceIn(ptsUs.first(), newest)
-                var startIdx = ptsUs.indices.firstOrNull { isKey[it] && ptsUs[it] >= anchor } ?: -1
-                if (startIdx < 0) {
-                    // Stream ended before any post-shutter keyframe arrived: fall back to newest
-                    // available keyframe so capture still produces a valid MP4 instead of failing.
-                    startIdx = ptsUs.indices.lastOrNull { isKey[it] } ?: return null
-                }
-                val startUs = ptsUs[startIdx]
-                val endUs = (startUs + postRollUs).coerceAtMost(newest)
-                var endIdx = startIdx
-                for (i in startIdx until ptsUs.size) {
-                    if (ptsUs[i] <= endUs) endIdx = i else break
-                }
-                return ClipWindow(startIdx, endIdx, startUs)
-            }
-
-            val anchor = (requestedAnchorUs ?: (newest - postRollUs)).coerceIn(ptsUs.first(), newest)
-            val endUs = (anchor + postRollUs).coerceAtMost(newest)
-            val targetStartUs = anchor - preRollUs
-
-            var startIdx = -1
-            for (i in ptsUs.indices.reversed()) {
-                if (isKey[i] && ptsUs[i] <= targetStartUs) {
-                    startIdx = i
-                    break
-                }
-            }
-            if (startIdx < 0) {
-                startIdx = ptsUs.indices.firstOrNull { isKey[it] && ptsUs[it] <= endUs }
-                    ?: ptsUs.indices.firstOrNull { isKey[it] }
-                    ?: return null
-            }
-
-            val upperUs = if (endUs <= ptsUs[startIdx]) newest else endUs
-            var endIdx = startIdx
-            for (i in startIdx until ptsUs.size) {
-                if (ptsUs[i] <= upperUs) endIdx = i else break
-            }
-            return ClipWindow(startIdx, endIdx, anchor)
+            val keys = ptsUs.indices.filter { isKey[it] }
+            if (keys.isEmpty()) return null
+            val wantedStart = stillUs - preRollUs
+            val first = keys.filter { ptsUs[it] <= stillUs }.minByOrNull { abs(ptsUs[it] - wantedStart) }
+                ?: keys.first()
+            val last = (first until ptsUs.size).last { it == first || ptsUs[it] <= stillUs + postRollUs }
+            val still = (first..last).minBy { abs(ptsUs[it] - stillUs) }
+            return ClipWindow(first, last, ptsUs[still])
         }
     }
 }

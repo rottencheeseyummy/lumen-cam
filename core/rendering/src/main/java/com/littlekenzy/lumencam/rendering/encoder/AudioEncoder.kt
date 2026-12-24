@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.util.Log
 import kotlin.concurrent.thread
+import kotlin.math.abs
 
 /**
  * Microphone -> AAC-LC encoder. Timestamps come from the shared [RecordingClock] so audio
@@ -27,6 +28,7 @@ class AudioEncoder(
     private var worker: Thread? = null
     private var track = -1
     private var lastPtsUs = -1L
+    private val timeline = AudioTimeline(sampleRate)
 
     init {
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -67,9 +69,7 @@ class AudioEncoder(
                 if (read <= 0) continue
                 val elapsed = clock.elapsedNs()
                 if (elapsed >= 0) {
-                    val durationUs = read / 2 * 1_000_000L / sampleRate
-                    var pts = elapsed / 1000 - durationUs
-                    if (pts <= lastPtsUs) pts = lastPtsUs + 1
+                    val pts = timeline.next(elapsed / 1000, read / 2)
                     lastPtsUs = pts
                     val inIdx = codec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
@@ -77,7 +77,7 @@ class AudioEncoder(
                         buf.clear()
                         val n = minOf(read, buf.remaining())
                         buf.put(pcm, 0, n)
-                        codec.queueInputBuffer(inIdx, 0, n, maxOf(pts, 0), 0)
+                        codec.queueInputBuffer(inIdx, 0, n, pts, 0)
                     }
                 }
                 drain(info, false)
@@ -126,5 +126,33 @@ class AudioEncoder(
         runCatching { record.release() }
         runCatching { codec.stop() }
         runCatching { codec.release() }
+    }
+}
+
+/**
+ * Timestamps for consecutive PCM buffers. Buffers are read in irregular bursts, so stamping them
+ * with their arrival time makes the sound track stretch and crackle. Counting samples is exact;
+ * the arrival time only pulls the count gently towards the video clock.
+ */
+internal class AudioTimeline(private val sampleRate: Int) {
+    private var nextUs = -1.0
+    private var lastUs = -1L
+
+    /** @param readAtUs recording time at which the buffer of [samples] frames was fully read. */
+    fun next(readAtUs: Long, samples: Int): Long {
+        val durationUs = samples * 1_000_000.0 / sampleRate
+        val arrivalUs = readAtUs - durationUs
+        val errorUs = arrivalUs - nextUs
+        nextUs = if (nextUs < 0.0 || abs(errorUs) > RESYNC_US) arrivalUs else nextUs + errorUs * PULL
+        nextUs = nextUs.coerceAtLeast(0.0)
+        val pts = maxOf(nextUs.toLong(), lastUs + 1)
+        lastUs = pts
+        nextUs += durationUs
+        return pts
+    }
+
+    private companion object {
+        const val PULL = 0.02
+        const val RESYNC_US = 150_000.0
     }
 }

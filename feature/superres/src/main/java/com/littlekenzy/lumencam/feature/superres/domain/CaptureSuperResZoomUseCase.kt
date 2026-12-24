@@ -11,7 +11,10 @@ import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import com.littlekenzy.lumencam.domain.camera.CameraController
 import com.littlekenzy.lumencam.domain.camera.CapturedPhoto
+import com.littlekenzy.lumencam.domain.camera.LiveClip
 import com.littlekenzy.lumencam.domain.camera.LivePhotoRecorder
+import com.littlekenzy.lumencam.domain.camera.ShutterMark
+import com.littlekenzy.lumencam.domain.camera.recordAround
 import com.littlekenzy.lumencam.domain.media.MotionPhotoCodec
 import com.littlekenzy.lumencam.domain.model.ActiveLut3DRegistry
 import com.littlekenzy.lumencam.domain.model.AppSettings
@@ -103,21 +106,10 @@ class CaptureSuperResZoomUseCase(
         val usesFlashTorch = hasFlash && flash == FlashMode.ON
         val usesFlashAutoSuppress = hasFlash && flash == FlashMode.AUTO
 
-        var liveJob = if (armedRecorder != null && !usesFlashTorch) {
-            async {
-                val clip = File(context.cacheDir, "live_sr_${System.nanoTime()}.mp4")
-                val shutterUs = armedRecorder.capture(
-                    clip,
-                    request.renderedFrameRotation,
-                    postRollMs = 2_500L,
-                    preRollMs = 0L,
-                )
-                if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
-                    clip.delete()
-                    null
-                }
-            }
-        } else null
+        val shutter = ShutterMark()
+        val liveJob = armedRecorder?.let {
+            async { it.recordAround(shutter, context.cacheDir, request.renderedFrameRotation) }
+        }
 
         val burstPhotos = ArrayList<CapturedPhoto>(initialBudget.frameCount)
         var lockedDuringBurst = false
@@ -156,11 +148,15 @@ class CaptureSuperResZoomUseCase(
                     burst = i > 0,
                     onCaptureStarted = if (i == 0) request.onCaptureStarted else null,
                 )
-                val photo = runCatching { controller.capturePhoto(frameReq) }.getOrElse { err ->
+                // The first frame is the reference the others are merged into: it is "the" photo.
+                val photo = runCatching {
+                    controller.capturePhoto(if (i == 0) shutter.watch(frameReq) else frameReq)
+                }.getOrElse { err ->
                     if (i == 0) throw err
                     Log.w(TAG, "Burst frame $i failed, continuing with ${burstPhotos.size} frames", err)
                     break
                 }
+                shutter.mark()
                 burstPhotos += photo
                 if (i == 0 && !wasAeAfLocked) {
                     controller.setAeAfLock(true)
@@ -190,25 +186,7 @@ class CaptureSuperResZoomUseCase(
             }
         }
 
-        // Start strict post-flash Live Photo capture if armed with flash ON
-        if (armedRecorder != null && usesFlashTorch && liveJob == null) {
-            liveJob = async {
-                val clip = File(context.cacheDir, "live_sr_${System.nanoTime()}.mp4")
-                val shutterUs = armedRecorder.capture(
-                    clip,
-                    request.renderedFrameRotation,
-                    postRollMs = 2_500L,
-                    preRollMs = 0L,
-                )
-                if (shutterUs != null && clip.length() > 0L) clip to shutterUs else {
-                    clip.delete()
-                    null
-                }
-            }
-        }
-
-        // Finish Live Photo 60 fps CFR recording BEFORE multi-frame decode & heavy native C++17
-        // Super-Res fusion so CPU/GPU stay 100% uncontested during the Live Photo motion clip.
+        // Decoding and fusing the burst competes with the viewfinder, so let the motion clip finish.
         val liveClip = liveJob?.await()
 
         val refPhoto = burstPhotos.first()
@@ -419,7 +397,7 @@ class CaptureSuperResZoomUseCase(
         } finally {
             burstPhotos.forEach { runCatching { it.jpegFile.delete() } }
             fusedJpeg?.let { runCatching { it.delete() } }
-            liveClip?.first?.let { if (it.exists()) runCatching { it.delete() } }
+            liveClip?.file?.let { if (it.exists()) runCatching { it.delete() } }
         }
     }
 
@@ -436,7 +414,7 @@ class CaptureSuperResZoomUseCase(
         minLongEdge: Int,
         digitalZoomCrop: Float = 1f,
         minOutputLongEdge: Int = 0,
-        liveClip: Pair<File, Long>?,
+        liveClip: LiveClip?,
         deleteSourceAfter: Boolean,
     ): SavedMedia {
         val mirror = facing == LensFacing.FRONT && settings.mirrorFrontPhotos
@@ -479,10 +457,10 @@ class CaptureSuperResZoomUseCase(
         }
 
         val saved = if (liveClip != null) {
-            val (clipFile, shutterUs) = liveClip
+            val (clipFile, stillUs) = liveClip
             val merged = File(context.cacheDir, "${baseName}${CapturePhotoUseCase.MOTION_SUFFIX}.jpg")
             try {
-                MotionPhotoCodec.embed(finalJpeg, clipFile, merged, presentationTimestampUs = shutterUs)
+                MotionPhotoCodec.embed(finalJpeg, clipFile, merged, presentationTimestampUs = stillUs)
                 media.saveImage(merged, "${baseName}${CapturePhotoUseCase.MOTION_SUFFIX}.jpg", "image/jpeg", timestampMs)
             } catch (_: Throwable) {
                 media.saveImage(finalJpeg, "$baseName.jpg", "image/jpeg", timestampMs)

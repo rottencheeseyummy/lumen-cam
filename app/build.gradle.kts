@@ -13,8 +13,8 @@ android {
         applicationId = "com.littlekenzy.lumencam"
         minSdk = 24
         targetSdk = 36
-        versionCode = 37
-        versionName = "1.7.3"
+        versionCode = 38
+        versionName = "1.8.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
     }

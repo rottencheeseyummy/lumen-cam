@@ -3,6 +3,8 @@ package com.littlekenzy.lumencam.ui.camera
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
+import android.os.PowerManager
 import android.view.Surface
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
@@ -60,23 +62,31 @@ import com.littlekenzy.lumencam.rendering.PreviewRect
 import com.littlekenzy.lumencam.util.HardwareKeyBus
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -146,7 +156,7 @@ class CameraViewModel @Inject constructor(
     private val sessionMutex = Mutex()
     private val bindRequests = Channel<Unit>(Channel.CONFLATED)
     private var lastBound: SessionConfig? = null
-    private var started = false
+    @Volatile private var started = false
     private var deviceOrientation = 0
     private var displayRotation = Surface.ROTATION_0
     private var burstJob: Job? = null
@@ -158,6 +168,9 @@ class CameraViewModel @Inject constructor(
     private var recordingStartMs = 0L
     private var cameraPrefsRestored = false
     private val lensHazeAnalyzer = LiveLensHazeAnalyzer()
+    private val opticsCache = HashMap<String, Pair<Float, Float>?>()
+    /** Frame rate the Live Photo buffer should run at, 0 = off. */
+    private val liveFps = MutableStateFlow(0)
 
     init {
         viewModelScope.launch {
@@ -267,7 +280,7 @@ class CameraViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
-            kotlinx.coroutines.flow.combine(
+            combine(
                 lutStudioRepo.observeMostUsedTemplates(8),
                 lutStudioRepo.templates,
                 lutStudioRepo.luts,
@@ -296,7 +309,23 @@ class CameraViewModel @Inject constructor(
             _state.map { Triple(it.peaking, it.zebra, (it.histogram || it.settings.lensDirtWarning) && it.quality.histogram) }.distinctUntilChanged()
                 .collect { (p, z, h) -> renderer.setAssists(p, z, h) }
         }
+        viewModelScope.launch { live.isArmed.collect { armed -> _state.update { it.copy(liveArmed = armed) } } }
         viewModelScope.launch {
+            // Follow the scene size: the clip must have the shape of the current viewfinder, also
+            // after switching the aspect ratio, the lens or coming back from Video.
+            combine(liveFps, renderer.sceneSize, deviceRunsHot()) { fps, size, hot -> (if (hot) minOf(fps, 30) else fps) to size }
+                .distinctUntilChanged()
+                .collectLatest { (fps, size) ->
+                    val (w, h) = size
+                    if (fps == 0 || w == 0) {
+                        live.disarm()
+                    } else {
+                        delay(LIVE_SETTLE_MS) // the first frames of a new session can still change size
+                        live.arm(w, h, fps)
+                    }
+                }
+        }
+        viewModelScope.launch(Dispatchers.Default) {
             renderer.histogram.collect { bins ->
                 val st = _state.value
                 if (st.settings.lutSmartSuggestions && st.studioTemplates.isNotEmpty()) {
@@ -347,12 +376,12 @@ class CameraViewModel @Inject constructor(
         viewModelScope.launch {
             sessionMutex.withLock {
                 if (_state.value.isRecording) finishRecording()
-                live.disarm()
+                updateLivePhoto()
                 stabilizer.stop()
                 renderer.setStabilizer(null)
                 controller?.stop()
                 lastBound = null
-                _state.update { it.copy(liveArmed = false, eisActive = false, aeAfLocked = false, focusPoint = null) }
+                _state.update { it.copy(eisActive = false, aeAfLocked = false, focusPoint = null) }
             }
         }
     }
@@ -571,13 +600,7 @@ class CameraViewModel @Inject constructor(
         controller?.setZoomRatio(split.hardwareZoom)
         renderer.setExtraDigitalZoom(split.extraDigitalZoom)
         if (_state.value.eisActive) {
-            (lensForZoom ?: st.lens)?.let { activeLens ->
-                detector.focalRatios(activeLens.cameraId)?.let { (fw, fh) ->
-                    val eisZoom = split.hardwareZoom.coerceAtMost(8f)
-                    stabilizer.focalOverWidth = fw * eisZoom
-                    stabilizer.focalOverHeight = fh * eisZoom
-                }
-            }
+            (lensForZoom ?: st.lens)?.let { setStabilizerOptics(it, split.hardwareZoom) }
         }
     }
 
@@ -1010,7 +1033,6 @@ class CameraViewModel @Inject constructor(
                     mode = st.mode,
                     nightExtensionActive = st.activeExtension == "NIGHT",
                     liveRecorder = if (liveActive) live else null,
-                    flash = st.flash,
                     extraDigitalZoom = st.extraDigitalZoom,
                 )
             }
@@ -1073,8 +1095,7 @@ class CameraViewModel @Inject constructor(
             bindSession()
         }
         val st = _state.value
-        val (w, h) = renderer.sceneSize
-        if (w == 0 || h == 0) {
+        val (w, h) = withTimeoutOrNull(1_500) { renderer.sceneSize.first { it.first > 0 } } ?: run {
             showMessage("Camera is still starting")
             return@launch
         }
@@ -1093,8 +1114,6 @@ class CameraViewModel @Inject constructor(
         val fpsOut = if (speed == 1f) captureFps else 30
         val bitrate = (w.toLong() * h * fpsOut * 0.18).toLong().coerceIn(3_000_000L, 80_000_000L).toInt()
         val file = File(context.cacheDir, "rec_${System.currentTimeMillis()}.mp4")
-        live.disarm()
-        _state.update { it.copy(liveArmed = false) }
         try {
             recorder.start(
                 RecordingSpec(
@@ -1148,15 +1167,11 @@ class CameraViewModel @Inject constructor(
     private fun updateStabilization() {
         val st = _state.value
         val lens = st.lens
-        val wantEis = started && st.mode.isVideo && st.settings.stabilization == StabilizationMode.GYRO_EIS &&
+        val wantEis = started && st.mode.isVideo && wantsGyroEis(st) &&
             flags.gyroEis && stabilizer.isAvailable && lens != null && lens.facing != LensFacing.FRONT &&
             runCatching { stabilizer.start() }.isSuccess
         if (wantEis) {
-            detector.focalRatios(lens.cameraId)?.let { (fw, fh) ->
-                val eisZoom = st.hardwareZoom.coerceAtMost(8f)
-                stabilizer.focalOverWidth = fw * eisZoom
-                stabilizer.focalOverHeight = fh * eisZoom
-            }
+            setStabilizerOptics(lens, st.hardwareZoom)
             detector.sensorAspect(lens.cameraId)?.let { asp ->
                 stabilizer.sensorPhysicalAspect = asp
             }
@@ -1168,31 +1183,32 @@ class CameraViewModel @Inject constructor(
         _state.update { it.copy(eisActive = wantEis) }
     }
 
+    private fun setStabilizerOptics(lens: CameraLens, hardwareZoom: Float) {
+        val (fw, fh) = opticsCache.getOrPut(lens.cameraId) { detector.focalRatios(lens.cameraId) } ?: return
+        stabilizer.focalOverWidth = fw * hardwareZoom
+        stabilizer.focalOverHeight = fh * hardwareZoom
+        stabilizer.sensorCrop = hardwareZoom / lens.zoomRatio.coerceAtLeast(0.1f)
+    }
+
+    /**
+     * Device stabilization is optical only at 60 fps, because most phones drop to 30 fps with their
+     * electronic one. Without an optical stabilizer nothing would steady the video, so use ours.
+     */
+    private fun wantsGyroEis(st: CameraUiState): Boolean = when (st.settings.stabilization) {
+        StabilizationMode.OFF -> false
+        StabilizationMode.GYRO_EIS -> true
+        StabilizationMode.STANDARD -> st.mode == CaptureMode.VIDEO &&
+            controller?.backend == CameraBackend.CAMERA2 && st.caps?.supportsOis == false &&
+            ((controller?.state?.value as? CameraSessionState.Ready)?.maxFps ?: 0) >= 60
+    }
+
     private fun updateLivePhoto() {
         val st = _state.value
         val want = started && st.mode == CaptureMode.PHOTO && st.settings.livePhoto && st.quality.livePhoto && !st.isRecording
-        if (!want) {
-            if (live.isArmed.value) live.disarm()
-            _state.update { it.copy(liveArmed = false) }
-            return
-        }
-        val targetFps = if (st.quality.allow60FpsVideo) 60 else 30
-        if (live.isArmed.value) {
-            // Re-arm cleanly if quality tier switched between 30 fps and 60 fps CFR.
-            val currentFps = (live as? com.littlekenzy.lumencam.rendering.encoder.LivePhotoRingRecorder)?.currentFps ?: targetFps
-            if (currentFps == targetFps) return
-        }
-        viewModelScope.launch {
-            // Wait for the renderer to know the scene size (first camera frame).
-            repeat(30) {
-                val (w, h) = renderer.sceneSize
-                if (w > 0 && h > 0) {
-                    live.arm(w, h, targetFps)
-                    _state.update { it.copy(liveArmed = live.isArmed.value) }
-                    return@launch
-                }
-                delay(100)
-            }
+        liveFps.value = when {
+            !want -> 0
+            st.quality.allow60FpsVideo -> 60
+            else -> 30
         }
     }
 
@@ -1212,6 +1228,22 @@ class CameraViewModel @Inject constructor(
         if (z >= 9.95f) return "${z.roundToInt()}×"
         val r = (z * 10).roundToInt() / 10f
         return if (r == r.toInt().toFloat()) "${r.toInt()}×" else "$r×"
+    }
+
+    /** True while the phone is hot enough that encoding at 60 fps all the time would throttle it. */
+    private fun deviceRunsHot(): Flow<Boolean> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return flowOf(false)
+        val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        return callbackFlow {
+            val listener = PowerManager.OnThermalStatusChangedListener { trySend(it >= PowerManager.THERMAL_STATUS_MODERATE) }
+            trySend(power.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE)
+            power.addThermalStatusListener(listener)
+            awaitClose { power.removeThermalStatusListener(listener) }
+        }
+    }
+
+    private companion object {
+        const val LIVE_SETTLE_MS = 150L
     }
 
     override fun onCleared() {

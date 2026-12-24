@@ -1,5 +1,6 @@
 package com.littlekenzy.lumencam.domain.camera
 
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
@@ -47,26 +48,31 @@ sealed interface RecordingState {
 }
 
 /**
- * Keeps the Live Photo H.264 encoder warm while armed for instant, zero-latency motion capture.
- * By default (`preRollMs = 0L`), clips start strictly on shutter press (no pre-shutter motion).
+ * Keeps the last seconds of the viewfinder in memory while armed, so a Live Photo contains the
+ * motion from before *and* after the shutter.
+ *
+ * [arm] and [disarm] return immediately; [isArmed] turns true once the encoder is running.
  */
 interface LivePhotoRecorder {
     val isArmed: StateFlow<Boolean>
     fun arm(width: Int, height: Int)
 
-    /** Arms with a constant output frame rate (30 or 60 fps) matched to the camera's AE range. */
+    /** Arms with a maximum frame rate of 30 or 60 fps. Arming again with new values re-arms. */
     fun arm(width: Int, height: Int, targetFps: Int) = arm(width, height)
     fun disarm()
 
     /**
      * Writes the captured motion clip to [output]. [orientationHint] is the clockwise rotation
-     * written into the MP4. Returns the shutter presentation timestamp (µs) inside the clip,
+     * written into the MP4. The clip runs from [preRollMs] before to [postRollMs] after
+     * [shutterNs], the [System.nanoTime] at which the still was exposed (null = now).
+     * Returns the shutter presentation timestamp (µs) inside the clip,
      * or null if not armed / no frames.
      */
     suspend fun capture(
         output: File,
         orientationHint: Int,
-        postRollMs: Long = 2_500L,
-        preRollMs: Long = 0L,
+        shutterNs: Deferred<Long>? = null,
+        postRollMs: Long = LiveClip.POST_ROLL_MS,
+        preRollMs: Long = LiveClip.PRE_ROLL_MS,
     ): Long?
 }

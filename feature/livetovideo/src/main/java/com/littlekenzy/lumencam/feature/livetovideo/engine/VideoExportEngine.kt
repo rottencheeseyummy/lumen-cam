@@ -627,7 +627,7 @@ class VideoExportEngine @Inject constructor(
             height = height,
             bitrate = bitrateBps,
             frameRate = fps,
-            iFrameIntervalSec = 1,
+            iFrameIntervalSec = 1f,
             preferHevc = codec == VideoCodecChoice.HEVC,
             onFormat = onFormat,
             onSample = onSample,

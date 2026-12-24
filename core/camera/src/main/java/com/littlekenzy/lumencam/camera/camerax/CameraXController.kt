@@ -242,15 +242,18 @@ class CameraXController(
                 } else {
                     CameraMath.photoPreviewRange(caps.aeFpsRanges)
                 }
+                // The live bokeh is heavier than a plain preview: only on tiers that sustain 60 fps.
+                CaptureMode.PORTRAIT -> if (config.quality.allow60FpsVideo) CameraMath.photoPreviewRange(caps.aeFpsRanges) else null
                 else -> null
             }
             fpsRange?.let {
                 val range = it.toRange()
                 // Set BOTH CameraX's target frame rate and Camera2 AE range so OEM HALs
                 // don't override our 30/60 fps floor with a variable 7-30 fps preview range.
-                // For ordinary photos only hint AE. Keep CameraX free to negotiate
+                // For ordinary photos and portraits only hint AE. Keep CameraX free to negotiate
                 // full-resolution JPEG streams even when they exclude 60 fps.
-                if (config.mode != CaptureMode.PHOTO || config.livePhoto) {
+                val hintOnly = config.mode == CaptureMode.PORTRAIT || (config.mode == CaptureMode.PHOTO && !config.livePhoto)
+                if (!hintOnly) {
                     previewBuilder.setTargetFrameRate(range)
                 }
                 extender.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)

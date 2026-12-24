@@ -24,6 +24,7 @@ import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
@@ -122,6 +123,8 @@ class Camera2Controller(
     private var autoCancelRunnable: Runnable? = null
     private var pendingLockRunnable: Runnable? = null
     private var lastExposureUpdate = 0L
+    private val zoomQueued = AtomicBoolean(false)
+    @Volatile private var lastZoomRequestMs = 0L
 
     override suspend fun start(config: SessionConfig, target: PreviewTarget) = mutex.withLock {
         closeInternal()
@@ -275,6 +278,7 @@ class Camera2Controller(
         session = null; highSpeedSession = null; highSpeedRange = null; device = null; jpegReader = null; rawReader = null
         input = null; previewBuilder = null; thread = null; handler = null
         meteringRegion = null
+        zoomQueued.set(false)
     }
 
     @SuppressLint("MissingPermission")
@@ -508,6 +512,7 @@ class Camera2Controller(
         }
         if (!still && c != null) {
             val hsRange = highSpeedRange
+            var fixedRate = hsRange != null
             if (hsRange != null) {
                 b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, hsRange)
             } else {
@@ -519,6 +524,7 @@ class Camera2Controller(
                     else -> null
                 }
                 range?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it.toRange()) }
+                fixedRate = range != null && range.lower == range.upper
             }
             if (cfg.mode == CaptureMode.VIDEO) {
                 b.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CameraMetadata.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
@@ -528,8 +534,9 @@ class Camera2Controller(
                 b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
                 b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST)
                 b.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_FAST)
-                if (effectiveTargetFps >= 60) {
-                    // Disable antibanding at 60 fps so 50/60 Hz indoor lighting never forces 30 fps drops.
+                if (effectiveTargetFps >= 60 && !fixedRate) {
+                    // With a variable range, antibanding under 50/60 Hz light can pull 60 fps down
+                    // to 30. A fixed range cannot drop, and there it prevents rolling flicker bands.
                     b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_OFF)
                 }
             }
@@ -787,7 +794,17 @@ class Camera2Controller(
 
     override fun setZoomRatio(ratio: Float) {
         zoom = ratio
-        handler?.post { refreshRepeating() }
+        // A pinch or slider drag reports up to 120 changes per second. Submitting a new repeating
+        // request for each floods the camera service and makes the preview hitch, so send the
+        // latest value at most once per frame.
+        val h = handler ?: return
+        if (zoomQueued.compareAndSet(false, true)) h.postAtTime(applyZoomTask, lastZoomRequestMs + ZOOM_INTERVAL_MS)
+    }
+
+    private val applyZoomTask = Runnable {
+        zoomQueued.set(false)
+        lastZoomRequestMs = SystemClock.uptimeMillis()
+        refreshRepeating()
     }
 
     override fun focusAndMeter(bufferX: Float, bufferY: Float, lock: Boolean) {
@@ -910,6 +927,7 @@ class Camera2Controller(
     }
 
     companion object {
+        private const val ZOOM_INTERVAL_MS = 16L
         private val IDENTITY_TRANSFORM = ColorSpaceTransform(
             intArrayOf(1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1),
         )

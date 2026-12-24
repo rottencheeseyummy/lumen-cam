@@ -25,7 +25,8 @@ import java.io.File
 
 /**
  * Records the GPU output of [CameraRenderer] – filters, curves, portrait blur and gyro
- * EIS are therefore baked into the video, identical to what the viewfinder shows.
+ * EIS are therefore baked into the video, identical to what the viewfinder shows. Frames keep the
+ * spacing at which the sensor exposed them, see [FramePacer].
  *
  * Slow motion and time-lapse are implemented by re-timing presentation timestamps:
  *  - slow motion: frames captured at 60/120 fps are written with timestamps stretched by
@@ -94,112 +95,15 @@ class GlVideoRecorder(
         }
         muxer = activeMuxer
 
-        val useCfrPacer = spec.speed == 1f && outputFps > 0
-        val pacer = if (useCfrPacer) ConstantFpsPacer(outputFps) else null
-        val minFrameIntervalNs = 1_000_000_000L / outputFps
-        var lastOutPts = -1L
-        var baseSensorTs = -1L
-        var lastSensorTs = -1L
-        var sensorPausedNs = 0L
-        var wasPaused = false
+        val pacer = FramePacer(outputFps, spec.speed)
         val sink = RenderSink(
             surface = video.inputSurface,
             width = video.width,
             height = video.height,
             rotate90 = rotated90,
-            forcedCfrFps = if (useCfrPacer) outputFps else 0,
-            slotsFor = pacer?.let { p ->
-                { frameTs, nowNs ->
-                    val wallElapsed = clock.elapsedNs(nowNs)
-                    if (wallElapsed < 0L) {
-                        wasPaused = true
-                        emptyList()
-                    } else {
-                        // Track exact hardware camera timestamp elapsed (immune to GL scheduling jitter)
-                        // anchored cleanly to RecordingClock for perfect audio sync.
-                        val elapsed = if (frameTs > 0L) {
-                            if (baseSensorTs < 0L) {
-                                baseSensorTs = frameTs - wallElapsed
-                                lastSensorTs = frameTs
-                                wallElapsed
-                            } else {
-                                if (wasPaused && lastSensorTs > 0L) {
-                                    val gap = frameTs - lastSensorTs
-                                    if (gap > minFrameIntervalNs) sensorPausedNs += (gap - minFrameIntervalNs)
-                                    wasPaused = false
-                                }
-                                val dt = frameTs - lastSensorTs
-                                if (dt <= 0L || dt > 500_000_000L) {
-                                    baseSensorTs = frameTs - wallElapsed - sensorPausedNs
-                                    lastSensorTs = frameTs
-                                    wallElapsed
-                                } else {
-                                    lastSensorTs = frameTs
-                                    val sensorElapsed = frameTs - baseSensorTs - sensorPausedNs
-                                    if (kotlin.math.abs(sensorElapsed - wallElapsed) > 40_000_000L) {
-                                        baseSensorTs += (sensorElapsed - wallElapsed) / 4L
-                                        frameTs - baseSensorTs - sensorPausedNs
-                                    } else {
-                                        sensorElapsed
-                                    }
-                                }
-                            }
-                        } else {
-                            wasPaused = false
-                            wallElapsed
-                        }
-                        p.onCameraFrame(elapsed)
-                    }
-                }
-            },
-        ) { frameTs, _ ->
-            val wallElapsed = clock.elapsedNs()
-            if (wallElapsed < 0) {
-                wasPaused = true
-                return@RenderSink null
-            }
-            // Prefer hardware camera sensor timestamps for rock-steady frame pacing (immune to
-            // GL render jitter), while staying anchored to RecordingClock for A/V sync & pauses.
-            val rawElapsed = if (frameTs > 0L) {
-                if (baseSensorTs < 0L) {
-                    baseSensorTs = frameTs - wallElapsed
-                    lastSensorTs = frameTs
-                    wallElapsed
-                } else {
-                    if (wasPaused && lastSensorTs > 0L) {
-                        val gap = frameTs - lastSensorTs
-                        if (gap > minFrameIntervalNs) sensorPausedNs += (gap - minFrameIntervalNs)
-                        wasPaused = false
-                    }
-                    val dt = frameTs - lastSensorTs
-                    if (dt <= 0L || dt > 500_000_000L) {
-                        // Sensor clock jumped or stalled: re-anchor cleanly to wall clock.
-                        baseSensorTs = frameTs - wallElapsed - sensorPausedNs
-                        lastSensorTs = frameTs
-                        wallElapsed
-                    } else {
-                        lastSensorTs = frameTs
-                        val sensorElapsed = frameTs - baseSensorTs - sensorPausedNs
-                        // Gently prevent long-term drift vs audio RecordingClock (> 40 ms).
-                        if (kotlin.math.abs(sensorElapsed - wallElapsed) > 40_000_000L) {
-                            baseSensorTs += (sensorElapsed - wallElapsed) / 4L
-                            frameTs - baseSensorTs - sensorPausedNs
-                        } else {
-                            sensorElapsed
-                        }
-                    }
-                }
-            } else {
-                wasPaused = false
-                wallElapsed
-            }
-            if (rawElapsed < 0L) return@RenderSink null
-            val out = (rawElapsed / spec.speed.toDouble()).toLong()
-            if (spec.speed > 1f && lastOutPts >= 0 && out - lastOutPts < minFrameIntervalNs) return@RenderSink null
-            if (out <= lastOutPts) return@RenderSink null
-            lastOutPts = out
-            out
-        }
+            // The clock is negative before the start and while paused; the pacer skips those frames.
+            ptsFor = { exposedAtNs -> pacer.ptsFor(clock.elapsedNs(exposedAtNs)) },
+        )
 
         audio?.start(activeMuxer)
         renderer.addSink(sink)
@@ -272,7 +176,7 @@ class GlVideoRecorder(
                     height = a.height,
                     bitrate = a.bitrate,
                     frameRate = fps,
-                    iFrameIntervalSec = 1,
+                    iFrameIntervalSec = 1f,
                     preferHevc = a.hevc,
                     onFormat = onFormat,
                     onSample = onSample,

@@ -22,7 +22,7 @@ import com.littlekenzy.lumencam.rendering.GlassRegion
 import com.littlekenzy.lumencam.rendering.GlassTint
 import com.littlekenzy.lumencam.rendering.PreviewRect
 import com.littlekenzy.lumencam.rendering.RenderStats
-import com.littlekenzy.lumencam.rendering.encoder.PacedSlot
+import com.littlekenzy.lumencam.rendering.encoder.FrameClock
 import com.littlekenzy.lumencam.rendering.gl.EglCore
 import com.littlekenzy.lumencam.rendering.gl.GlFramebuffer
 import com.littlekenzy.lumencam.rendering.gl.GlUtil
@@ -38,7 +38,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -53,31 +52,22 @@ private const val TAG = "CameraRenderer"
 
 /**
  * An extra output the renderer draws the processed frame into (MediaCodec input surfaces
- * for video recording and the Live Photo ring buffer).
+ * for video recording and the Live Photo buffer).
  *
- * @param ptsFor maps (cameraFrameTimestampNs, wallNowNs) to a presentation time in ns, or
- * returns null to skip the frame (time-lapse decimation, pause, frame-rate capping).
+ * @param background true for the always-running Live Photo encoder, false for a recording the user
+ * started. [isActive] tells whether a background sink is currently needed for a photo; the renderer
+ * then puts the encoder first, as it always does for recordings.
+ * @param ptsFor maps the exposure time of a new camera frame (on the [System.nanoTime] clock) to its
+ * presentation time in ns, or returns null to skip the frame.
  */
 class RenderSink(
     val surface: Surface,
     val width: Int,
     val height: Int,
     val rotate90: Boolean = false,
-    /**
-     * When > 0 (e.g. 60 for forced 60 fps CFR video), [slotsFor] schedules exact rational CFR slots
-     * (with smooth GPU temporal interpolation when the camera sensor temporarily runs < target fps)
-     * and the renderer disables VSYNC blocking & adapts preview cadence so the encoder never stalls.
-     */
-    val forcedCfrFps: Int = 0,
-    val slotsFor: ((frameTimestampNs: Long, wallNowNs: Long) -> List<PacedSlot>)? = null,
-    /**
-     * Always-on background sink (Live Photo warm encoder). Background sinks never block the
-     * viewfinder histogram/blur while idle; [isActive] reports when a Live Photo clip is actively
-     * being recorded so the renderer can temporarily skip `glReadPixels` histogram stalls.
-     */
     val background: Boolean = false,
     val isActive: () -> Boolean = { true },
-    val ptsFor: (frameTimestampNs: Long, wallNowNs: Long) -> Long?,
+    val ptsFor: (exposedAtNs: Long) -> Long?,
 ) {
     internal var eglSurface: EGLSurface? = null
 }
@@ -94,7 +84,7 @@ class RenderSink(
  *        [3] blur(scene) at 1/4–1/8 res (frosted backdrop for glass + ambient letterbox)
  *        [4] composite to the SurfaceView: viewfinder + liquid glass SDF + peaking/zebra
  *        [5] sinks: copy scene to MediaCodec surfaces (video / Live Photo) with PTS
- *        [6] every 6th frame: 64×64 readback for the live histogram
+ *        [6] every 6th frame: asynchronous 64×64 readback for the live histogram
  *
  * The camera backends (CameraX / Camera2) only see this class through [PreviewTarget].
  * All GL state is confined to [thread]; public setters are thread-safe and simply post
@@ -143,6 +133,10 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private val normOut = FloatArray(16)
     private val displayDensity = context.resources.displayMetrics.density
     private var frameTimestampNs = 0L
+    private var frameIntervalNs = 0L
+    /** Exposure start of the current camera frame on the [System.nanoTime] clock. */
+    private var exposedAtNs = 0L
+    private var frameClock = FrameClock()
 
     @Volatile private var rotationDeg = 0
     @Volatile private var mirrored = false
@@ -170,8 +164,6 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private var sceneW = 0
     private var sceneH = 0
     private var gradedFbo: GlFramebuffer? = null
-    private var prevGradedFbo: GlFramebuffer? = null
-    private var hasPrevGraded = false
     private var portraitFbo: GlFramebuffer? = null
     private var blurA: GlFramebuffer? = null
     private var blurB: GlFramebuffer? = null
@@ -186,11 +178,11 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private var rsActive = false
     private val rectData = FloatArray(40)
     private val radiiData = FloatArray(10)
-    private val histBuffer: ByteBuffer = ByteBuffer.allocateDirect(64 * 64 * 4).order(ByteOrder.nativeOrder())
+    private var histPbo = 0
+    private var histFence = 0L
 
     private val sinks = ArrayList<RenderSink>()
-    private var recordingActive = false
-    private var highFpsRecording = false
+    private var windowSwapInterval = 1
 
     private val _stats = MutableStateFlow(RenderStats())
     val stats: StateFlow<RenderStats> = _stats.asStateFlow()
@@ -206,9 +198,12 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private var statCpuNs = 0L
     private val startNs = System.nanoTime()
 
-    /** Current scene (processed frame) size; recorders size their encoders from this. */
-    @Volatile var sceneSize: Pair<Int, Int> = 0 to 0
-        private set
+    private val _sceneSize = MutableStateFlow(0 to 0)
+    /**
+     * Size of the processed frame; recorders size their encoders from this. 0 x 0 from the moment a
+     * new camera stream is requested until its first frame, so a stale size is never picked up.
+     */
+    val sceneSize: StateFlow<Pair<Int, Int>> = _sceneSize.asStateFlow()
 
     init {
         handler.post {
@@ -237,6 +232,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         }
         window?.let { core.releaseSurface(it) }
         window = runCatching { core.createWindowSurface(surface) }.getOrNull()
+        windowSwapInterval = 1 // EGL default of a new surface
         windowW = width
         windowH = height
         drawFrame()
@@ -348,11 +344,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         sink.eglSurface = runCatching { core.createWindowSurface(sink.surface) }
             .onFailure { Log.e(TAG, "sink surface failed", it) }
             .getOrNull()
-        if (sink.eglSurface != null) {
-            sinks.add(sink)
-            recordingActive = sinks.any { !it.background }
-            highFpsRecording = sinks.any { !it.background && it.forcedCfrFps >= 60 }
-        }
+        if (sink.eglSurface != null) sinks.add(sink)
     }
 
     /** Removes a sink and waits until the GL thread no longer draws into it. */
@@ -360,8 +352,6 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         val done = CompletableDeferred<Unit>()
         handler.post {
             sinks.remove(sink)
-            recordingActive = sinks.any { !it.background }
-            highFpsRecording = sinks.any { !it.background && it.forcedCfrFps >= 60 }
             val core = egl
             sink.eglSurface?.let { s ->
                 core?.let { c ->
@@ -391,14 +381,13 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
 
     fun release() {
         handler.post {
-            recordingActive = false
-            highFpsRecording = false
             val core = egl
             if (core != null) {
                 runCatching { pbuffer?.let { core.makeCurrent(it) } }
                 inputs.values.forEach { releaseInputGl(it) }
                 inputs.clear()
                 releaseFbos()
+                releaseHistogram()
                 if (::luts.isInitialized) luts.release()
                 luts3D.release()
                 GlUtil.deleteTexture(curveTex)
@@ -429,6 +418,8 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                     inputs[input.id] = input
                     active = input
                     hasFrame = false
+                    frameClock = FrameClock()
+                    _sceneSize.value = 0 to 0
                     cont.resume(PreviewInput(input.id, input.surface, width, height))
                 } catch (t: Throwable) {
                     cont.resumeWithException(t)
@@ -479,10 +470,11 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         // redundant callbacks before doing another full GPU pass and swap.
         val timestamp = input.st.timestamp
         if (hasFrame && timestamp > 0L && timestamp == frameTimestampNs) return
-        if (!hasFrame) hasPrevGraded = false
         input.st.getTransformMatrix(texMatrix)
         normalizeTexMatrix(texMatrix)
+        frameIntervalNs = if (hasFrame) timestamp - frameTimestampNs else 0L
         frameTimestampNs = timestamp
+        exposedAtNs = frameClock.toMonotonic(timestamp)
         if (!hasFrame) Log.d(TAG, "first frame ${input.w}x${input.h}")
         hasFrame = true
         lastCameraDrawNs = System.nanoTime()
@@ -582,9 +574,11 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 sinkScene = rawFbo
             }
 
-            // [2] synthetic bokeh
+            // [2] synthetic bokeh; its blur doubles as the backdrop of the glass controls
+            var portraitBlur = 0
             if (currentLook.portrait.enabled && q.portraitBlur) {
                 val blurred = blur(scene, spread = 1.6f, iterations = 2)
+                portraitBlur = blurred
                 val out = portraitFbo ?: GlFramebuffer(sceneW, sceneH).also { portraitFbo = it }
                 out.bind()
                 GLES30.glUseProgram(portraitProgram)
@@ -606,70 +600,50 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
                 scene = out
             }
 
-            // [3] encoder sinks: feed ONLY genuine new camera frames (with smooth GPU temporal
-            // interpolation when a 30 fps sensor bridges 60 fps CFR slots), BEFORE display swapBuffers.
-            if (newCameraFrame && sinks.isNotEmpty()) {
-                val now = System.nanoTime()
-                val prevTex = if (hasPrevGraded && sinkScene === scene) prevGradedFbo?.texture ?: sinkScene.texture else sinkScene.texture
+            // [3] encoder sinks: every genuine camera frame, before the display swap can block.
+            if (newCameraFrame) {
                 for (sink in sinks) {
                     val s = sink.eglSurface ?: continue
-                    val slotFn = sink.slotsFor
-                    if (sink.forcedCfrFps > 0 && slotFn != null) {
-                        val slots = slotFn(frameTimestampNs, now)
-                        if (slots.isEmpty()) continue
-                        core.makeCurrent(s)
-                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                        GLES30.glViewport(0, 0, sink.width, sink.height)
-                        for (slot in slots) {
-                            copy(sinkScene.texture, rotated90 = sink.rotate90, prevTexture = prevTex, blend = slot.blendAlpha)
-                            core.setPresentationTime(s, slot.ptsNs)
-                            core.swapBuffers(s)
-                        }
-                    } else {
-                        val pts = sink.ptsFor(frameTimestampNs, now) ?: continue
-                        core.makeCurrent(s)
-                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                        GLES30.glViewport(0, 0, sink.width, sink.height)
-                        copy(sinkScene.texture, rotated90 = sink.rotate90)
-                        core.setPresentationTime(s, pts)
-                        core.swapBuffers(s)
-                    }
+                    val pts = sink.ptsFor(exposedAtNs) ?: continue
+                    core.makeCurrent(s)
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                    GLES30.glViewport(0, 0, sink.width, sink.height)
+                    copy(sinkScene.texture, rotated90 = sink.rotate90)
+                    core.setPresentationTime(s, pts)
+                    core.swapBuffers(s)
                 }
-                core.makeCurrent(target ?: pbuffer!!)
+                if (sinks.isNotEmpty()) core.makeCurrent(target ?: pbuffer!!)
             }
 
-            // [4]+[5] backdrop blur + liquid glass composite to screen on EVERY camera frame (full 60 fps
-            // smooth viewfinder!). While actively encoding 60 fps (video or active Live Photo burst),
-            // update the frosted 1/4-res blur backdrop every 3rd frame (visually identical behind the
-            // small glass pills) to save 2 FBO passes/frame and keep encoder pacing rock-solid at 60 fps.
-            val activeEncodeNow = recordingActive || sinks.any { it.background && it.isActive() }
-            val highFpsEncodeNow = highFpsRecording || sinks.any { it.background && it.forcedCfrFps >= 60 && it.isActive() }
+            // [4]+[5] backdrop blur + liquid glass composite to screen on every camera frame. While
+            // encoding above 30 fps the frosted backdrop behind the small glass controls is only
+            // refreshed every second frame, which is not visible and saves two passes.
+            val encoding = sinks.any { !it.background || it.isActive() }
             if (target != null && windowW > 0 && windowH > 0) {
-                val needBlur = !highFpsEncodeNow || cachedBackdropTex == 0 || (blurFrameCounter % 3 == 0)
-                blurFrameCounter++
-                val backdrop = if (needBlur) {
-                    blur(scene, spread = 1.6f, iterations = 1).also { cachedBackdropTex = it }
-                } else {
-                    cachedBackdropTex
+                val highRate = sinks.isNotEmpty() && frameIntervalNs in 1L..HIGH_RATE_INTERVAL_NS
+                val backdrop = when {
+                    portraitBlur != 0 -> portraitBlur
+                    highRate && cachedBackdropTex != 0 && blurFrameCounter % 2 != 0 -> cachedBackdropTex
+                    else -> blur(scene, spread = 1.6f, iterations = 1)
                 }
+                cachedBackdropTex = backdrop
+                blurFrameCounter++
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                 GLES30.glViewport(0, 0, windowW, windowH)
                 composite(scene, backdrop, rect, q)
+                // Waiting for the display would stall the camera queue and cost recorded frames.
+                val swapInterval = if (encoding) 0 else 1
+                if (swapInterval != windowSwapInterval) {
+                    core.setSwapInterval(swapInterval)
+                    windowSwapInterval = swapInterval
+                }
                 core.swapBuffers(target)
             }
 
-            // Zero-copy ping-pong swap so prevGradedFbo always holds the previous graded frame
-            // for smooth 60 fps temporal bridge blending when needed.
-            if (newCameraFrame && gradedFbo != null && prevGradedFbo != null && scene === gradedFbo) {
-                val tmp = prevGradedFbo
-                prevGradedFbo = gradedFbo
-                gradedFbo = tmp
-                hasPrevGraded = true
-            }
-
-            // [6] histogram (skip glReadPixels flush during ANY active video/Live Photo capture so GPU never stalls!)
+            // [6] histogram
+            collectHistogram()
             frameCount++
-            if (histogramEnabled && !activeEncodeNow && frameCount % 6 == 0) readHistogram(scene)
+            if (histogramEnabled && !encoding && frameCount % 6 == 0) requestHistogram(scene)
         } catch (t: Throwable) {
             Log.e(TAG, "drawFrame failed", t)
         }
@@ -683,20 +657,21 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     private fun sampleStabilization() {
         val st = stabilizer
         if (st != null && !mirrored) {
-            val inp = active
-            val swap = rotationDeg == 90 || rotationDeg == 270
-            val bufAspect = if (inp != null && inp.w > 0 && inp.h > 0) {
-                if (swap) inp.h.toFloat() / inp.w.toFloat() else inp.w.toFloat() / inp.h.toFloat()
-            } else {
-                9f / 16f
-            }
-            st.correctionsForFrame(frameTimestampNs, displayRotationDeg, stab, stabB, bufAspect)
+            val zoom = st.cropMargin * extraDigitalZoom.coerceAtLeast(1f)
+            st.correctionsForFrame(exposedAtNs, displayRotationDeg, uprightAspect(), fillSx / zoom, fillSy / zoom, stab, stabB)
             rsActive = true
         } else {
             stab[0] = 0f; stab[1] = 0f; stab[2] = 0f
             stabB[0] = 0f; stabB[1] = 0f; stabB[2] = 0f
             rsActive = false
         }
+    }
+
+    /** Width / height of the camera buffer once it is turned upright. */
+    private fun uprightAspect(): Float {
+        val inp = active ?: return 9f / 16f
+        val swap = rotationDeg == 90 || rotationDeg == 270
+        return if (swap) inp.h.toFloat() / inp.w else inp.w.toFloat() / inp.h
     }
 
     /**
@@ -713,13 +688,7 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         if (mirrored) Matrix.scaleM(out, 0, -1f, 1f, 1f)
         val st = stabilizer
         if (withStabilization && st != null && !mirrored) {
-            val inp = active
-            val swap = rotationDeg == 90 || rotationDeg == 270
-            val bufAspect = if (inp != null && inp.w > 0 && inp.h > 0) {
-                if (swap) inp.h.toFloat() / inp.w.toFloat() else inp.w.toFloat() / inp.h.toFloat()
-            } else {
-                9f / 16f
-            }
+            val bufAspect = uprightAspect()
             Matrix.translateM(out, 0, s[0], s[1], 0f)
             Matrix.scaleM(out, 0, 1f / bufAspect, 1f, 1f)
             Matrix.rotateM(out, 0, s[2], 0f, 0f, 1f)
@@ -808,35 +777,68 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
     }
 
-    private fun copy(texture: Int, rotated90: Boolean = false, prevTexture: Int = texture, blend: Float = 1f) {
+    private fun copy(texture: Int, rotated90: Boolean = false) {
         GLES30.glUseProgram(copyProgram)
         GLES30.glUniformMatrix4fv(copyU["uUvMatrix"], 1, false, if (rotated90) ROTATE_90_UV else GradeBinder.IDENTITY, 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
         GLES30.glUniform1i(copyU["uInput"], 0)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, prevTexture)
-        GLES30.glUniform1i(copyU["uPrev"], 1)
-        GLES30.glUniform1f(copyU["uBlend"], blend)
         GlUtil.drawQuad()
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
     }
 
-    private fun readHistogram(scene: GlFramebuffer) {
+    /**
+     * Starts copying a 64x64 thumbnail into a pixel buffer. Reading it back right away would make
+     * the CPU wait for the whole GPU queue, a hitch in every sixth viewfinder frame, so
+     * [collectHistogram] picks it up on a later frame instead.
+     */
+    private fun requestHistogram(scene: GlFramebuffer) {
+        if (histFence != 0L) return
         val fbo = histFbo ?: GlFramebuffer(64, 64).also { histFbo = it }
         fbo.bind()
         copy(scene.texture)
-        histBuffer.clear()
-        GLES30.glReadPixels(0, 0, 64, 64, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, histBuffer)
-        val bins = IntArray(64)
-        for (i in 0 until 64 * 64) {
-            val r = histBuffer.get(i * 4).toInt() and 0xFF
-            val g = histBuffer.get(i * 4 + 1).toInt() and 0xFF
-            val b = histBuffer.get(i * 4 + 2).toInt() and 0xFF
-            val l = (r * 54 + g * 183 + b * 19) shr 8
-            bins[(l shr 2).coerceIn(0, 63)]++
+        if (histPbo == 0) {
+            val ids = IntArray(1)
+            GLES30.glGenBuffers(1, ids, 0)
+            histPbo = ids[0]
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, histPbo)
+            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, HIST_BYTES, null, GLES30.GL_STREAM_READ)
+        } else {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, histPbo)
         }
-        _histogram.value = bins
+        GLES30.glReadPixels(0, 0, 64, 64, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        histFence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
+    }
+
+    private fun collectHistogram() {
+        if (histFence == 0L) return
+        val status = GLES30.glClientWaitSync(histFence, GLES30.GL_SYNC_FLUSH_COMMANDS_BIT, 0L)
+        if (status == GLES30.GL_TIMEOUT_EXPIRED) return
+        GLES30.glDeleteSync(histFence)
+        histFence = 0L
+        if (status == GLES30.GL_WAIT_FAILED) return
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, histPbo)
+        val pixels = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, HIST_BYTES, GLES30.GL_MAP_READ_BIT) as? ByteBuffer
+        if (pixels != null) {
+            val bins = IntArray(64)
+            for (i in 0 until 64 * 64) {
+                val r = pixels.get(i * 4).toInt() and 0xFF
+                val g = pixels.get(i * 4 + 1).toInt() and 0xFF
+                val b = pixels.get(i * 4 + 2).toInt() and 0xFF
+                val l = (r * 54 + g * 183 + b * 19) shr 8
+                bins[(l shr 2).coerceIn(0, 63)]++
+            }
+            if (histogramEnabled) _histogram.value = bins
+        }
+        GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+    }
+
+    private fun releaseHistogram() {
+        if (histFence != 0L) GLES30.glDeleteSync(histFence)
+        if (histPbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(histPbo), 0)
+        histFence = 0L
+        histPbo = 0
     }
 
     // ------------------------------------------------------------- resources
@@ -889,25 +891,26 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
         }
         val newW = (w.roundToInt() / 2 * 2).coerceAtLeast(2)
         val newH = (h.roundToInt() / 2 * 2).coerceAtLeast(2)
-        if (newW == sceneW && newH == sceneH && gradedFbo != null && blurDs == q.blurDownsample) return
+        if (newW == sceneW && newH == sceneH && gradedFbo != null && blurDs == q.blurDownsample) {
+            if (_sceneSize.value.first == 0) _sceneSize.value = sceneW to sceneH
+            return
+        }
         releaseFbos()
         sceneW = newW
         sceneH = newH
         blurDs = q.blurDownsample
         gradedFbo = GlFramebuffer(sceneW, sceneH)
-        prevGradedFbo = GlFramebuffer(sceneW, sceneH)
-        hasPrevGraded = false
         // Allocate the full-size portrait target only when bokeh is enabled.
         val bw = (sceneW / blurDs).coerceAtLeast(8)
         val bh = (sceneH / blurDs).coerceAtLeast(8)
         blurA = GlFramebuffer(bw, bh)
         blurB = GlFramebuffer(bw, bh)
-        sceneSize = sceneW to sceneH
+        _sceneSize.value = sceneW to sceneH
     }
 
     private fun releaseFbos() {
-        listOfNotNull(gradedFbo, prevGradedFbo, sinkRawFbo, portraitFbo, blurA, blurB, histFbo).forEach { it.release() }
-        gradedFbo = null; prevGradedFbo = null; sinkRawFbo = null; hasPrevGraded = false; portraitFbo = null; blurA = null; blurB = null; cachedBackdropTex = 0; histFbo = null
+        listOfNotNull(gradedFbo, sinkRawFbo, portraitFbo, blurA, blurB, histFbo).forEach { it.release() }
+        gradedFbo = null; sinkRawFbo = null; portraitFbo = null; blurA = null; blurB = null; cachedBackdropTex = 0; histFbo = null
     }
 
     private fun uploadLook() {
@@ -946,6 +949,10 @@ class CameraRenderer(private val context: Context) : PreviewTarget {
     }
 
     private companion object {
+        const val HIST_BYTES = 64 * 64 * 4
+        /** Anything faster than ~45 fps. */
+        const val HIGH_RATE_INTERVAL_NS = 22_000_000L
+
         /**
          * UV transform `T(0.5, 0.5) * Rz(-90°) * T(-0.5, -0.5)` mapping a landscape buffer
          * `(u, v)` to an upright portrait scene `(v, 1 - u)`. Paired with `orientationHint + 90`

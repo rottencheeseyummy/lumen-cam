@@ -75,7 +75,7 @@ class EglCore(sharedContext: EGLContext = EGL14.EGL_NO_CONTEXT) {
 
     fun swapBuffers(surface: EGLSurface): Boolean = EGL14.eglSwapBuffers(display, surface)
 
-    /** Controls VSYNC blocking for the current EGL surface (0 = non-blocking for 60 fps recording). */
+    /** Whether swapping the current surface waits for the display (1) or not (0). */
     fun setSwapInterval(interval: Int) {
         EGL14.eglSwapInterval(display, interval)
     }

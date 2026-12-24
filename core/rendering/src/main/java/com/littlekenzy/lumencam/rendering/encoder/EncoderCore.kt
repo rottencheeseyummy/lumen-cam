@@ -5,13 +5,13 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Build
-import android.os.Bundle
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlin.math.ceil
 
 private const val TAG = "LumenEncoder"
 
@@ -24,7 +24,7 @@ class SurfaceVideoEncoder(
     val height: Int,
     bitrate: Int,
     frameRate: Int,
-    iFrameIntervalSec: Int,
+    iFrameIntervalSec: Float,
     preferHevc: Boolean,
     private val onFormat: (MediaFormat) -> Unit,
     private val onSample: (ByteBuffer, MediaCodec.BufferInfo) -> Unit,
@@ -33,7 +33,6 @@ class SurfaceVideoEncoder(
     private val codec: MediaCodec
     val inputSurface: Surface
     private val drained = CountDownLatch(1)
-    @Volatile private var running = true
 
     init {
         val mime = if (preferHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
@@ -45,7 +44,11 @@ class SurfaceVideoEncoder(
             if (withOperatingRate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && frameRate >= 60) {
                 setInteger(MediaFormat.KEY_OPERATING_RATE, frameRate)
             }
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                setFloat(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec)
+            } else {
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, ceil(iFrameIntervalSec).toInt())
+            }
             if (realtime || frameRate >= 60) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -100,20 +103,8 @@ class SurfaceVideoEncoder(
         }
     }
 
-    /** Requests an immediate IDR keyframe from the hardware encoder on the next rendered frame. */
-    fun requestSyncFrame() {
-        if (!running) return
-        runCatching {
-            val params = Bundle().apply {
-                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-            }
-            codec.setParameters(params)
-        }
-    }
-
     /** Signals end-of-stream and waits (bounded) for the drain thread to flush. */
     fun finish(timeoutMs: Long = 3000) {
-        running = false
         runCatching { codec.signalEndOfInputStream() }
         drained.await(timeoutMs, TimeUnit.MILLISECONDS)
         runCatching { codec.stop() }
